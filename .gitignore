@@ -1,34 +1,63 @@
-# Rust / Cargo build outputs & debug symbols
+# Rust / Cargo build outputs, caches, & debug symbols
 /target/
+**/target/
 **/*.rs.bk
 *.pdb
 *.d
 *.rlib
 *.rmeta
+*.rcgu.o
+*.bc
+.cargo/credentials*
 
-# Compiled binaries & native libraries
+# Compiled binaries, native libraries, & packages
 *.exe
+*.msi
 *.dll
 *.so
 *.dylib
 *.a
 *.lib
+*.obj
+*.o
+*.out
+dist/
+build/
+*.zip
+*.tar.gz
+*.tgz
+*.7z
 
-# CesCord local runtime data, databases, & cryptographic keys (NEVER commit)
+# Coverage & profiling artifacts
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+lcov.info
+coverage/
+
+# CesCord local runtime data, databases, & cryptographic keys
 cescord_data/
 **/cescord_data/
 attachments/
 **/attachments/
 *.redb
 *.redb.lock
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 *.key
+*.keystore
 server_identity.key
 trusted_servers*.redb
 last_session*.redb
 
-# Secrets, certificates, & environment variables
+# Secrets, private keys, certificates, & local environment files
 .env
 .env.*
+!.env.example
 *.pem
 *.crt
 *.cer
@@ -36,31 +65,55 @@ last_session*.redb
 *.p12
 *.pfx
 *.jks
+*.age
+*.gpg
+*.asc
+id_rsa*
+id_ed25519*
+*.local.json
+*.local.toml
 secrets/
 credentials*
 
-# Logs, temporary files, & crash dumps
+# Logs, temporary files, backups, & crash dumps
 *.log
 *.tmp
 *.temp
 *.bak
+*.backup
 *.orig
+*.rej
 *.dmp
+*.mdmp
+*.stackdump
+*.core
 crash_reports/
 
 # Editors & IDEs
 .vscode/
+.vs/
 .idea/
 *.iml
+*.suo
+*.user
+*.sln.docstates
+*.sublime-workspace
+*.sublime-project
 *.swp
 *.swo
+*.swn
 *~
 
-# OS metadata files
+# OS metadata & system files
 .DS_Store
 .AppleDouble
 .LSOverride
+Icon?
+._*
 Thumbs.db
+Thumbs.db:encryptable
 ehthumbs.db
+ehthumbs_vista.db
 Desktop.ini
+*.lnk
 $RECYCLE.BIN/

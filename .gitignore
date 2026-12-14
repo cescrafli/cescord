@@ -1,0 +1,66 @@
+# Rust / Cargo build outputs & debug symbols
+/target/
+**/*.rs.bk
+*.pdb
+*.d
+*.rlib
+*.rmeta
+
+# Compiled binaries & native libraries
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+
+# CesCord local runtime data, databases, & cryptographic keys (NEVER commit)
+cescord_data/
+**/cescord_data/
+attachments/
+**/attachments/
+*.redb
+*.redb.lock
+*.key
+server_identity.key
+trusted_servers*.redb
+last_session*.redb
+
+# Secrets, certificates, & environment variables
+.env
+.env.*
+*.pem
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+*.jks
+secrets/
+credentials*
+
+# Logs, temporary files, & crash dumps
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.dmp
+crash_reports/
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# OS metadata files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/

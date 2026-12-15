@@ -1,5 +1,7 @@
 use crate::group_keys::{ChannelEpochKey, ReplayWindow};
-use cescord_proto::{ChannelId, EpochId, MAX_UDP_PACKET_LEN, UserId, VoiceE2eePacket, VoicePayloadKind};
+use cescord_proto::{
+    ChannelId, EpochId, MAX_UDP_PACKET_LEN, UserId, VoiceE2eePacket, VoicePayloadKind,
+};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -39,7 +41,13 @@ impl UdpVoiceCipher {
 
         let ct = self
             .cipher
-            .encrypt(&nonce, Payload { msg: plaintext, aad: &aad })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| "Enkripsi UDP transport gagal.".to_string())?;
 
         let mut packet = Vec::with_capacity(16 + ct.len());
@@ -58,7 +66,11 @@ impl UdpVoiceCipher {
         Some(u64::from_le_bytes(packet[..8].try_into().ok()?))
     }
 
-    pub fn open_packet(&mut self, expected_session_id: u64, packet: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn open_packet(
+        &mut self,
+        expected_session_id: u64,
+        packet: &[u8],
+    ) -> Result<Vec<u8>, String> {
         if packet.len() < 32 || packet.len() > MAX_UDP_PACKET_LEN {
             return Err("Ukuran paket UDP di luar batas valid.".into());
         }
@@ -123,7 +135,13 @@ pub fn seal_voice_e2ee(
     let nonce = voice_nonce(epoch_key.epoch, seq);
     let aad = voice_aad(epoch_key.channel_id, epoch_key.epoch, sender_id, seq);
     let ciphertext = cipher
-        .encrypt(&nonce, Payload { msg: &plain, aad: &aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &plain,
+                aad: &aad,
+            },
+        )
         .map_err(|_| "Enkripsi audio E2EE gagal.".to_string())?;
     Ok(VoiceE2eePacket {
         channel_id: epoch_key.channel_id,
@@ -149,7 +167,12 @@ pub fn open_voice_e2ee(
     let sender_key = epoch_key.derive_sender_key(DOMAIN_GROUP_VOICE_KEY, packet.sender_id);
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
     let nonce = voice_nonce(packet.epoch, packet.seq);
-    let aad = voice_aad(packet.channel_id, packet.epoch, packet.sender_id, packet.seq);
+    let aad = voice_aad(
+        packet.channel_id,
+        packet.epoch,
+        packet.sender_id,
+        packet.seq,
+    );
     let plain = cipher
         .decrypt(
             &nonce,

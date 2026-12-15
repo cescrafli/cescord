@@ -617,17 +617,28 @@ dependencies = [
 name = "cescord-client"
 version = "0.2.0"
 dependencies = [
+ "cescord-client-core",
+ "cescord-crypto",
+ "cescord-proto",
+ "eframe",
+ "egui",
+ "rfd",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cescord-client-core"
+version = "0.2.0"
+dependencies = [
  "blake3",
  "cescord-crypto",
  "cescord-proto",
  "cescord-server",
  "cpal",
- "eframe",
- "egui",
  "image",
  "postcard",
  "redb",
- "rfd",
  "serde",
  "tokio",
  "windows-sys 0.61.2",

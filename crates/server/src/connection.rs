@@ -1,3 +1,4 @@
+use crate::audit::SecurityEventKind;
 use crate::rate_limit::{HandshakeRateLimiter, TokenBucket};
 use crate::rooms::{ConnectedClient, SharedState, UdpPeerState};
 use crate::text_plane::{PendingUpload, handle_text_plane_frame};
@@ -13,7 +14,8 @@ use cescord_proto::{
     MAX_SERVER_FRAME_LEN,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::AtomicU8;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -23,7 +25,7 @@ pub async fn run_tcp_accept_loop(
     mut shutdown_rx: oneshot::Receiver<()>,
     udp_task: tokio::task::JoinHandle<()>,
 ) {
-    let limiter = Arc::new(HandshakeRateLimiter::default());
+    let limiter = Arc::new(HandshakeRateLimiter::new(state.limits.max_rate_limit_ips));
     let mut next_conn_id: u64 = 1;
     loop {
         tokio::select! {
@@ -33,7 +35,18 @@ pub async fn run_tcp_accept_loop(
             }
             res = tcp_listener.accept() => {
                 let Ok((stream, peer_addr)) = res else { continue };
+                if state.active_client_count().await >= state.limits.max_connections {
+                    state.audit.record(
+                        SecurityEventKind::ConnectionCapReached,
+                        format!("Rejected {} (cap={})", peer_addr.ip(), state.limits.max_connections),
+                    );
+                    continue;
+                }
                 if !limiter.check(peer_addr.ip()).await {
+                    state.audit.record(
+                        SecurityEventKind::HandshakeRateLimited,
+                        format!("Rate limited {}", peer_addr.ip()),
+                    );
                     continue;
                 }
                 let conn_id = next_conn_id;
@@ -110,18 +123,36 @@ async fn handle_tcp_client(
             public_keys,
             auth_proof,
         } => {
-            match state.storage.users().register_user(
-                &username,
-                &display_name,
-                &password,
-                duck_color,
-                &public_keys,
-                &transcript_hash,
-                &auth_proof,
-            ) {
+            let _permit = state
+                .argon2_semaphore
+                .acquire()
+                .await
+                .map_err(|_| "Server sedang shutdown.".to_string())?;
+            let st_clone = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || {
+                st_clone.storage.users().register_user(
+                    &username,
+                    &display_name,
+                    &password,
+                    duck_color,
+                    &public_keys,
+                    &transcript_hash,
+                    &auth_proof,
+                )
+            })
+            .await
+            .map_err(|e| format!("Argon2 worker join error: {e}"))?;
+
+            match res {
                 Ok((p, tok, bundle)) => (p, tok, Some(bundle)),
                 Err(err) => {
-                    let _ = out_tx.send(ControlServerFrame::AuthError(err.clone())).await;
+                    state.audit.record(
+                        SecurityEventKind::AuthFailed,
+                        format!("Register failed: {err}"),
+                    );
+                    let _ = out_tx
+                        .send(ControlServerFrame::AuthError(err.clone()))
+                        .await;
                     return Err(err);
                 }
             }
@@ -131,15 +162,33 @@ async fn handle_tcp_client(
             password,
             auth_proof,
         } => {
-            match state.storage.users().login_password_signed(
-                &username,
-                &password,
-                &transcript_hash,
-                &auth_proof,
-            ) {
+            let _permit = state
+                .argon2_semaphore
+                .acquire()
+                .await
+                .map_err(|_| "Server sedang shutdown.".to_string())?;
+            let st_clone = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || {
+                st_clone.storage.users().login_password_signed(
+                    &username,
+                    &password,
+                    &transcript_hash,
+                    &auth_proof,
+                )
+            })
+            .await
+            .map_err(|e| format!("Argon2 worker join error: {e}"))?;
+
+            match res {
                 Ok((p, tok)) => (p, tok, None),
                 Err(err) => {
-                    let _ = out_tx.send(ControlServerFrame::AuthError(err.clone())).await;
+                    state.audit.record(
+                        SecurityEventKind::AuthFailed,
+                        format!("Login failed: {err}"),
+                    );
+                    let _ = out_tx
+                        .send(ControlServerFrame::AuthError(err.clone()))
+                        .await;
                     return Err(err);
                 }
             }
@@ -152,7 +201,13 @@ async fn handle_tcp_client(
             {
                 Ok(profile) => (profile, token, None),
                 Err(err) => {
-                    let _ = out_tx.send(ControlServerFrame::AuthError(err.clone())).await;
+                    state.audit.record(
+                        SecurityEventKind::AuthFailed,
+                        format!("Token login failed: {err}"),
+                    );
+                    let _ = out_tx
+                        .send(ControlServerFrame::AuthError(err.clone()))
+                        .await;
                     return Err(err);
                 }
             }
@@ -178,6 +233,7 @@ async fn handle_tcp_client(
                 voice_channel: None,
                 deafened: false,
                 peer_addr: None,
+                last_seen: Instant::now(),
                 cipher: UdpVoiceCipher::new(keys.udp_voice_cipher),
                 limiter: TokenBucket::new(150.0),
             },
@@ -191,6 +247,7 @@ async fn handle_tcp_client(
                 profile: user_profile.clone(),
                 tx: out_tx.clone(),
                 kick_notify: Arc::clone(&kick_notify),
+                slow_strikes: AtomicU8::new(0),
             },
         );
     }
@@ -235,13 +292,21 @@ async fn handle_tcp_client(
             continue;
         };
 
-        if !matches!(
+        let control_frame = match handle_text_plane_frame(
             frame,
-            ControlClientFrame::UploadAttachmentChunk { .. }
-                | ControlClientFrame::Ping(_)
-                | ControlClientFrame::TypingStart { .. }
-        ) && !bucket.allow(30.0, 12.0)
+            &user_profile,
+            &state,
+            &out_tx,
+            &mut pending_upload,
+            &mut bucket,
+        )
+        .await
         {
+            Ok(()) => continue,
+            Err(ctrl) => *ctrl,
+        };
+
+        if !matches!(control_frame, ControlClientFrame::Ping(_)) && !bucket.allow(30.0, 12.0) {
             let _ = out_tx
                 .send(ControlServerFrame::ActionError(
                     "Santai dulu, terlalu cepat mengirim perintah!".into(),
@@ -249,14 +314,6 @@ async fn handle_tcp_client(
                 .await;
             continue;
         }
-
-        let control_frame =
-            match handle_text_plane_frame(frame, &user_profile, &state, &out_tx, &mut pending_upload)
-                .await
-            {
-                Ok(()) => continue,
-                Err(ctrl) => ctrl,
-            };
 
         match control_frame {
             ControlClientFrame::Ping(ts) => {
@@ -302,7 +359,11 @@ async fn handle_tcp_client(
                     .topology()
                     .create_channel(guild_id, &category, &name, kind, &topic)
                 {
-                    Ok(ch) => state.broadcast(ControlServerFrame::ChannelCreated(ch)).await,
+                    Ok(ch) => {
+                        state
+                            .broadcast(ControlServerFrame::ChannelCreated(ch))
+                            .await
+                    }
                     Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                     }
@@ -318,9 +379,11 @@ async fn handle_tcp_client(
                     continue;
                 }
                 match state.storage.topology().delete_channel(channel_id) {
-                    Ok(()) => state
-                        .broadcast(ControlServerFrame::ChannelDeleted(channel_id))
-                        .await,
+                    Ok(()) => {
+                        state
+                            .broadcast(ControlServerFrame::ChannelDeleted(channel_id))
+                            .await
+                    }
                     Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                     }

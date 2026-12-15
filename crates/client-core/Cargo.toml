@@ -1,0 +1,23 @@
+[package]
+name = "cescord-client-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cescord-proto.workspace = true
+cescord-crypto.workspace = true
+
+tokio.workspace = true
+serde.workspace = true
+postcard.workspace = true
+redb.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+cpal.workspace = true
+image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+cescord-server = { path = "../server" }

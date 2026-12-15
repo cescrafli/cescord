@@ -8,10 +8,11 @@ use cescord_crypto::e2ee_text::{
 };
 use cescord_crypto::e2ee_voice::{UdpVoiceCipher, open_voice_e2ee, seal_voice_e2ee};
 use cescord_crypto::group_keys::{
-    ChannelEpochKey, ReplayWindow, create_epoch_proposal, open_epoch_proposal,
+    ChannelEpochKey, ChannelKeyring, ReplayWindow, create_epoch_proposal, group_proposal_hash,
+    open_epoch_proposal,
 };
 use cescord_crypto::identity::{
-    HybridServerIdentity, HybridUserIdentity, user_bundle_fingerprint,
+    HybridServerIdentity, HybridUserIdentity, compute_safety_number, user_bundle_fingerprint,
 };
 use cescord_crypto::tofu::{PeerTrustDirectory, TofuDecision};
 use cescord_crypto::transport::{
@@ -19,7 +20,7 @@ use cescord_crypto::transport::{
     server_respond_handshake,
 };
 use cescord_proto::{
-    EncryptedAttachmentRef, AttachmentMeta, PlainChatContent, SoundEffect, UserPublicBundle,
+    AttachmentMeta, EncryptedAttachmentRef, PlainChatContent, SoundEffect, UserPublicBundle,
     VoicePayloadKind,
 };
 
@@ -38,14 +39,18 @@ fn hybrid_handshake_rejects_partial_signature_tamper_and_server_tofu_change() {
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (mut s_hello, _) = server_respond_handshake(&srv, &c_hello).unwrap();
     s_hello.mldsa65_sig[15] ^= 0xFF;
-    let err = client_finish_handshake(c_st, &s_hello, Some(&fp)).err().unwrap();
+    let err = client_finish_handshake(c_st, &s_hello, Some(&fp))
+        .err()
+        .unwrap();
     assert!(err.contains("ML-DSA-65"));
 
     // Tamper Ed25519 only
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (mut s_hello, _) = server_respond_handshake(&srv, &c_hello).unwrap();
     s_hello.ed25519_sig[3] ^= 0x01;
-    let err = client_finish_handshake(c_st, &s_hello, Some(&fp)).err().unwrap();
+    let err = client_finish_handshake(c_st, &s_hello, Some(&fp))
+        .err()
+        .unwrap();
     assert!(err.contains("Ed25519"));
 
     // Server TOFU mismatch
@@ -104,6 +109,7 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
         1,
         10,
         0,
+        [0u8; 32],
         1,
         &[(1, alice_pk.clone()), (2, bob_pk.clone())],
     )
@@ -122,27 +128,55 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
     prop_bad_roster.roster_hash[0] ^= 1;
     assert!(open_epoch_proposal(&bob, 2, &prop_bad_roster, &alice_pk).is_err());
 
+    // Tamper prev_epoch_hash (non-zero for epoch 1 must fail invariant)
+    let mut prop_bad_chain = prop.clone();
+    prop_bad_chain.prev_epoch_hash[0] ^= 1;
+    assert!(open_epoch_proposal(&bob, 2, &prop_bad_chain, &alice_pk).is_err());
+
     // Tamper ML-KEM-768 ciphertext inside Bob's wrapped envelope
     prop.envelopes[1].mlkem768_ct[33] ^= 0x55;
     assert!(open_epoch_proposal(&bob, 2, &prop, &alice_pk).is_err());
 
-    // Clean unwrap
+    // Clean unwrap + hash-chained epoch 2 verification
     let (clean_key, clean_prop) = create_epoch_proposal(
         &alice,
         1,
         10,
         0,
+        [0u8; 32],
         1,
-        &[(1, alice_pk.clone()), (2, bob_pk)],
+        &[(1, alice_pk.clone()), (2, bob_pk.clone())],
     )
     .unwrap();
     let bob_key = open_epoch_proposal(&bob, 2, &clean_prop, &alice_pk).unwrap();
     assert_eq!(bob_key.digest(), clean_key.digest());
 
-    // 2. Attachment E2EE bit-flip
-    let (mut att_ct, fkey, fnonce) = encrypt_attachment_bytes(b"rahasia gambar").unwrap();
+    let chain_hash = group_proposal_hash(&clean_prop);
+    let (_ep2, prop2) = create_epoch_proposal(
+        &alice,
+        1,
+        10,
+        1,
+        chain_hash,
+        2,
+        &[(1, alice_pk.clone()), (2, bob_pk)],
+    )
+    .unwrap();
+    assert_eq!(prop2.prev_epoch_hash, chain_hash);
+    assert!(open_epoch_proposal(&bob, 2, &prop2, &alice_pk).is_ok());
+
+    // 2. Attachment E2EE bit-flip & cross-channel blob swap MUST fail!
+    let (mut att_ct, fkey, fnonce) = encrypt_attachment_bytes(b"rahasia gambar", 10, 1).unwrap();
+    assert!(
+        decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 99, 1).is_err(),
+        "cross-channel swap must fail"
+    );
+    assert!(
+        decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 2).is_err(),
+        "wrong sender swap must fail"
+    );
     att_ct[0] ^= 0x01;
-    assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce).is_err());
+    assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 1).is_err());
 
     // 3. Text E2EE every byte bit-flip & AAD forgery
     let plain = PlainChatContent {
@@ -155,6 +189,8 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
                 mime: "application/octet-stream".into(),
                 size_bytes: 14,
             },
+            channel_id: 10,
+            sender_id: 1,
             file_key: fkey,
             file_nonce: fnonce,
         }),
@@ -265,6 +301,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         1,
         2,
         0,
+        [0u8; 32],
         1,
         &[(1, alice_pk.clone()), (2, bob_pk.clone()), (3, eve_pk)],
     )
@@ -283,22 +320,32 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     assert_eq!(
-        open_chat_payload_stateless(&k1_eve, 1, &msg_ep1).unwrap().body,
+        open_chat_payload_stateless(&k1_eve, 1, &msg_ep1)
+            .unwrap()
+            .body,
         "sebelum eve di-kick"
     );
 
-    // Kick Eve -> Epoch 2 ONLY includes Alice and Bob
+    // Kick Eve -> Epoch 2 ONLY includes Alice and Bob, chained cleanly to hash(p1)
     let (k2_alice, p2) = create_epoch_proposal(
         &alice,
         1,
         2,
         1,
+        group_proposal_hash(&p1),
         2,
         &[(1, alice_pk.clone()), (2, bob_pk)],
     )
     .unwrap();
     let k2_bob = open_epoch_proposal(&bob, 2, &p2, &alice_pk).unwrap();
     assert!(open_epoch_proposal(&eve, 3, &p2, &alice_pk).is_err());
+
+    // Live post-kick epoch floor enforcement on ChannelKeyring
+    let mut ring = ChannelKeyring::default();
+    ring.insert_epoch(k2_alice.clone());
+    ring.raise_min_live_epoch(2, 2);
+    assert!(!ring.is_epoch_allowed_live(2, 1));
+    assert!(ring.is_epoch_allowed_live(2, 2));
 
     let msg_ep2 = seal_chat_payload(
         &k2_alice,
@@ -312,7 +359,9 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     assert_eq!(
-        open_chat_payload_stateless(&k2_bob, 1, &msg_ep2).unwrap().body,
+        open_chat_payload_stateless(&k2_bob, 1, &msg_ep2)
+            .unwrap()
+            .body,
         "rahasia pasca kick eve"
     );
     // Eve cannot decrypt using k1_eve
@@ -358,4 +407,70 @@ fn peer_tofu_directory_blocks_key_substitution_until_confirmed() {
     let new_fp = dir.accept_conflict(2).unwrap();
     assert_eq!(new_fp, user_bundle_fingerprint(&bob2.public_keys()));
     assert!(dir.get_verified_keys(2).is_ok());
+
+    // Symmetric Safety Number check
+    let fp_a = bob1.fingerprint();
+    let sn_ab = compute_safety_number(&fp_a, &new_fp);
+    let sn_ba = compute_safety_number(&new_fp, &fp_a);
+    assert_eq!(sn_ab, sn_ba);
+    assert_eq!(sn_ab.split_whitespace().count(), 12);
+}
+
+#[test]
+fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
+    use cescord_crypto::auth::{EncryptedIdentityVault, open_vault_with_raw_key};
+    use cescord_crypto::e2ee_text::decrypt_attachment_bytes;
+    use cescord_crypto::e2ee_voice::{UdpVoiceCipher, open_voice_e2ee};
+    use cescord_crypto::group_keys::{
+        create_epoch_proposal, open_epoch_proposal, verify_epoch_proposal_signature,
+    };
+    use cescord_proto::codec::{decode_client_hello, decode_server_hello};
+    use cescord_proto::{EncryptedChatPayload, GroupEpochProposal, VoiceE2eePacket};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+
+    let srv_id = HybridServerIdentity::generate().unwrap();
+    let user_id = HybridUserIdentity::generate().unwrap();
+    let pub_keys = user_id.public_keys();
+    let (epoch_key, _) =
+        create_epoch_proposal(&user_id, 1, 2, 0, [0u8; 32], 1, &[(1, pub_keys.clone())]).unwrap();
+
+    let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+
+    for _ in 0..1000 {
+        let len = (next() as usize) % 256;
+        let data: Vec<u8> = (0..len).map(|_| (next() >> 56) as u8).collect();
+
+        if let Ok(ch) = decode_client_hello(&data) {
+            let _ = server_respond_handshake(&srv_id, &ch);
+        }
+        if let Ok(sh) = decode_server_hello(&data)
+            && let Ok((st, _)) = client_begin_handshake()
+        {
+            let _ = client_finish_handshake(st, &sh, None);
+        }
+
+        let mut udp = UdpVoiceCipher::new(ChaCha20Poly1305::new(&[0x33u8; 32].into()));
+        let _ = UdpVoiceCipher::peek_session_id(&data);
+        let _ = udp.open_packet(1, &data);
+
+        if let Ok(prop) = postcard::from_bytes::<GroupEpochProposal>(&data) {
+            let _ = verify_epoch_proposal_signature(&prop, &pub_keys);
+            let _ = open_epoch_proposal(&user_id, 1, &prop, &pub_keys);
+        }
+        if let Ok(chat_env) = postcard::from_bytes::<EncryptedChatPayload>(&data) {
+            let _ = open_chat_payload_stateless(&epoch_key, 1, &chat_env);
+        }
+        if let Ok(voice_pkt) = postcard::from_bytes::<VoiceE2eePacket>(&data) {
+            let mut rw = ReplayWindow::default();
+            let _ = open_voice_e2ee(&epoch_key, &voice_pkt, &mut rw);
+        }
+        if let Ok(vault) = postcard::from_bytes::<EncryptedIdentityVault>(&data) {
+            let _ = open_vault_with_raw_key(&vault, &[0x22u8; 32]);
+        }
+        let _ = decrypt_attachment_bytes(&data, &[0x11u8; 32], &[0x02u8; 12], 2, 1);
+    }
 }

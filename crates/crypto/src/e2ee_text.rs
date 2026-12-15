@@ -38,7 +38,13 @@ pub fn seal_chat_payload(
     let nonce = text_nonce(epoch_key.epoch, sender_seq);
     let aad = text_aad(epoch_key.channel_id, epoch_key.epoch, sender_id, sender_seq);
     let ciphertext = cipher
-        .encrypt(&nonce, Payload { msg: &plain, aad: &aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &plain,
+                aad: &aad,
+            },
+        )
         .map_err(|_| "Enkripsi pesan E2EE ChaCha20-Poly1305 gagal.".to_string())?;
     Ok(EncryptedChatPayload {
         epoch: epoch_key.epoch,
@@ -73,7 +79,9 @@ pub fn open_chat_payload_stateless(
                 aad: &aad,
             },
         )
-        .map_err(|_| "Autentikasi/dekripsi pesan E2EE gagal (tampering/kunci salah).".to_string())?;
+        .map_err(|_| {
+            "Autentikasi/dekripsi pesan E2EE gagal (tampering/kunci salah).".to_string()
+        })?;
     postcard::from_bytes(&plain).map_err(|e| format!("Decode isi pesan E2EE rusak: {e}"))
 }
 
@@ -92,35 +100,53 @@ pub fn open_chat_payload_live(
     Ok(plain)
 }
 
-/// Client-side per-file E2EE encryption so attachments uploaded to server are ciphertext blobs.
-pub fn encrypt_attachment_bytes(plaintext: &[u8]) -> Result<(Vec<u8>, [u8; 32], [u8; 12]), String> {
+fn attachment_aad(channel_id: ChannelId, sender_id: UserId) -> [u8; 25] {
+    let mut aad = [0u8; 25];
+    aad[..9].copy_from_slice(b"CCORDATT4");
+    aad[9..17].copy_from_slice(&channel_id.to_le_bytes());
+    aad[17..25].copy_from_slice(&sender_id.to_le_bytes());
+    aad
+}
+
+pub type SealedAttachment = (Vec<u8>, [u8; 32], [u8; 12]);
+
+/// Client-side per-file E2EE encryption bound strictly to `(channel_id, sender_id)`.
+pub fn encrypt_attachment_bytes(
+    plaintext: &[u8],
+    channel_id: ChannelId,
+    sender_id: UserId,
+) -> Result<SealedAttachment, String> {
     let key = random_bytes::<32>()?;
     let nonce = random_bytes::<12>()?;
+    let aad = attachment_aad(channel_id, sender_id);
     let ct = ChaCha20Poly1305::new((&key).into())
         .encrypt(
             &Nonce::from(nonce),
             Payload {
                 msg: plaintext,
-                aad: b"CCORDATT3",
+                aad: &aad,
             },
         )
         .map_err(|_| "Enkripsi lampiran E2EE gagal.".to_string())?;
     Ok((ct, key, nonce))
 }
 
-/// Client-side attachment decryption using the secret `file_key` delivered inside E2EE messages.
+/// Client-side attachment decryption verifying `(channel_id, sender_id)` binding in AEAD AAD.
 pub fn decrypt_attachment_bytes(
     ciphertext: &[u8],
     file_key: &[u8; 32],
     file_nonce: &[u8; 12],
+    channel_id: ChannelId,
+    sender_id: UserId,
 ) -> Result<Vec<u8>, String> {
+    let aad = attachment_aad(channel_id, sender_id);
     ChaCha20Poly1305::new(file_key.into())
         .decrypt(
             &Nonce::from(*file_nonce),
             Payload {
                 msg: ciphertext,
-                aad: b"CCORDATT3",
+                aad: &aad,
             },
         )
-        .map_err(|_| "Dekripsi lampiran E2EE gagal.".to_string())
+        .map_err(|_| "Dekripsi lampiran E2EE gagal (tampering/cross-channel swap).".to_string())
 }

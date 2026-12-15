@@ -1,9 +1,9 @@
 use crate::control::{ClientHello, ControlClientFrame, ControlServerFrame, ServerHello};
 use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys};
 use crate::limits::{
-    ATTACHMENT_CHUNK_SIZE, MAX_AUTH_FRAME_LEN, MAX_CIPHERTEXT_MSG_LEN, MAX_MEMBERS_PER_EPOCH,
-    MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
-    MAX_UDP_PACKET_LEN, MAX_WRAPPED_KEY_LEN,
+    ATTACHMENT_CHUNK_SIZE, MAX_AUTH_FRAME_LEN, MAX_BLOBS_PER_MESSAGE, MAX_CIPHERTEXT_MSG_LEN,
+    MAX_MEMBERS_PER_EPOCH, MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN,
+    MAX_SERVER_FRAME_LEN, MAX_UDP_PACKET_LEN, MAX_WRAPPED_KEY_LEN,
 };
 use crate::voice::UdpVoiceWire;
 use serde::{Serialize, de::DeserializeOwned};
@@ -11,14 +11,20 @@ use serde::{Serialize, de::DeserializeOwned};
 pub fn encode_bounded<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, String> {
     let bytes = postcard::to_allocvec(value).map_err(|e| format!("Encode gagal: {e}"))?;
     if bytes.len() > max_len {
-        return Err(format!("Frame {} byte melebihi batas {max_len} byte.", bytes.len()));
+        return Err(format!(
+            "Frame {} byte melebihi batas {max_len} byte.",
+            bytes.len()
+        ));
     }
     Ok(bytes)
 }
 
 pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_len: usize) -> Result<T, String> {
     if bytes.is_empty() || bytes.len() > max_len {
-        return Err(format!("Ukuran frame ditolak ({} byte, maks {max_len}).", bytes.len()));
+        return Err(format!(
+            "Ukuran frame ditolak ({} byte, maks {max_len}).",
+            bytes.len()
+        ));
     }
     postcard::from_bytes(bytes).map_err(|e| format!("Decode gagal: {e}"))
 }
@@ -119,17 +125,29 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
         | ControlClientFrame::LoginWithToken { auth_proof, .. } => {
             validate_auth_proof(auth_proof)?;
         }
-        ControlClientFrame::SendMessage { envelope, .. }
-        | ControlClientFrame::EditMessage { envelope, .. } => {
-            if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
+        ControlClientFrame::SendMessage {
+            envelope,
+            blob_hashes,
+            ..
+        } => {
+            if envelope.ciphertext.is_empty()
+                || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN
+                || blob_hashes.len() > MAX_BLOBS_PER_MESSAGE
+            {
+                return Err("Payload atau daftar blob pesan tidak valid.".into());
+            }
+        }
+        ControlClientFrame::EditMessage { envelope, .. } => {
+            if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN
+            {
                 return Err("Ukuran ciphertext pesan tidak valid.".into());
             }
         }
         ControlClientFrame::ProposeGroupEpoch(prop) => validate_epoch_proposal(prop)?,
-        ControlClientFrame::UploadAttachmentChunk { data, .. } => {
-            if data.len() > ATTACHMENT_CHUNK_SIZE + 64 {
-                return Err("Ukuran chunk lampiran melebihi batas.".into());
-            }
+        ControlClientFrame::UploadAttachmentChunk { data, .. }
+            if data.len() > ATTACHMENT_CHUNK_SIZE + 64 =>
+        {
+            return Err("Ukuran chunk lampiran melebihi batas.".into());
         }
         _ => {}
     }

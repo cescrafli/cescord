@@ -117,6 +117,7 @@ fn proposal_signing_digest(prop: &GroupEpochProposal) -> [u8; 32] {
     let mut h = Hasher::new_derive_key(DOMAIN_GROUP_PROP);
     h.update(&prop.channel_id.to_le_bytes());
     h.update(&prop.expected_prev_epoch.to_le_bytes());
+    h.update(&prop.prev_epoch_hash);
     h.update(&prop.new_epoch.to_le_bytes());
     h.update(&prop.proposer_id.to_le_bytes());
     h.update(&prop.proposer_fp);
@@ -134,18 +135,36 @@ fn proposal_signing_digest(prop: &GroupEpochProposal) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Canonical cryptographic digest of a confirmed `GroupEpochProposal` for anti-equivocation hash chaining.
+pub fn group_proposal_hash(prop: &GroupEpochProposal) -> [u8; 32] {
+    let body = proposal_signing_digest(prop);
+    let mut h = Hasher::new_derive_key("CesCord-v4-EpochChainHash");
+    h.update(&body);
+    h.update(&(prop.ed25519_sig.len() as u32).to_le_bytes());
+    h.update(&prop.ed25519_sig);
+    h.update(&(prop.mldsa65_sig.len() as u32).to_le_bytes());
+    h.update(&prop.mldsa65_sig);
+    *h.finalize().as_bytes()
+}
+
 /// Generates a fresh 256-bit `ChannelEpochKey`, wraps it via Hybrid KEM (`X25519 + ML-KEM-768`)
-/// for every authorized recipient, and dual-signs the proposal with `Ed25519 + ML-DSA-65`.
+/// for every authorized recipient, binds it to `prev_epoch_hash`, and dual-signs with `Ed25519 + ML-DSA-65`.
 pub fn create_epoch_proposal(
     proposer: &HybridUserIdentity,
     proposer_id: UserId,
     channel_id: ChannelId,
     expected_prev_epoch: EpochId,
+    prev_epoch_hash: [u8; 32],
     new_epoch: EpochId,
     recipients: &[(UserId, PublicIdentityKeys)],
 ) -> Result<(ChannelEpochKey, GroupEpochProposal), String> {
     if new_epoch != expected_prev_epoch + 1 {
         return Err("Epoch baru harus berurutan (+1 dari epoch sebelumnya).".into());
+    }
+    if (expected_prev_epoch == 0 && prev_epoch_hash != [0u8; 32])
+        || (expected_prev_epoch > 0 && prev_epoch_hash == [0u8; 32])
+    {
+        return Err("prev_epoch_hash tidak konsisten dengan nomor expected_prev_epoch.".into());
     }
     if recipients.is_empty() || recipients.len() > MAX_MEMBERS_PER_EPOCH {
         return Err("Daftar penerima kunci grup kosong atau melebihi batas.".into());
@@ -174,10 +193,9 @@ pub fn create_epoch_proposal(
             return Err(format!("X25519 shared secret nol untuk penerima #{uid}."));
         }
 
-        let ek_arr = ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(
-            r_keys.mlkem768_ek.as_slice(),
-        )
-        .map_err(|_| "Panjang kunci ML-KEM-768 penerima tidak valid.".to_string())?;
+        let ek_arr =
+            ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(r_keys.mlkem768_ek.as_slice())
+                .map_err(|_| "Panjang kunci ML-KEM-768 penerima tidak valid.".to_string())?;
         let mlkem_ek = EncapsulationKey::<MlKem768>::new(&ek_arr)
             .map_err(|_| "Kunci ML-KEM-768 penerima ditolak FIPS 203.".to_string())?;
         let (mlkem_ct, ss_pqc_arr) = mlkem_ek.encapsulate();
@@ -185,13 +203,8 @@ pub fn create_epoch_proposal(
         ss_pqc.copy_from_slice(ss_pqc_arr.as_slice());
 
         let aad = wrap_aad(channel_id, new_epoch, proposer_id, *uid, &recipient_fp);
-        let wrap_key = combine_wrap_key(
-            &ss_classic,
-            &ss_pqc,
-            &sender_epk,
-            mlkem_ct.as_slice(),
-            &aad,
-        );
+        let wrap_key =
+            combine_wrap_key(&ss_classic, &ss_pqc, &sender_epk, mlkem_ct.as_slice(), &aad);
         let wrapped_epoch_secret = ChaCha20Poly1305::new((&*wrap_key).into())
             .encrypt(
                 &wrap_nonce(new_epoch),
@@ -214,6 +227,7 @@ pub fn create_epoch_proposal(
     let mut proposal = GroupEpochProposal {
         channel_id,
         expected_prev_epoch,
+        prev_epoch_hash,
         new_epoch,
         proposer_id,
         proposer_fp: proposer.fingerprint(),
@@ -230,13 +244,18 @@ pub fn create_epoch_proposal(
     Ok((epoch_key, proposal))
 }
 
-/// Validates proposal dual-signature + roster binding without decrypting private envelopes (usable by server too).
+/// Validates proposal dual-signature, chain linkage invariant, + roster binding without decrypting private envelopes.
 pub fn verify_epoch_proposal_signature(
     proposal: &GroupEpochProposal,
     proposer_keys: &PublicIdentityKeys,
 ) -> Result<(), String> {
     if proposal.new_epoch != proposal.expected_prev_epoch.saturating_add(1) {
         return Err("Nomor epoch proposal tidak berurutan.".into());
+    }
+    if (proposal.expected_prev_epoch == 0 && proposal.prev_epoch_hash != [0u8; 32])
+        || (proposal.expected_prev_epoch > 0 && proposal.prev_epoch_hash == [0u8; 32])
+    {
+        return Err("Rantai prev_epoch_hash pada proposal tidak valid.".into());
     }
     if user_bundle_fingerprint(proposer_keys) != proposal.proposer_fp {
         return Err("Fingerprint pengusul proposal epoch tidak cocok dengan bundle kunci.".into());
@@ -273,7 +292,9 @@ pub fn open_epoch_proposal(
         .envelopes
         .iter()
         .find(|e| e.recipient_id == recipient_id && e.recipient_fp == my_fp)
-        .ok_or_else(|| "Anda tidak termasuk dalam amplop penerima epoch ini (atau di-kick).".to_string())?;
+        .ok_or_else(|| {
+            "Anda tidak termasuk dalam amplop penerima epoch ini (atau di-kick).".to_string()
+        })?;
 
     let static_x = recipient.x25519_secret();
     let sender_epk = X25519PublicKey::from(env.sender_x25519_epk);
@@ -370,11 +391,12 @@ impl ReplayWindow {
     }
 }
 
-/// Client-side E2EE keyring managing active & historical `ChannelEpochKey`s and monotonic counters.
+/// Client-side E2EE keyring managing active & historical `ChannelEpochKey`s, post-kick epoch floors, and monotonic counters.
 #[derive(Default)]
 pub struct ChannelKeyring {
     keys: HashMap<(ChannelId, EpochId), ChannelEpochKey>,
     active_epoch: HashMap<ChannelId, EpochId>,
+    min_live_epoch: HashMap<ChannelId, EpochId>,
     tx_text_seq: HashMap<(ChannelId, EpochId), u64>,
     tx_voice_seq: HashMap<(ChannelId, EpochId), u64>,
     live_text_replay: HashMap<(ChannelId, EpochId, UserId), ReplayWindow>,
@@ -390,6 +412,21 @@ impl ChannelKeyring {
         if ep > *cur {
             *cur = ep;
         }
+    }
+
+    pub fn raise_min_live_epoch(&mut self, channel_id: ChannelId, min_epoch: EpochId) {
+        let entry = self.min_live_epoch.entry(channel_id).or_insert(0);
+        if min_epoch > *entry {
+            *entry = min_epoch;
+        }
+    }
+
+    pub fn min_live_epoch(&self, channel_id: ChannelId) -> EpochId {
+        self.min_live_epoch.get(&channel_id).copied().unwrap_or(0)
+    }
+
+    pub fn is_epoch_allowed_live(&self, channel_id: ChannelId, epoch: EpochId) -> bool {
+        epoch >= self.min_live_epoch(channel_id)
     }
 
     pub fn active_epoch(&self, channel_id: ChannelId) -> EpochId {

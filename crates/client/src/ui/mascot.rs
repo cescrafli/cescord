@@ -5,6 +5,7 @@ use crate::ui::theme::{
 use cescord_proto::PresenceStatus;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_duck_avatar_with_status(
     painter: &egui::Painter,
     center: Pos2,
@@ -62,8 +63,16 @@ pub fn draw_duck_avatar_with_status(
     let eye_y = center.y - radius * 0.20;
     let eye_dx = radius * 0.31;
     let eye_r = (radius * 0.14).max(1.5);
-    painter.circle_filled(Pos2::new(center.x - eye_dx, eye_y), eye_r, Color32::from_rgb(24, 24, 28));
-    painter.circle_filled(Pos2::new(center.x + eye_dx, eye_y), eye_r, Color32::from_rgb(24, 24, 28));
+    painter.circle_filled(
+        Pos2::new(center.x - eye_dx, eye_y),
+        eye_r,
+        Color32::from_rgb(24, 24, 28),
+    );
+    painter.circle_filled(
+        Pos2::new(center.x + eye_dx, eye_y),
+        eye_r,
+        Color32::from_rgb(24, 24, 28),
+    );
     painter.circle_filled(
         Pos2::new(center.x - eye_dx - eye_r * 0.25, eye_y - eye_r * 0.25),
         (eye_r * 0.34).max(0.7),
@@ -75,8 +84,11 @@ pub fn draw_duck_avatar_with_status(
         Color32::WHITE,
     );
 
-    let mouth_open = (talk_amount.clamp(0.0, 1.0) * radius * 0.32)
-        .max(if speaking { radius * 0.14 } else { 0.0 });
+    let mouth_open = (talk_amount.clamp(0.0, 1.0) * radius * 0.32).max(if speaking {
+        radius * 0.14
+    } else {
+        0.0
+    });
     let beak_top = Rect::from_center_size(
         Pos2::new(center.x, center.y + radius * 0.16),
         Vec2::new(radius * 0.76, radius * 0.23),
@@ -146,13 +158,23 @@ pub fn build_window_icon() -> egui::IconData {
             let dist = (dx * dx + dy * dy).sqrt();
             let (r, g, b, a) = if dist <= 14.5 {
                 if dist >= 12.8 {
-                    (ACCENT_QUANTUM.r(), ACCENT_QUANTUM.g(), ACCENT_QUANTUM.b(), 255)
+                    (
+                        ACCENT_QUANTUM.r(),
+                        ACCENT_QUANTUM.g(),
+                        ACCENT_QUANTUM.b(),
+                        255,
+                    )
                 } else if dy > 2.0 && dy < 8.5 && dx.abs() < 6.0 {
                     (244, 128, 36, 255)
                 } else if (dy + 3.0).abs() < 2.1 && (dx.abs() - 4.5).abs() < 2.1 {
                     (24, 24, 28, 255)
                 } else {
-                    (ACCENT_DUCK_GOLD.r(), ACCENT_DUCK_GOLD.g(), ACCENT_DUCK_GOLD.b(), 255)
+                    (
+                        ACCENT_DUCK_GOLD.r(),
+                        ACCENT_DUCK_GOLD.g(),
+                        ACCENT_DUCK_GOLD.b(),
+                        255,
+                    )
                 }
             } else {
                 (0, 0, 0, 0)

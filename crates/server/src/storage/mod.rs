@@ -20,8 +20,11 @@ pub struct ServerStorage {
 }
 
 impl ServerStorage {
-    /// Opens (or migrates `v2 -> v3` + seeds) local `redb` database and loads/creates Hybrid PQC identity.
-    pub fn open(data_dir: &Path, server_name: String) -> Result<(Self, HybridServerIdentity), String> {
+    pub fn open(
+        data_dir: &Path,
+        server_name: String,
+        orphan_blob_ttl_ms: u64,
+    ) -> Result<(Self, HybridServerIdentity), String> {
         fs::create_dir_all(data_dir).map_err(|e| format!("Gagal buat direktori data: {e}"))?;
         let attachments_dir = data_dir.join("attachments");
         fs::create_dir_all(&attachments_dir)
@@ -34,29 +37,34 @@ impl ServerStorage {
             HybridServerIdentity::from_seed_bytes(&bytes)?
         } else {
             let id = HybridServerIdentity::generate()?;
-            fs::write(&identity_path, &*id.to_seed_bytes())
+            fs::write(&identity_path, *id.to_seed_bytes())
                 .map_err(|e| format!("Gagal simpan server_identity.key: {e}"))?;
             id
         };
 
+        let v4_path = data_dir.join("cescord_server_v4.redb");
         let v3_path = data_dir.join("cescord_server_v3.redb");
         let v2_path = data_dir.join("cescord_server_v2.redb");
-        if !v3_path.exists() && v2_path.exists() {
-            fs::copy(&v2_path, &v3_path)
-                .map_err(|e| format!("Gagal menyalin database v2 untuk migrasi ke v3: {e}"))?;
+        if !v4_path.exists() {
+            if v3_path.exists() {
+                fs::copy(&v3_path, &v4_path)
+                    .map_err(|e| format!("Gagal menyalin database v3 untuk migrasi ke v4: {e}"))?;
+            } else if v2_path.exists() {
+                fs::copy(&v2_path, &v4_path)
+                    .map_err(|e| format!("Gagal menyalin database v2 untuk migrasi ke v4: {e}"))?;
+            }
         }
 
-        let db = Database::create(&v3_path).map_err(|e| format!("Gagal buka redb v3: {e}"))?;
+        let db = Database::create(&v4_path).map_err(|e| format!("Gagal buka redb v4: {e}"))?;
         ensure_migrated_and_seeded(&db, &server_name)?;
 
-        Ok((
-            Self {
-                db,
-                attachments_dir,
-                server_name,
-            },
-            identity,
-        ))
+        let storage = Self {
+            db,
+            attachments_dir,
+            server_name,
+        };
+        let _ = storage.blobs().gc_orphan_blobs(orphan_blob_ttl_ms);
+        Ok((storage, identity))
     }
 
     pub fn users(&self) -> UsersRepo<'_> {

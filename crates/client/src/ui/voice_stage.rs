@@ -1,35 +1,40 @@
-use crate::core::state::ActiveSession;
 use crate::ui::icons::{
-    draw_headphone_icon, draw_mic_icon, draw_phone_hangup_icon, draw_shield_icon,
-    draw_signal_bars, draw_speaker_icon, icon_button,
+    draw_headphone_icon, draw_mic_icon, draw_phone_hangup_icon, draw_shield_icon, draw_signal_bars,
+    draw_speaker_icon, icon_button,
 };
 use crate::ui::mascot::draw_duck_avatar_with_status;
 use crate::ui::theme::{
     ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_COMPOSER, BG_FLOATING, BG_SECONDARY, STATUS_DND,
     STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
+use cescord_client_core::core::state::ActiveSession;
 use cescord_proto::{ControlClientFrame, SoundEffect, VoicePayloadKind};
-use egui::{Align, Button, CentralPanel, Color32, Frame, Layout, Panel, RichText, Sense, Stroke, Vec2};
+use egui::{
+    Align, Button, CentralPanel, Color32, Frame, Layout, Panel, RichText, Sense, Stroke, Vec2,
+};
 
 pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
     let voice_ch_id = sess.me.voice_channel.unwrap_or(0);
-    let ch_info = sess
-        .channels
-        .iter()
-        .find(|c| c.id == voice_ch_id)
-        .cloned();
+    let ch_info = sess.channels.iter().find(|c| c.id == voice_ch_id).cloned();
 
     CentralPanel::default_margins()
         .frame(Frame::NONE.fill(Color32::from_rgb(20, 21, 24)))
         .show(ui, |ui| {
             Panel::top("voice_stage_header")
                 .exact_size(48.0)
-                .frame(Frame::NONE.fill(Color32::from_rgb(20, 21, 24)).inner_margin(egui::Margin::symmetric(16, 8)))
+                .frame(
+                    Frame::NONE
+                        .fill(Color32::from_rgb(20, 21, 24))
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         let (sr, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         draw_speaker_icon(ui.painter(), sr.center(), 8.0, STATUS_ONLINE);
-                        let name = ch_info.as_ref().map(|c| c.name.as_str()).unwrap_or("Voice Channel");
+                        let name = ch_info
+                            .as_ref()
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("Voice Channel");
                         ui.label(RichText::new(name).strong().size(16.0).color(TEXT_PRIMARY));
 
                         let (sh, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -45,15 +50,24 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             if ui.button("Back to Text Chat").clicked() {
                                 sess.show_voice_stage = false;
                             }
-                            let (sig, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            let (sig, _) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                             draw_signal_bars(ui.painter(), sig.center(), 7.5, sess.latency_ms);
-                            ui.label(RichText::new(format!("{} ms", sess.latency_ms)).size(11.5).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(format!("{} ms", sess.latency_ms))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
                         });
                     });
                 });
 
             Panel::bottom("voice_stage_controls")
-                .frame(Frame::NONE.fill(Color32::from_rgb(20, 21, 24)).inner_margin(egui::Margin::symmetric(16, 14)))
+                .frame(
+                    Frame::NONE
+                        .fill(Color32::from_rgb(20, 21, 24))
+                        .inner_margin(egui::Margin::symmetric(16, 14)),
+                )
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         Frame::NONE
@@ -68,7 +82,11 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     let mute = icon_button(
                                         ui,
                                         Vec2::splat(42.0),
-                                        Some(if sess.me.muted { STATUS_DND } else { BG_COMPOSER }),
+                                        Some(if sess.me.muted {
+                                            STATUS_DND
+                                        } else {
+                                            BG_COMPOSER
+                                        }),
                                         if sess.me.muted { "Unmute" } else { "Mute" },
                                         |p, c, r, col| draw_mic_icon(p, c, r, col, sess.me.muted),
                                         Color32::WHITE,
@@ -88,9 +106,19 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     let deaf = icon_button(
                                         ui,
                                         Vec2::splat(42.0),
-                                        Some(if sess.me.deafened { STATUS_DND } else { BG_COMPOSER }),
-                                        if sess.me.deafened { "Undeafen" } else { "Deafen" },
-                                        |p, c, r, col| draw_headphone_icon(p, c, r, col, sess.me.deafened),
+                                        Some(if sess.me.deafened {
+                                            STATUS_DND
+                                        } else {
+                                            BG_COMPOSER
+                                        }),
+                                        if sess.me.deafened {
+                                            "Undeafen"
+                                        } else {
+                                            "Deafen"
+                                        },
+                                        |p, c, r, col| {
+                                            draw_headphone_icon(p, c, r, col, sess.me.deafened)
+                                        },
                                         Color32::WHITE,
                                         Color32::WHITE,
                                     );
@@ -107,7 +135,12 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
 
                                     for eff in SoundEffect::ALL {
                                         if ui
-                                            .add_sized([92.0, 34.0], Button::new(eff.label()).fill(BG_SECONDARY).corner_radius(17.0))
+                                            .add_sized(
+                                                [92.0, 34.0],
+                                                Button::new(eff.label())
+                                                    .fill(BG_SECONDARY)
+                                                    .corner_radius(17.0),
+                                            )
                                             .clicked()
                                         {
                                             if let Some(ref voice) = sess.voice {
@@ -154,10 +187,15 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         let speaking = if is_me {
                             sess.voice.as_ref().is_some_and(|v| v.is_local_speaking())
                         } else {
-                            sess.voice.as_ref().is_some_and(|v| v.is_user_speaking(u.id))
+                            sess.voice
+                                .as_ref()
+                                .is_some_and(|v| v.is_user_speaking(u.id))
                         };
                         let talk = if is_me {
-                            sess.voice.as_ref().map(|v| v.local_mic_level() * 6.0).unwrap_or(0.0)
+                            sess.voice
+                                .as_ref()
+                                .map(|v| v.local_mic_level() * 6.0)
+                                .unwrap_or(0.0)
                         } else if speaking {
                             0.85
                         } else {
@@ -176,13 +214,18 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             .inner_margin(16.0)
                             .stroke(Stroke::new(
                                 if speaking { 2.5 } else { 1.0 },
-                                if speaking { STATUS_ONLINE } else { Color32::from_rgb(50, 52, 58) },
+                                if speaking {
+                                    STATUS_ONLINE
+                                } else {
+                                    Color32::from_rgb(50, 52, 58)
+                                },
                             ))
                             .show(ui, |ui| {
                                 ui.set_min_size(Vec2::new(220.0, 170.0));
                                 ui.vertical_centered(|ui| {
                                     ui.add_space(16.0);
-                                    let (ar, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
+                                    let (ar, _) =
+                                        ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
                                     draw_duck_avatar_with_status(
                                         ui.painter(),
                                         ar.center(),
@@ -195,16 +238,43 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     );
                                     ui.add_space(12.0);
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&u.display_name).strong().size(15.0).color(TEXT_PRIMARY));
+                                        ui.label(
+                                            RichText::new(&u.display_name)
+                                                .strong()
+                                                .size(15.0)
+                                                .color(TEXT_PRIMARY),
+                                        );
                                         if u.deafened {
-                                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                            draw_headphone_icon(ui.painter(), dr.center(), 7.0, STATUS_DND, true);
+                                            let (dr, _) = ui.allocate_exact_size(
+                                                Vec2::splat(18.0),
+                                                Sense::hover(),
+                                            );
+                                            draw_headphone_icon(
+                                                ui.painter(),
+                                                dr.center(),
+                                                7.0,
+                                                STATUS_DND,
+                                                true,
+                                            );
                                         } else if u.muted {
-                                            let (mr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                            draw_mic_icon(ui.painter(), mr.center(), 7.0, STATUS_DND, true);
+                                            let (mr, _) = ui.allocate_exact_size(
+                                                Vec2::splat(18.0),
+                                                Sense::hover(),
+                                            );
+                                            draw_mic_icon(
+                                                ui.painter(),
+                                                mr.center(),
+                                                7.0,
+                                                STATUS_DND,
+                                                true,
+                                            );
                                         }
                                     });
-                                    ui.label(RichText::new(u.role.label()).size(11.0).color(ACCENT_DUCK_GOLD));
+                                    ui.label(
+                                        RichText::new(u.role.label())
+                                            .size(11.0)
+                                            .color(ACCENT_DUCK_GOLD),
+                                    );
                                 });
                             });
                         ui.add_space(12.0);

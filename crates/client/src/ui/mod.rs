@@ -1,6 +1,6 @@
 pub mod auth_view;
-pub mod channel_sidebar;
-pub mod chat_view;
+pub mod cache;
+pub mod chat;
 pub mod icons;
 pub mod markdown;
 pub mod mascot;
@@ -8,24 +8,25 @@ pub mod member_list;
 pub mod modals;
 pub mod server_rail;
 pub mod settings_overlay;
+pub mod sidebar;
 pub mod theme;
 pub mod titlebar;
 pub mod voice_stage;
 
-use crate::core::state::{ActiveSession, AppController, SessionMode};
+use crate::ui::cache::UiCaches;
 use crate::ui::theme::{apply_cescord_theme, current_process_ram_mb};
+use cescord_client_core::core::state::{ActiveSession, AppController, SessionMode};
 use cescord_crypto::identity::format_fingerprint_short;
 use cescord_proto::{ChannelKind, ControlClientFrame};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
-/// Thin `eframe::App` shell: delegates all networking, E2EE, & state transitions to `AppController`.
+/// Thin `eframe::App` shell: delegates all networking, E2EE, & state transitions to `cescord-client-core`.
 pub struct CesCordApp {
     controller: AppController,
-    image_cache: HashMap<[u8; 32], egui::TextureHandle>,
+    caches: UiCaches,
     last_ram_check: Instant,
     cached_ram_mb: f64,
     fps_smooth: f32,
@@ -36,7 +37,7 @@ impl CesCordApp {
         apply_cescord_theme(&cc.egui_ctx);
         Self {
             controller: AppController::new(rt, data_root),
-            image_cache: HashMap::new(),
+            caches: UiCaches::default(),
             last_ram_check: Instant::now() - Duration::from_secs(5),
             cached_ram_mb: current_process_ram_mb(),
             fps_smooth: 60.0,
@@ -59,7 +60,7 @@ impl eframe::App for CesCordApp {
                 color_img,
                 egui::TextureOptions::LINEAR,
             );
-            self.image_cache.insert(img.hash, tex);
+            self.caches.images.insert(img.hash, tex);
         }
         for (fname, data) in save_dialogs {
             if let Some(path) = rfd::FileDialog::new().set_file_name(&fname).save_file() {
@@ -98,7 +99,7 @@ impl eframe::App for CesCordApp {
                     }
                 } else {
                     server_rail::render_server_rail(sess, ui);
-                    channel_sidebar::render_channel_sidebar(sess, ui);
+                    sidebar::render_channel_sidebar(sess, ui);
 
                     let is_dm = sess
                         .channels
@@ -113,7 +114,7 @@ impl eframe::App for CesCordApp {
                     if sess.show_voice_stage {
                         voice_stage::render_voice_stage(sess, ui);
                     } else {
-                        chat_view::render_chat_stage(sess, &self.image_cache, ui, &banner);
+                        chat::render_chat_stage(sess, &mut self.caches, ui, &banner);
                     }
 
                     modals::render_workspace_modals(sess, &ctx, &data_root);

@@ -82,7 +82,9 @@ pub fn card_frame() -> egui::Frame {
 #[cfg(windows)]
 pub fn current_process_ram_mb() -> f64 {
     use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     unsafe {

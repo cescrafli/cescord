@@ -17,11 +17,15 @@ impl TokenBucket {
     }
 
     pub fn allow(&mut self, capacity: f64, refill_per_sec: f64) -> bool {
+        self.allow_cost(capacity, refill_per_sec, 1.0)
+    }
+
+    pub fn allow_cost(&mut self, capacity: f64, refill_per_sec: f64, cost: f64) -> bool {
         let elapsed = self.last.elapsed().as_secs_f64();
         self.last = Instant::now();
         self.tokens = (self.tokens + elapsed * refill_per_sec).min(capacity);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= cost {
+            self.tokens -= cost;
             true
         } else {
             false
@@ -29,24 +33,32 @@ impl TokenBucket {
     }
 }
 
-/// Limits per-IP PQC handshakes to mitigate CPU exhaustion floods.
+/// Bounded per-IP handshake rate limiter preventing unbounded HashMap OOM or CPU floods.
 pub struct HandshakeRateLimiter {
+    max_entries: usize,
     buckets: Mutex<HashMap<IpAddr, TokenBucket>>,
 }
 
-impl Default for HandshakeRateLimiter {
-    fn default() -> Self {
+impl HandshakeRateLimiter {
+    pub fn new(max_entries: usize) -> Self {
         Self {
+            max_entries: max_entries.max(64),
             buckets: Mutex::new(HashMap::new()),
         }
     }
-}
 
-impl HandshakeRateLimiter {
     pub async fn check(&self, ip: IpAddr) -> bool {
         let mut guard = self.buckets.lock().await;
-        if guard.len() > 2048 {
-            guard.retain(|_, b| b.last.elapsed().as_secs() < 120);
+        if guard.len() >= self.max_entries && !guard.contains_key(&ip) {
+            guard.retain(|_, b| b.last.elapsed().as_secs() < 90);
+            if guard.len() >= self.max_entries
+                && let Some(oldest_ip) = guard
+                    .iter()
+                    .max_by_key(|(_, b)| b.last.elapsed())
+                    .map(|(k, _)| *k)
+            {
+                guard.remove(&oldest_ip);
+            }
         }
         let entry = guard.entry(ip).or_insert_with(|| TokenBucket::new(16.0));
         entry.allow(16.0, 6.0)

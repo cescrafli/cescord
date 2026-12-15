@@ -2,7 +2,9 @@ use crate::storage::schema::{
     SESSIONS_TABLE, StoredSession, StoredUser, USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE,
     alloc_id, now_unix_ms,
 };
-use cescord_crypto::auth::{hash_password, random_bytes, token_digest, verify_auth_proof, verify_password};
+use cescord_crypto::auth::{
+    hash_password, random_bytes, token_digest, verify_auth_proof, verify_password,
+};
 use cescord_crypto::identity::validate_public_identity_keys;
 use cescord_proto::{
     AuthProof, PresenceStatus, PublicIdentityKeys, Role, UserId, UserProfile, UserPublicBundle,
@@ -14,6 +16,7 @@ pub struct UsersRepo<'a> {
 }
 
 impl<'a> UsersRepo<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn register_user(
         &self,
         username: &str,
@@ -50,8 +53,14 @@ impl<'a> UsersRepo<'a> {
 
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let user_id = {
-            let usernames = write_txn.open_table(USERNAMES_TABLE).map_err(|e| e.to_string())?;
-            if usernames.get(lower.as_str()).map_err(|e| e.to_string())?.is_some() {
+            let usernames = write_txn
+                .open_table(USERNAMES_TABLE)
+                .map_err(|e| e.to_string())?;
+            if usernames
+                .get(lower.as_str())
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
                 return Err("Username sudah dipakai pengguna lain.".into());
             }
             alloc_id(&write_txn, "next_user_id")?
@@ -78,19 +87,27 @@ impl<'a> UsersRepo<'a> {
         };
 
         {
-            let mut users = write_txn.open_table(USERS_TABLE).map_err(|e| e.to_string())?;
+            let mut users = write_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
             users
                 .insert(user_id, postcard::to_allocvec(&stored).unwrap().as_slice())
                 .map_err(|e| e.to_string())?;
-            let mut usernames = write_txn.open_table(USERNAMES_TABLE).map_err(|e| e.to_string())?;
+            let mut usernames = write_txn
+                .open_table(USERNAMES_TABLE)
+                .map_err(|e| e.to_string())?;
             usernames
                 .insert(lower.as_str(), user_id)
                 .map_err(|e| e.to_string())?;
-            let mut bundles = write_txn.open_table(USER_BUNDLES_TABLE).map_err(|e| e.to_string())?;
+            let mut bundles = write_txn
+                .open_table(USER_BUNDLES_TABLE)
+                .map_err(|e| e.to_string())?;
             bundles
                 .insert(user_id, postcard::to_allocvec(&bundle).unwrap().as_slice())
                 .map_err(|e| e.to_string())?;
-            let mut sessions = write_txn.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+            let mut sessions = write_txn
+                .open_table(SESSIONS_TABLE)
+                .map_err(|e| e.to_string())?;
             let sess = StoredSession {
                 user_id,
                 expires_unix_ms: expires,
@@ -112,13 +129,17 @@ impl<'a> UsersRepo<'a> {
     ) -> Result<(UserProfile, [u8; 32]), String> {
         let lower = username.trim().to_ascii_lowercase();
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let usernames = read_txn.open_table(USERNAMES_TABLE).map_err(|e| e.to_string())?;
+        let usernames = read_txn
+            .open_table(USERNAMES_TABLE)
+            .map_err(|e| e.to_string())?;
         let user_id = usernames
             .get(lower.as_str())
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Username atau password salah.".to_string())?
             .value();
-        let users = read_txn.open_table(USERS_TABLE).map_err(|e| e.to_string())?;
+        let users = read_txn
+            .open_table(USERS_TABLE)
+            .map_err(|e| e.to_string())?;
         let stored: StoredUser = postcard::from_bytes(
             users
                 .get(user_id)
@@ -128,7 +149,9 @@ impl<'a> UsersRepo<'a> {
         )
         .map_err(|e| e.to_string())?;
 
-        let bundles = read_txn.open_table(USER_BUNDLES_TABLE).map_err(|e| e.to_string())?;
+        let bundles = read_txn
+            .open_table(USER_BUNDLES_TABLE)
+            .map_err(|e| e.to_string())?;
         let bundle: UserPublicBundle = postcard::from_bytes(
             bundles
                 .get(user_id)
@@ -156,7 +179,9 @@ impl<'a> UsersRepo<'a> {
         };
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            let mut sessions = write_txn.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+            let mut sessions = write_txn
+                .open_table(SESSIONS_TABLE)
+                .map_err(|e| e.to_string())?;
             sessions
                 .insert(&t_digest, postcard::to_allocvec(&sess).unwrap().as_slice())
                 .map_err(|e| e.to_string())?;
@@ -173,23 +198,31 @@ impl<'a> UsersRepo<'a> {
     ) -> Result<UserProfile, String> {
         let t_digest = token_digest(token);
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let sessions = read_txn.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+        let sessions = read_txn
+            .open_table(SESSIONS_TABLE)
+            .map_err(|e| e.to_string())?;
         let raw_sess = sessions
             .get(&t_digest)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Sesi tidak valid atau kedaluwarsa.".to_string())?;
-        let sess: StoredSession = postcard::from_bytes(raw_sess.value()).map_err(|e| e.to_string())?;
+        let sess: StoredSession =
+            postcard::from_bytes(raw_sess.value()).map_err(|e| e.to_string())?;
         if sess.expires_unix_ms < now_unix_ms() {
             return Err("Sesi sudah kedaluwarsa. Silakan login ulang.".into());
         }
-        let users = read_txn.open_table(USERS_TABLE).map_err(|e| e.to_string())?;
+        let users = read_txn
+            .open_table(USERS_TABLE)
+            .map_err(|e| e.to_string())?;
         let raw_user = users
             .get(sess.user_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Akun sudah tidak ada.".to_string())?;
-        let stored: StoredUser = postcard::from_bytes(raw_user.value()).map_err(|e| e.to_string())?;
+        let stored: StoredUser =
+            postcard::from_bytes(raw_user.value()).map_err(|e| e.to_string())?;
 
-        let bundles = read_txn.open_table(USER_BUNDLES_TABLE).map_err(|e| e.to_string())?;
+        let bundles = read_txn
+            .open_table(USER_BUNDLES_TABLE)
+            .map_err(|e| e.to_string())?;
         let bundle: UserPublicBundle = postcard::from_bytes(
             bundles
                 .get(sess.user_id)
@@ -223,12 +256,15 @@ impl<'a> UsersRepo<'a> {
     {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let updated = {
-            let mut users = write_txn.open_table(USERS_TABLE).map_err(|e| e.to_string())?;
+            let mut users = write_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = users
                 .get(user_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "User tidak ditemukan.".to_string())?;
-            let mut stored: StoredUser = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            let mut stored: StoredUser =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
             mutate(&mut stored);
             users
@@ -242,7 +278,9 @@ impl<'a> UsersRepo<'a> {
 
     pub fn get_bundle(&self, user_id: UserId) -> Result<Option<UserPublicBundle>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let bundles = read_txn.open_table(USER_BUNDLES_TABLE).map_err(|e| e.to_string())?;
+        let bundles = read_txn
+            .open_table(USER_BUNDLES_TABLE)
+            .map_err(|e| e.to_string())?;
         let Some(raw) = bundles.get(user_id).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
@@ -253,11 +291,14 @@ impl<'a> UsersRepo<'a> {
 
     pub fn list_all_users(&self) -> Result<Vec<UserProfile>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let users = read_txn.open_table(USERS_TABLE).map_err(|e| e.to_string())?;
+        let users = read_txn
+            .open_table(USERS_TABLE)
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for entry in users.iter().map_err(|e| e.to_string())? {
             let (_, val) = entry.map_err(|e| e.to_string())?;
-            let stored: StoredUser = postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
+            let stored: StoredUser =
+                postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
             out.push(stored.to_profile(false));
         }
         Ok(out)
@@ -265,7 +306,9 @@ impl<'a> UsersRepo<'a> {
 
     pub fn list_all_bundles(&self) -> Result<Vec<UserPublicBundle>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let bundles = read_txn.open_table(USER_BUNDLES_TABLE).map_err(|e| e.to_string())?;
+        let bundles = read_txn
+            .open_table(USER_BUNDLES_TABLE)
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for entry in bundles.iter().map_err(|e| e.to_string())? {
             let (_, val) = entry.map_err(|e| e.to_string())?;
@@ -278,7 +321,9 @@ impl<'a> UsersRepo<'a> {
     pub fn revoke_user_sessions(&self, target_user_id: UserId) -> Result<(), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            let mut sessions = write_txn.open_table(SESSIONS_TABLE).map_err(|e| e.to_string())?;
+            let mut sessions = write_txn
+                .open_table(SESSIONS_TABLE)
+                .map_err(|e| e.to_string())?;
             let to_remove: Vec<[u8; 32]> = sessions
                 .iter()
                 .map_err(|e| e.to_string())?

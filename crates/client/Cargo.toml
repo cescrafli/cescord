@@ -8,25 +8,14 @@ name = "cescord"
 path = "src/main.rs"
 
 [dependencies]
+cescord-client-core.workspace = true
 cescord-proto.workspace = true
 cescord-crypto.workspace = true
 
 tokio.workspace = true
-serde.workspace = true
-postcard.workspace = true
-redb.workspace = true
-blake3.workspace = true
-zeroize.workspace = true
-
-cpal.workspace = true
 eframe.workspace = true
 egui.workspace = true
-image.workspace = true
 rfd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[dev-dependencies]
-cescord-server = { path = "../server" }
-

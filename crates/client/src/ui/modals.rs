@@ -1,7 +1,9 @@
-use crate::core::controller::{accept_peer_tofu_conflict, ensure_channel_epoch, join_voice_channel, switch_text_or_dm_channel};
-use crate::core::state::ActiveSession;
 use crate::ui::theme::{
     ACCENT_BLURPLE, ACCENT_QUANTUM, BG_FLOATING, BG_SECONDARY, STATUS_DND, TEXT_MUTED,
+};
+use cescord_client_core::core::state::ActiveSession;
+use cescord_client_core::core::{
+    accept_peer_tofu_conflict, ensure_channel_epoch, join_voice_channel, switch_text_or_dm_channel,
 };
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
 use cescord_proto::{ChannelKind, ControlClientFrame};
@@ -20,7 +22,12 @@ pub(crate) fn render_workspace_modals(
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
-            .frame(Frame::NONE.fill(BG_FLOATING).corner_radius(10.0).inner_margin(14.0))
+            .frame(
+                Frame::NONE
+                    .fill(BG_FLOATING)
+                    .corner_radius(10.0)
+                    .inner_margin(14.0),
+            )
             .show(ctx, |ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut sess.quick_switcher_query)
@@ -42,12 +49,17 @@ pub(crate) fn render_workspace_modals(
                         ChannelKind::DirectMessage => format!("DM: {}", ch.name),
                     };
                     if ui
-                        .add_sized([ui.available_width(), 28.0], Button::new(label).fill(BG_SECONDARY))
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            Button::new(label).fill(BG_SECONDARY),
+                        )
                         .clicked()
                     {
                         match ch.kind {
                             ChannelKind::WarungSuara => join_voice_channel(sess, ch.id),
-                            ChannelKind::DirectMessage => switch_text_or_dm_channel(sess, ch.id, true),
+                            ChannelKind::DirectMessage => {
+                                switch_text_or_dm_channel(sess, ch.id, true)
+                            }
                             ChannelKind::WarungTeks => {
                                 sess.selected_guild = ch.guild_id;
                                 switch_text_or_dm_channel(sess, ch.id, false);
@@ -73,7 +85,12 @@ pub(crate) fn render_workspace_modals(
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .frame(Frame::NONE.fill(BG_FLOATING).corner_radius(10.0).inner_margin(14.0))
+            .frame(
+                Frame::NONE
+                    .fill(BG_FLOATING)
+                    .corner_radius(10.0)
+                    .inner_margin(14.0),
+            )
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new("TRUE E2EE + HYBRID CLASSICAL + POST-QUANTUM")
@@ -90,21 +107,49 @@ pub(crate) fn render_workspace_modals(
                 ui.label(format!("Channel Group Key Epoch: #{active_group_epoch}"));
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Server TOFU FP: {short_fp}")).strong());
-                ui.label(RichText::new(hex_fp).monospace().size(10.5).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(hex_fp)
+                        .monospace()
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add(Button::new("Rotate Transport Key").fill(ACCENT_BLURPLE)).clicked() {
+                    if ui
+                        .add(Button::new("Rotate Transport Key").fill(ACCENT_BLURPLE))
+                        .clicked()
+                    {
                         sess.conn.send(ControlClientFrame::RekeyNotice);
                     }
-                    if ui.add(Button::new("Rotate Channel Epoch").fill(ACCENT_BLURPLE)).clicked() {
+                    if ui
+                        .add(Button::new("Rotate Channel Epoch").fill(ACCENT_BLURPLE))
+                        .clicked()
+                    {
                         ensure_channel_epoch(sess, sess.selected_channel, true);
                     }
                 });
 
+                if !sess.equivocation_alerts.is_empty() {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("SERVER EQUIVOCATION / SPLIT-BRAIN ALERTS")
+                            .strong()
+                            .color(STATUS_DND),
+                    );
+                    for alert in &sess.equivocation_alerts {
+                        ui.colored_label(STATUS_DND, alert);
+                    }
+                }
+
                 if !peer_conflicts.is_empty() {
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("PEER KEY CHANGE WARNINGS (TOFU)").strong().color(STATUS_DND));
+                    ui.label(
+                        RichText::new("PEER KEY CHANGE WARNINGS (TOFU)")
+                            .strong()
+                            .color(STATUS_DND),
+                    );
                     for c in peer_conflicts {
                         ui.horizontal(|ui| {
                             ui.label(format!(
@@ -129,7 +174,12 @@ pub(crate) fn render_workspace_modals(
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .frame(Frame::NONE.fill(BG_FLOATING).corner_radius(10.0).inner_margin(14.0))
+            .frame(
+                Frame::NONE
+                    .fill(BG_FLOATING)
+                    .corner_radius(10.0)
+                    .inner_margin(14.0),
+            )
             .show(ctx, |ui| {
                 ui.label("Server Name:");
                 ui.text_edit_singleline(&mut sess.new_guild_name);
@@ -154,11 +204,24 @@ pub(crate) fn render_workspace_modals(
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .frame(Frame::NONE.fill(BG_FLOATING).corner_radius(10.0).inner_margin(14.0))
+            .frame(
+                Frame::NONE
+                    .fill(BG_FLOATING)
+                    .corner_radius(10.0)
+                    .inner_margin(14.0),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut sess.new_channel_kind, ChannelKind::WarungTeks, "Text Channel");
-                    ui.selectable_value(&mut sess.new_channel_kind, ChannelKind::WarungSuara, "Voice Channel");
+                    ui.selectable_value(
+                        &mut sess.new_channel_kind,
+                        ChannelKind::WarungTeks,
+                        "Text Channel",
+                    );
+                    ui.selectable_value(
+                        &mut sess.new_channel_kind,
+                        ChannelKind::WarungSuara,
+                        "Voice Channel",
+                    );
                 });
                 ui.label("Category:");
                 ui.text_edit_singleline(&mut sess.new_channel_category);
@@ -166,7 +229,10 @@ pub(crate) fn render_workspace_modals(
                 ui.text_edit_singleline(&mut sess.new_channel_name);
                 ui.label("Topic:");
                 ui.text_edit_singleline(&mut sess.new_channel_topic);
-                if ui.add(Button::new("Create Channel").fill(ACCENT_BLURPLE)).clicked() {
+                if ui
+                    .add(Button::new("Create Channel").fill(ACCENT_BLURPLE))
+                    .clicked()
+                {
                     sess.conn.send(ControlClientFrame::CreateChannel {
                         guild_id: sess.selected_guild,
                         category: sess.new_channel_category.clone(),

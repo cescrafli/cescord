@@ -10,7 +10,10 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 cescord-proto = { path = "../crates/proto" }
-cescord-client = { path = "../crates/client" }
+cescord-crypto = { path = "../crates/crypto" }
+cescord-client-core = { path = "../crates/client-core" }
+chacha20poly1305 = "0.11"
+postcard = { version = "1.2", features = ["alloc"] }
 
 [[bin]]
 name = "fuzz_protocol"
@@ -20,4 +23,19 @@ doc = false
 [[bin]]
 name = "fuzz_markdown"
 path = "fuzz_targets/fuzz_markdown.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_crypto_transport"
+path = "fuzz_targets/fuzz_crypto_transport.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_crypto_e2ee"
+path = "fuzz_targets/fuzz_crypto_e2ee.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_audio_codec"
+path = "fuzz_targets/fuzz_audio_codec.rs"
 doc = false

@@ -16,7 +16,11 @@ pub fn render_dark_titlebar(ui: &mut egui::Ui, pqc_connected: bool) {
 
     Panel::top("cescord_titlebar")
         .exact_size(26.0)
-        .frame(Frame::NONE.fill(BG_TERTIARY).inner_margin(egui::Margin::symmetric(10, 2)))
+        .frame(
+            Frame::NONE
+                .fill(BG_TERTIARY)
+                .inner_margin(egui::Margin::symmetric(10, 2)),
+        )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -49,7 +53,11 @@ pub fn render_dark_titlebar(ui: &mut egui::Ui, pqc_connected: bool) {
                         ui.painter(),
                         cr.center(),
                         4.5,
-                        if c_resp.hovered() { Color32::WHITE } else { TEXT_MUTED },
+                        if c_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            TEXT_MUTED
+                        },
                     );
                     if c_resp.clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -57,13 +65,18 @@ pub fn render_dark_titlebar(ui: &mut egui::Ui, pqc_connected: bool) {
 
                     let (mr, m_resp) = ui.allocate_exact_size(btn_sz, Sense::click());
                     if m_resp.hovered() {
-                        ui.painter().rect_filled(mr, 3.0, Color32::from_rgb(53, 55, 60));
+                        ui.painter()
+                            .rect_filled(mr, 3.0, Color32::from_rgb(53, 55, 60));
                     }
                     draw_window_maximize(
                         ui.painter(),
                         mr.center(),
                         4.8,
-                        if m_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
+                        if m_resp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        },
                         is_max,
                     );
                     if m_resp.clicked() {
@@ -72,13 +85,18 @@ pub fn render_dark_titlebar(ui: &mut egui::Ui, pqc_connected: bool) {
 
                     let (nr, n_resp) = ui.allocate_exact_size(btn_sz, Sense::click());
                     if n_resp.hovered() {
-                        ui.painter().rect_filled(nr, 3.0, Color32::from_rgb(53, 55, 60));
+                        ui.painter()
+                            .rect_filled(nr, 3.0, Color32::from_rgb(53, 55, 60));
                     }
                     draw_window_minimize(
                         ui.painter(),
                         nr.center(),
                         4.8,
-                        if n_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
+                        if n_resp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        },
                     );
                     if n_resp.clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));

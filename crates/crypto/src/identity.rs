@@ -54,6 +54,37 @@ pub fn format_fingerprint_hex(fp: &[u8; 32]) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Derives a symmetric 60-digit (12 x 5) out-of-band Safety Number comparing two identity fingerprints.
+pub fn compute_safety_number(fp_a: &[u8; 32], fp_b: &[u8; 32]) -> String {
+    let (low, high) = if fp_a <= fp_b {
+        (fp_a, fp_b)
+    } else {
+        (fp_b, fp_a)
+    };
+    let mut h1 = Hasher::new_derive_key("CesCord-v4-SafetyNumber-A");
+    h1.update(low);
+    h1.update(high);
+    let d1 = *h1.finalize().as_bytes();
+
+    let mut h2 = Hasher::new_derive_key("CesCord-v4-SafetyNumber-B");
+    h2.update(&d1);
+    h2.update(low);
+    h2.update(high);
+    let d2 = *h2.finalize().as_bytes();
+
+    let mut stream = [0u8; 64];
+    stream[..32].copy_from_slice(&d1);
+    stream[32..64].copy_from_slice(&d2);
+
+    (0..12)
+        .map(|i| {
+            let chunk = u32::from_le_bytes(stream[i * 4..i * 4 + 4].try_into().unwrap());
+            format!("{:05}", chunk % 100_000)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Long-term hybrid server identity combining Classical Ed25519 + NIST FIPS 204 ML-DSA-65.
 #[derive(ZeroizeOnDrop)]
 pub struct HybridServerIdentity {
@@ -116,7 +147,10 @@ pub struct HybridUserIdentity {
 impl std::fmt::Debug for HybridUserIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridUserIdentity")
-            .field("fingerprint", &format_fingerprint_short(&self.fingerprint()))
+            .field(
+                "fingerprint",
+                &format_fingerprint_short(&self.fingerprint()),
+            )
             .finish_non_exhaustive()
     }
 }

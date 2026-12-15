@@ -1,8 +1,10 @@
-use crate::storage::schema::{CHANNELS_TABLE, MESSAGES_TABLE, alloc_id, now_unix_ms};
+use crate::storage::schema::{
+    CHANNELS_TABLE, MESSAGES_TABLE, MSG_BLOBS_TABLE, alloc_id, now_unix_ms,
+};
 use cescord_proto::{
     ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EncryptedChatPayload,
-    MAX_CIPHERTEXT_MSG_LEN, MessageBody, MessageId, ReactionCount, ReactionKind, UserId,
-    UserProfile,
+    MAX_BLOBS_PER_MESSAGE, MAX_CIPHERTEXT_MSG_LEN, MessageBody, MessageId, ReactionCount,
+    ReactionKind, UserId, UserProfile,
 };
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -16,6 +18,7 @@ impl<'a> MessagesRepo<'a> {
         channel_id: ChannelId,
         sender: &UserProfile,
         envelope: EncryptedChatPayload,
+        blob_hashes: Vec<[u8; 32]>,
     ) -> Result<(ChannelInfo, EncryptedChatMessage), String> {
         if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
             return Err("Ukuran ciphertext pesan tidak valid.".into());
@@ -23,9 +26,14 @@ impl<'a> MessagesRepo<'a> {
         if envelope.epoch == 0 {
             return Err("Pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
         }
+        if blob_hashes.len() > MAX_BLOBS_PER_MESSAGE {
+            return Err("Jumlah lampiran per pesan melebihi batas.".into());
+        }
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
@@ -49,9 +57,25 @@ impl<'a> MessagesRepo<'a> {
             reactions: Vec::new(),
         };
         {
-            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
-            msgs.insert((channel_id, msg_id), postcard::to_allocvec(&msg).unwrap().as_slice())
+            let mut msgs = write_txn
+                .open_table(MESSAGES_TABLE)
                 .map_err(|e| e.to_string())?;
+            msgs.insert(
+                (channel_id, msg_id),
+                postcard::to_allocvec(&msg).unwrap().as_slice(),
+            )
+            .map_err(|e| e.to_string())?;
+            if !blob_hashes.is_empty() {
+                let mut mblobs = write_txn
+                    .open_table(MSG_BLOBS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                mblobs
+                    .insert(
+                        (channel_id, msg_id),
+                        postcard::to_allocvec(&blob_hashes).unwrap().as_slice(),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok((ch, msg))
@@ -70,7 +94,9 @@ impl<'a> MessagesRepo<'a> {
         let edited_at = now_unix_ms();
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
@@ -81,7 +107,9 @@ impl<'a> MessagesRepo<'a> {
             return Err("Tidak punya akses ke channel ini.".into());
         }
         {
-            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            let mut msgs = write_txn
+                .open_table(MESSAGES_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = msgs
                 .get((channel_id, message_id))
                 .map_err(|e| e.to_string())?
@@ -94,8 +122,11 @@ impl<'a> MessagesRepo<'a> {
             }
             msg.payload = MessageBody::E2ee(envelope);
             msg.edited_at_ms = Some(edited_at);
-            msgs.insert((channel_id, message_id), postcard::to_allocvec(&msg).unwrap().as_slice())
-                .map_err(|e| e.to_string())?;
+            msgs.insert(
+                (channel_id, message_id),
+                postcard::to_allocvec(&msg).unwrap().as_slice(),
+            )
+            .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok((ch, edited_at))
@@ -109,7 +140,9 @@ impl<'a> MessagesRepo<'a> {
     ) -> Result<(ChannelInfo, bool), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
@@ -120,7 +153,9 @@ impl<'a> MessagesRepo<'a> {
             return Err("Tidak punya akses ke channel ini.".into());
         }
         let new_pinned = {
-            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            let mut msgs = write_txn
+                .open_table(MESSAGES_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = msgs
                 .get((channel_id, message_id))
                 .map_err(|e| e.to_string())?
@@ -136,23 +171,29 @@ impl<'a> MessagesRepo<'a> {
             }
             msg.pinned = !msg.pinned;
             let p = msg.pinned;
-            msgs.insert((channel_id, message_id), postcard::to_allocvec(&msg).unwrap().as_slice())
-                .map_err(|e| e.to_string())?;
+            msgs.insert(
+                (channel_id, message_id),
+                postcard::to_allocvec(&msg).unwrap().as_slice(),
+            )
+            .map_err(|e| e.to_string())?;
             p
         };
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok((ch, new_pinned))
     }
 
+    /// Deletes a message and returns any blob hashes it referenced for immediate orphan cleanup.
     pub fn delete_message(
         &self,
         channel_id: ChannelId,
         message_id: MessageId,
         actor: &UserProfile,
-    ) -> Result<ChannelInfo, String> {
+    ) -> Result<(ChannelInfo, Vec<[u8; 32]>), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
@@ -162,9 +203,14 @@ impl<'a> MessagesRepo<'a> {
         if !ch.allows_user(actor.id) {
             return Err("Tidak punya akses ke channel ini.".into());
         }
-        {
-            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
-            let Some(raw) = msgs.get((channel_id, message_id)).map_err(|e| e.to_string())? else {
+        let removed_blobs = {
+            let mut msgs = write_txn
+                .open_table(MESSAGES_TABLE)
+                .map_err(|e| e.to_string())?;
+            let Some(raw) = msgs
+                .get((channel_id, message_id))
+                .map_err(|e| e.to_string())?
+            else {
                 return Err("Pesan tidak ditemukan.".into());
             };
             let msg: EncryptedChatMessage =
@@ -177,9 +223,17 @@ impl<'a> MessagesRepo<'a> {
             }
             msgs.remove((channel_id, message_id))
                 .map_err(|e| e.to_string())?;
-        }
+            let mut mblobs = write_txn
+                .open_table(MSG_BLOBS_TABLE)
+                .map_err(|e| e.to_string())?;
+            mblobs
+                .remove((channel_id, message_id))
+                .map_err(|e| e.to_string())?
+                .and_then(|g| postcard::from_bytes::<Vec<[u8; 32]>>(g.value()).ok())
+                .unwrap_or_default()
+        };
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(ch)
+        Ok((ch, removed_blobs))
     }
 
     pub fn toggle_reaction(
@@ -191,7 +245,9 @@ impl<'a> MessagesRepo<'a> {
     ) -> Result<(ChannelInfo, Vec<ReactionCount>), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
@@ -202,8 +258,13 @@ impl<'a> MessagesRepo<'a> {
             return Err("Tidak punya akses ke channel ini.".into());
         }
         let reactions = {
-            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
-            let Some(raw) = msgs.get((channel_id, message_id)).map_err(|e| e.to_string())? else {
+            let mut msgs = write_txn
+                .open_table(MESSAGES_TABLE)
+                .map_err(|e| e.to_string())?;
+            let Some(raw) = msgs
+                .get((channel_id, message_id))
+                .map_err(|e| e.to_string())?
+            else {
                 return Err("Pesan tidak ditemukan.".into());
             };
             let mut msg: EncryptedChatMessage =
@@ -223,8 +284,11 @@ impl<'a> MessagesRepo<'a> {
             }
             msg.reactions.retain(|r| !r.users.is_empty());
             let out = msg.reactions.clone();
-            msgs.insert((channel_id, message_id), postcard::to_allocvec(&msg).unwrap().as_slice())
-                .map_err(|e| e.to_string())?;
+            msgs.insert(
+                (channel_id, message_id),
+                postcard::to_allocvec(&msg).unwrap().as_slice(),
+            )
+            .map_err(|e| e.to_string())?;
             out
         };
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -238,7 +302,9 @@ impl<'a> MessagesRepo<'a> {
         limit: usize,
     ) -> Result<Vec<EncryptedChatMessage>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let msgs = read_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+        let msgs = read_txn
+            .open_table(MESSAGES_TABLE)
+            .map_err(|e| e.to_string())?;
         let upper = before_id.map(|b| b.saturating_sub(1)).unwrap_or(u64::MAX);
         let range = msgs
             .range((channel_id, 0)..=(channel_id, upper))

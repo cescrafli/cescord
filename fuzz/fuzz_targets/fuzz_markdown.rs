@@ -1,6 +1,6 @@
 #![no_main]
 
-use cescord_client::markdown_parser::parse_markdown_spans;
+use cescord_client_core::markdown_parser::parse_markdown_spans;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

@@ -1,9 +1,9 @@
-use crate::core::state::{AppController, AuthTab, SessionMode};
 use crate::ui::mascot::draw_duck_avatar_with_status;
 use crate::ui::theme::{
-    ACCENT_BLURPLE, ACCENT_QUANTUM, BG_COMPOSER, BG_PRIMARY, BG_SECONDARY, BG_TERTIARY,
-    STATUS_DND, STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
+    ACCENT_BLURPLE, ACCENT_QUANTUM, BG_COMPOSER, BG_PRIMARY, BG_SECONDARY, BG_TERTIARY, STATUS_DND,
+    STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
+use cescord_client_core::core::state::{AppController, AuthTab, SessionMode};
 use cescord_crypto::identity::format_fingerprint_short;
 use egui::{Button, CentralPanel, Color32, Frame, RichText, Sense, Stroke, Vec2};
 use std::time::Duration;

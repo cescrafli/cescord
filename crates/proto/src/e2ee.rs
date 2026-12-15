@@ -41,6 +41,7 @@ pub struct WrappedMemberKey {
 pub struct GroupEpochProposal {
     pub channel_id: ChannelId,
     pub expected_prev_epoch: EpochId,
+    pub prev_epoch_hash: [u8; 32],
     pub new_epoch: EpochId,
     pub proposer_id: UserId,
     pub proposer_fp: [u8; 32],

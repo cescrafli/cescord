@@ -157,9 +157,10 @@ pub fn client_finish_handshake(
 
     let ed_vk = ed25519_dalek::VerifyingKey::from_bytes(&server_hello.ed25519_vk)
         .map_err(|_| "Kunci publik Ed25519 server tidak valid.".to_string())?;
-    let pq_vk_arr =
-        ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(server_hello.mldsa65_vk.as_slice())
-            .map_err(|_| "Panjang kunci publik ML-DSA-65 server tidak valid.".to_string())?;
+    let pq_vk_arr = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(
+        server_hello.mldsa65_vk.as_slice(),
+    )
+    .map_err(|_| "Panjang kunci publik ML-DSA-65 server tidak valid.".to_string())?;
     let pq_vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&pq_vk_arr);
 
     let fingerprint =
@@ -405,7 +406,13 @@ impl DirectionalStreamState {
         let nonce = make_nonce(self.epoch, seq);
         let aad = make_aad(b"CCORDTCP", self.epoch, seq);
         self.cipher
-            .encrypt(&nonce, Payload { msg: plaintext, aad: &aad })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| "Enkripsi ChaCha20-Poly1305 gagal.".to_string())
     }
 
@@ -418,7 +425,13 @@ impl DirectionalStreamState {
         let nonce = make_nonce(self.epoch, seq);
         let aad = make_aad(b"CCORDTCP", self.epoch, seq);
         self.cipher
-            .decrypt(&nonce, Payload { msg: ciphertext, aad: &aad })
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| "Autentikasi frame AEAD TCP gagal (tampering/out-of-sync).".to_string())
     }
 }

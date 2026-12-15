@@ -1,11 +1,11 @@
-use crate::core::controller::switch_text_or_dm_channel;
-use crate::core::state::{ActiveSession, ViewMode};
 use crate::ui::icons::draw_shield_icon;
 use crate::ui::mascot::draw_duck_avatar_with_status;
 use crate::ui::theme::{
     ACCENT_BLURPLE, ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_PRIMARY, BG_SECONDARY, BG_TERTIARY,
     BORDER_SUBTLE, STATUS_DND, STATUS_IDLE, STATUS_ONLINE, TEXT_PRIMARY,
 };
+use cescord_client_core::core::state::{ActiveSession, ViewMode};
+use cescord_client_core::core::switch_text_or_dm_channel;
 use cescord_proto::ChannelKind;
 use egui::{Color32, CornerRadius, Frame, Id, Panel, Pos2, Rect, ScrollArea, Sense, Vec2};
 
@@ -13,7 +13,11 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
     Panel::left("server_rail")
         .exact_size(72.0)
         .resizable(false)
-        .frame(Frame::NONE.fill(BG_TERTIARY).inner_margin(egui::Margin::symmetric(0, 8)))
+        .frame(
+            Frame::NONE
+                .fill(BG_TERTIARY)
+                .inner_margin(egui::Margin::symmetric(0, 8)),
+        )
         .show(ui, |ui| {
             let ctx = ui.ctx().clone();
 
@@ -77,7 +81,8 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         ui.vertical_centered(|ui| {
                             let guilds = sess.guilds.clone();
                             for guild in guilds {
-                                let active = matches!(sess.view_mode, ViewMode::Guild(id) if id == guild.id);
+                                let active =
+                                    matches!(sess.view_mode, ViewMode::Guild(id) if id == guild.id);
                                 let guild_unread: u32 = sess
                                     .channels
                                     .iter()
@@ -112,7 +117,8 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                         .channels
                                         .iter()
                                         .find(|c| {
-                                            c.guild_id == guild.id && c.kind == ChannelKind::WarungTeks
+                                            c.guild_id == guild.id
+                                                && c.kind == ChannelKind::WarungTeks
                                         })
                                         .map(|c| c.id)
                                     {
@@ -131,14 +137,24 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     0,
                                     BG_PRIMARY,
                                     |p, center, hovered| {
-                                        let col = if hovered { Color32::WHITE } else { STATUS_ONLINE };
+                                        let col = if hovered {
+                                            Color32::WHITE
+                                        } else {
+                                            STATUS_ONLINE
+                                        };
                                         let s = egui::Stroke::new(2.2, col);
                                         p.line_segment(
-                                            [center + Vec2::new(-7.0, 0.0), center + Vec2::new(7.0, 0.0)],
+                                            [
+                                                center + Vec2::new(-7.0, 0.0),
+                                                center + Vec2::new(7.0, 0.0),
+                                            ],
                                             s,
                                         );
                                         p.line_segment(
-                                            [center + Vec2::new(0.0, -7.0), center + Vec2::new(0.0, 7.0)],
+                                            [
+                                                center + Vec2::new(0.0, -7.0),
+                                                center + Vec2::new(0.0, 7.0),
+                                            ],
                                             s,
                                         );
                                     },
@@ -151,7 +167,11 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             }
 
                             let conflicts = sess.peer_trust.active_conflicts().len() as u32;
-                            let shield_col = if conflicts > 0 { STATUS_IDLE } else { ACCENT_QUANTUM };
+                            let shield_col = if conflicts > 0 {
+                                STATUS_IDLE
+                            } else {
+                                ACCENT_QUANTUM
+                            };
                             let resp = draw_rail_icon_slot(
                                 ui,
                                 &ctx,

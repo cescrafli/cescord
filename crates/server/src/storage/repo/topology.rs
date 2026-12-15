@@ -1,6 +1,4 @@
-use crate::storage::schema::{
-    CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE, USERS_TABLE, alloc_id,
-};
+use crate::storage::schema::{CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE, USERS_TABLE, alloc_id};
 use cescord_proto::{ChannelId, ChannelInfo, ChannelKind, GuildId, GuildInfo, UserId};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -38,7 +36,9 @@ impl<'a> TopologyRepo<'a> {
             },
         };
         {
-            let mut guilds = write_txn.open_table(GUILDS_TABLE).map_err(|e| e.to_string())?;
+            let mut guilds = write_txn
+                .open_table(GUILDS_TABLE)
+                .map_err(|e| e.to_string())?;
             guilds
                 .insert(id, postcard::to_allocvec(&guild).unwrap().as_slice())
                 .map_err(|e| e.to_string())?;
@@ -86,7 +86,9 @@ impl<'a> TopologyRepo<'a> {
 
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            let guilds = write_txn.open_table(GUILDS_TABLE).map_err(|e| e.to_string())?;
+            let guilds = write_txn
+                .open_table(GUILDS_TABLE)
+                .map_err(|e| e.to_string())?;
             if guilds.get(guild_id).map_err(|e| e.to_string())?.is_none() {
                 return Err("Server tidak ditemukan.".into());
             }
@@ -102,7 +104,9 @@ impl<'a> TopologyRepo<'a> {
             dm_participants: None,
         };
         {
-            let mut channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let mut channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             channels
                 .insert(id, postcard::to_allocvec(&ch).unwrap().as_slice())
                 .map_err(|e| e.to_string())?;
@@ -118,16 +122,25 @@ impl<'a> TopologyRepo<'a> {
         let pair = (user_a.min(user_b), user_a.max(user_b));
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let existing_id = {
-            let users = write_txn.open_table(USERS_TABLE).map_err(|e| e.to_string())?;
+            let users = write_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
             if users.get(user_b).map_err(|e| e.to_string())?.is_none() {
                 return Err("Pengguna tujuan tidak ditemukan.".into());
             }
-            let pairs = write_txn.open_table(DM_PAIRS_TABLE).map_err(|e| e.to_string())?;
-            pairs.get(pair).map_err(|e| e.to_string())?.map(|g| g.value())
+            let pairs = write_txn
+                .open_table(DM_PAIRS_TABLE)
+                .map_err(|e| e.to_string())?;
+            pairs
+                .get(pair)
+                .map_err(|e| e.to_string())?
+                .map(|g| g.value())
         };
 
         let ch = if let Some(cid) = existing_id {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(cid)
                 .map_err(|e| e.to_string())?
@@ -145,9 +158,13 @@ impl<'a> TopologyRepo<'a> {
                 dm_participants: Some(pair),
             };
             {
-                let mut pairs = write_txn.open_table(DM_PAIRS_TABLE).map_err(|e| e.to_string())?;
+                let mut pairs = write_txn
+                    .open_table(DM_PAIRS_TABLE)
+                    .map_err(|e| e.to_string())?;
                 pairs.insert(pair, cid).map_err(|e| e.to_string())?;
-                let mut channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+                let mut channels = write_txn
+                    .open_table(CHANNELS_TABLE)
+                    .map_err(|e| e.to_string())?;
                 channels
                     .insert(cid, postcard::to_allocvec(&ch).unwrap().as_slice())
                     .map_err(|e| e.to_string())?;
@@ -161,7 +178,9 @@ impl<'a> TopologyRepo<'a> {
     pub fn delete_channel(&self, channel_id: ChannelId) -> Result<(), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            let mut channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let mut channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let Some(raw) = channels.get(channel_id).map_err(|e| e.to_string())? else {
                 return Err("Channel tidak ditemukan.".into());
             };
@@ -178,7 +197,9 @@ impl<'a> TopologyRepo<'a> {
 
     pub fn get_channel(&self, channel_id: ChannelId) -> Result<Option<ChannelInfo>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let channels = read_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+        let channels = read_txn
+            .open_table(CHANNELS_TABLE)
+            .map_err(|e| e.to_string())?;
         let Some(raw) = channels.get(channel_id).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
@@ -188,7 +209,9 @@ impl<'a> TopologyRepo<'a> {
 
     pub fn list_guilds(&self) -> Result<Vec<GuildInfo>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let guilds_tbl = read_txn.open_table(GUILDS_TABLE).map_err(|e| e.to_string())?;
+        let guilds_tbl = read_txn
+            .open_table(GUILDS_TABLE)
+            .map_err(|e| e.to_string())?;
         let mut guilds = Vec::new();
         for entry in guilds_tbl.iter().map_err(|e| e.to_string())? {
             let (_, val) = entry.map_err(|e| e.to_string())?;
@@ -199,7 +222,9 @@ impl<'a> TopologyRepo<'a> {
 
     pub fn list_channels_for_user(&self, user_id: UserId) -> Result<Vec<ChannelInfo>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let channels_tbl = read_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+        let channels_tbl = read_txn
+            .open_table(CHANNELS_TABLE)
+            .map_err(|e| e.to_string())?;
         let mut channels = Vec::new();
         for entry in channels_tbl.iter().map_err(|e| e.to_string())? {
             let (_, val) = entry.map_err(|e| e.to_string())?;

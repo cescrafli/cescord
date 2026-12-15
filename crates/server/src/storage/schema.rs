@@ -1,9 +1,9 @@
-use cescord_proto::{PresenceStatus, Role, UserId, UserProfile};
+use cescord_proto::{AttachmentMeta, ChannelId, PresenceStatus, Role, UserId, UserProfile};
 use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION_CURRENT: u32 = 3;
+pub const SCHEMA_VERSION_CURRENT: u32 = 4;
 
 pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("users");
@@ -14,7 +14,9 @@ pub const GUILDS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("guil
 pub const CHANNELS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("channels");
 pub const DM_PAIRS_TABLE: TableDefinition<(u64, u64), u64> = TableDefinition::new("dm_pairs");
 pub const MESSAGES_TABLE: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("messages");
-pub const ATTACHMENTS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("attachments");
+pub const MSG_BLOBS_TABLE: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("msg_blobs");
+pub const ATTACHMENTS_TABLE: TableDefinition<&[u8; 32], &[u8]> =
+    TableDefinition::new("attachments");
 pub const CHANNEL_EPOCHS_TABLE: TableDefinition<(u64, u64), &[u8]> =
     TableDefinition::new("channel_epochs");
 pub const CHANNEL_ACTIVE_EPOCH_TABLE: TableDefinition<u64, u64> =
@@ -56,6 +58,14 @@ pub struct StoredSession {
     pub expires_unix_ms: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredBlobRecord {
+    pub meta: AttachmentMeta,
+    pub channel_id: ChannelId,
+    pub uploader_id: UserId,
+    pub created_unix_ms: u64,
+}
+
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -68,7 +78,9 @@ pub fn hex_blake3(hash: &[u8; 32]) -> String {
 }
 
 pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, String> {
-    let mut meta = write_txn.open_table(META_TABLE).map_err(|e| e.to_string())?;
+    let mut meta = write_txn
+        .open_table(META_TABLE)
+        .map_err(|e| e.to_string())?;
     let current = meta
         .get(key)
         .map_err(|e| e.to_string())?

@@ -2,7 +2,7 @@ use crate::storage::schema::{
     CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, USER_BUNDLES_TABLE,
     now_unix_ms,
 };
-use cescord_crypto::group_keys::verify_epoch_proposal_signature;
+use cescord_crypto::group_keys::{group_proposal_hash, verify_epoch_proposal_signature};
 use cescord_proto::{
     ChannelId, ChannelInfo, EpochId, GroupEpochProposal, SignedGroupEpoch, UserPublicBundle,
 };
@@ -12,20 +12,29 @@ pub struct EpochsRepo<'a> {
     pub(crate) db: &'a Database,
 }
 
+#[derive(Debug)]
+pub enum EpochCasOutcome {
+    Confirmed(SignedGroupEpoch),
+    Collision(SignedGroupEpoch),
+    ChainMismatch(String),
+}
+
 impl<'a> EpochsRepo<'a> {
-    /// Atomically validates proposer signature, channel membership, and Compare-And-Swap
-    /// `expected_prev_epoch -> new_epoch`. Returns `Ok(Err(active_epoch))` on concurrent collision.
+    /// Atomically validates proposer signature, hash-chain linkage (`prev_epoch_hash`),
+    /// channel membership, and Compare-And-Swap `expected_prev_epoch -> new_epoch`.
     pub fn propose_epoch_cas(
         &self,
         proposal: GroupEpochProposal,
-    ) -> Result<Result<SignedGroupEpoch, SignedGroupEpoch>, String> {
+    ) -> Result<EpochCasOutcome, String> {
         if proposal.new_epoch != proposal.expected_prev_epoch.saturating_add(1) {
             return Err("Nomor epoch harus meningkat +1.".into());
         }
 
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
-            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let channels = write_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(proposal.channel_id)
                 .map_err(|e| e.to_string())?
@@ -37,12 +46,16 @@ impl<'a> EpochsRepo<'a> {
         }
         for env in &proposal.envelopes {
             if !ch.allows_user(env.recipient_id) {
-                return Err("Proposal epoch mencoba membungkus kunci untuk user non-anggota DM.".into());
+                return Err(
+                    "Proposal epoch mencoba membungkus kunci untuk user non-anggota DM.".into(),
+                );
             }
         }
 
         let proposer_bundle: UserPublicBundle = {
-            let bundles = write_txn.open_table(USER_BUNDLES_TABLE).map_err(|e| e.to_string())?;
+            let bundles = write_txn
+                .open_table(USER_BUNDLES_TABLE)
+                .map_err(|e| e.to_string())?;
             let raw = bundles
                 .get(proposal.proposer_id)
                 .map_err(|e| e.to_string())?
@@ -71,7 +84,28 @@ impl<'a> EpochsRepo<'a> {
                 .ok_or_else(|| "Epoch aktif hilang dari tabel.".to_string())?;
             let active: SignedGroupEpoch =
                 postcard::from_bytes(active_raw.value()).map_err(|e| e.to_string())?;
-            return Ok(Err(active));
+            return Ok(EpochCasOutcome::Collision(active));
+        }
+
+        if current_epoch == 0 {
+            if proposal.prev_epoch_hash != [0u8; 32] {
+                return Ok(EpochCasOutcome::ChainMismatch(
+                    "Epoch 1 wajib memiliki prev_epoch_hash nol.".into(),
+                ));
+            }
+        } else {
+            let active_raw = epochs_tbl
+                .get((proposal.channel_id, current_epoch))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Epoch aktif hilang untuk verifikasi rantai.".to_string())?;
+            let active: SignedGroupEpoch =
+                postcard::from_bytes(active_raw.value()).map_err(|e| e.to_string())?;
+            let expected_hash = group_proposal_hash(&active.proposal);
+            if proposal.prev_epoch_hash != expected_hash {
+                return Ok(EpochCasOutcome::ChainMismatch(
+                    "prev_epoch_hash tidak cocok dengan hash epoch aktif sebelumnya.".into(),
+                ));
+            }
         }
 
         let signed = SignedGroupEpoch {
@@ -81,13 +115,16 @@ impl<'a> EpochsRepo<'a> {
         let cid = signed.proposal.channel_id;
         let ep = signed.proposal.new_epoch;
         epochs_tbl
-            .insert((cid, ep), postcard::to_allocvec(&signed).unwrap().as_slice())
+            .insert(
+                (cid, ep),
+                postcard::to_allocvec(&signed).unwrap().as_slice(),
+            )
             .map_err(|e| e.to_string())?;
         active_tbl.insert(cid, ep).map_err(|e| e.to_string())?;
         drop(epochs_tbl);
         drop(active_tbl);
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(Ok(signed))
+        Ok(EpochCasOutcome::Confirmed(signed))
     }
 
     pub fn load_channel_epochs(

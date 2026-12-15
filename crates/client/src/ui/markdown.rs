@@ -1,8 +1,8 @@
-use crate::markdown_parser::{MdSpanKind, parse_markdown_spans};
 use crate::ui::theme::{ACCENT_BLURPLE, TEXT_MUTED, TEXT_NORMAL, TEXT_PRIMARY};
+use cescord_client_core::markdown_parser::{MdSpanKind, parse_markdown_spans};
 use egui::{Color32, FontFamily, FontId, TextFormat, text::LayoutJob};
 
-/// Converts pure Markdown span tokens from `markdown_parser` into an `egui::text::LayoutJob`.
+/// Converts pure Markdown span tokens from `cescord-client-core::markdown_parser` into an `egui::text::LayoutJob`.
 pub fn build_markdown_layout(input: &str, base_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for span in parse_markdown_spans(input) {

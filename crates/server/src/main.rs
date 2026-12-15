@@ -49,24 +49,24 @@ async fn main() {
         .expect("Alamat bind TCP harus format IP:PORT");
     let udp_bind: std::net::SocketAddr = format!("{}:0", tcp_bind.ip()).parse().unwrap();
 
-    let handle = match start_server(ServerConfig {
+    let handle = match start_server(ServerConfig::local_default(
         tcp_bind,
         udp_bind,
-        data_dir: data_dir.clone(),
-        server_name: server_name.clone(),
-    })
+        data_dir.clone(),
+        server_name.clone(),
+    ))
     .await
     {
         Ok(h) => h,
         Err(err) if fallback_port => {
             let fallback_bind: std::net::SocketAddr =
                 format!("{}:0", tcp_bind.ip()).parse().unwrap();
-            start_server(ServerConfig {
-                tcp_bind: fallback_bind,
+            start_server(ServerConfig::local_default(
+                fallback_bind,
                 udp_bind,
-                data_dir: data_dir.clone(),
+                data_dir.clone(),
                 server_name,
-            })
+            ))
             .await
             .unwrap_or_else(|e| panic!("Gagal menjalankan cescord-server: {err} / {e}"))
         }
@@ -81,7 +81,7 @@ async fn main() {
     );
     let _ = std::io::stdout().flush();
 
-    println!("=== CesCord Server (100% Rust | True E2EE Hybrid PQC) ===");
+    println!("=== CesCord Server (100% Rust | True E2EE v4 Hybrid PQC) ===");
     println!("TCP Control : {}", handle.tcp_addr);
     println!("UDP Voice   : {}", handle.udp_port);
     println!("Data Folder : {}", data_dir.display());

@@ -1,9 +1,11 @@
-use crate::core::controller::accept_peer_tofu_conflict;
-use crate::core::state::ActiveSession;
 use crate::ui::mascot::draw_duck_avatar_with_status;
 use crate::ui::theme::{
     ACCENT_BLURPLE, ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_FLOATING, BG_MODIFIER_HOVER, BG_SECONDARY,
     STATUS_DND, TEXT_MUTED, TEXT_PRIMARY,
+};
+use cescord_client_core::core::state::ActiveSession;
+use cescord_client_core::core::{
+    accept_peer_tofu_conflict, peer_safety_number, verify_peer_safety_number,
 };
 use cescord_crypto::identity::format_fingerprint_short;
 use cescord_proto::{ControlClientFrame, Role, UserProfile};
@@ -38,7 +40,8 @@ pub(crate) fn render_member_list(sess: &mut ActiveSession, ui: &mut egui::Ui, da
                         .filter(|u| u.online && u.role == Role::Warga)
                         .cloned()
                         .collect();
-                    let offline: Vec<_> = sess.users.iter().filter(|u| !u.online).cloned().collect();
+                    let offline: Vec<_> =
+                        sess.users.iter().filter(|u| !u.online).cloned().collect();
 
                     render_role_group(sess, ui, "OWNER", &owners, true);
                     render_role_group(sess, ui, "MODERATOR", &mods, true);
@@ -66,9 +69,12 @@ pub(crate) fn render_member_list(sess: &mut ActiveSession, ui: &mut egui::Ui, da
                         .stroke(Stroke::new(1.0, Color32::from_rgb(56, 58, 64))),
                 )
                 .show(ui.ctx(), |ui| {
-                    let banner_col =
-                        Color32::from_rgb(user.duck_color[0], user.duck_color[1], user.duck_color[2])
-                            .linear_multiply(0.6);
+                    let banner_col = Color32::from_rgb(
+                        user.duck_color[0],
+                        user.duck_color[1],
+                        user.duck_color[2],
+                    )
+                    .linear_multiply(0.6);
                     let (banner_r, _) =
                         ui.allocate_exact_size(Vec2::new(290.0, 58.0), Sense::hover());
                     ui.painter().rect_filled(banner_r, 8.0, banner_col);
@@ -98,16 +104,53 @@ pub(crate) fn render_member_list(sess: &mut ActiveSession, ui: &mut egui::Ui, da
                                     .color(TEXT_PRIMARY),
                             );
                             ui.label(
-                                RichText::new(format!("@{} • {}", user.username, user.role.label()))
-                                    .size(12.0)
-                                    .color(ACCENT_DUCK_GOLD),
+                                RichText::new(format!(
+                                    "@{} • {}",
+                                    user.username,
+                                    user.role.label()
+                                ))
+                                .size(12.0)
+                                .color(ACCENT_DUCK_GOLD),
                             );
                             if let Some(fp) = peer_fp {
                                 ui.label(
-                                    RichText::new(format!("Peer TOFU FP: {}", format_fingerprint_short(&fp)))
-                                        .size(10.5)
-                                        .color(ACCENT_QUANTUM),
+                                    RichText::new(format!(
+                                        "Peer TOFU FP: {}",
+                                        format_fingerprint_short(&fp)
+                                    ))
+                                    .size(10.5)
+                                    .color(ACCENT_QUANTUM),
                                 );
+                                if let Some((digits, verified)) = peer_safety_number(sess, uid) {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(if verified {
+                                            "Safety Number Verified (Out-of-Band)"
+                                        } else {
+                                            "Safety Number (Verify via Call/In-Person):"
+                                        })
+                                        .size(10.5)
+                                        .strong()
+                                        .color(
+                                            if verified {
+                                                crate::ui::theme::STATUS_ONLINE
+                                            } else {
+                                                ACCENT_DUCK_GOLD
+                                            },
+                                        ),
+                                    );
+                                    ui.label(
+                                        RichText::new(digits)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    if !verified
+                                        && ui.small_button("Mark Safety Number Verified").clicked()
+                                    {
+                                        let _ = verify_peer_safety_number(sess, data_root, uid);
+                                    }
+                                }
                             } else if peer_conflict {
                                 ui.label(
                                     RichText::new("PERINGATAN: Kunci Peer Berubah!")
@@ -121,17 +164,24 @@ pub(crate) fn render_member_list(sess: &mut ActiveSession, ui: &mut egui::Ui, da
                             }
                             if !user.status_line.is_empty() {
                                 ui.add_space(6.0);
-                                ui.label(RichText::new(&user.status_line).size(12.5).color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(&user.status_line)
+                                        .size(12.5)
+                                        .color(TEXT_MUTED),
+                                );
                             }
                             ui.add_space(12.0);
                             if user.id != sess.me.id {
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add(Button::new("Send Direct Message").fill(ACCENT_BLURPLE))
+                                        .add(
+                                            Button::new("Send Direct Message").fill(ACCENT_BLURPLE),
+                                        )
                                         .clicked()
                                     {
-                                        sess.conn
-                                            .send(ControlClientFrame::OpenDm { peer_user_id: user.id });
+                                        sess.conn.send(ControlClientFrame::OpenDm {
+                                            peer_user_id: user.id,
+                                        });
                                         sess.selected_profile_popover = None;
                                     }
                                     if sess.me.role.can_moderate_messages()

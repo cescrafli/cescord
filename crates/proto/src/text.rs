@@ -1,12 +1,12 @@
-use crate::types::{
-    AttachmentMeta, ChannelId, EpochId, MessageId, ReactionCount, UserId,
-};
+use crate::types::{AttachmentMeta, ChannelId, EpochId, MessageId, ReactionCount, UserId};
 use serde::{Deserialize, Serialize};
 
 /// Attachment key metadata embedded exclusively INSIDE E2EE encrypted chat payloads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedAttachmentRef {
     pub meta: AttachmentMeta,
+    pub channel_id: ChannelId,
+    pub sender_id: UserId,
     pub file_key: [u8; 32],
     pub file_nonce: [u8; 12],
 }

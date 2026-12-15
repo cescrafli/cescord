@@ -1,35 +1,60 @@
+use crate::audit::SecurityEventKind;
+use crate::rate_limit::TokenBucket;
 use crate::rooms::SharedState;
-use cescord_proto::{ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES, UserProfile};
+use crate::storage::repo::epochs::EpochCasOutcome;
+use cescord_proto::{
+    ChannelId, ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES, UserProfile,
+};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub struct PendingUpload {
+    pub channel_id: ChannelId,
     pub transfer_id: u64,
     pub filename: String,
     pub mime: String,
     pub total_bytes: usize,
     pub expected_blake3: [u8; 32],
     pub buf: Vec<u8>,
+    pub started_at: Instant,
 }
 
-/// Handles all Text Plane, E2EE Group Epoch, & Encrypted Attachment Blob frames.
-/// Returns `true` if handled, or `false` for connection/guild/voice control frames.
+/// Handles Text Plane, Hash-Chained Group Epochs, & Channel-Scoped Encrypted Attachment Blobs.
 pub async fn handle_text_plane_frame(
     frame: ControlClientFrame,
     user_profile: &UserProfile,
     state: &SharedState,
     out_tx: &mpsc::Sender<ControlServerFrame>,
     pending_upload: &mut Option<PendingUpload>,
-) -> Result<(), ControlClientFrame> {
+    bucket: &mut TokenBucket,
+) -> Result<(), Box<ControlClientFrame>> {
+    if pending_upload
+        .as_ref()
+        .is_some_and(|u| u.started_at.elapsed() > Duration::from_secs(120))
+    {
+        *pending_upload = None;
+    }
+
     match frame {
         ControlClientFrame::SendMessage {
             channel_id,
             envelope,
+            blob_hashes,
         } => {
-            match state
-                .storage
-                .messages()
-                .add_encrypted_message(channel_id, user_profile, envelope)
-            {
+            if !bucket.allow_cost(30.0, 12.0, 1.0) {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Terlalu cepat mengirim pesan!".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
+            match state.storage.messages().add_encrypted_message(
+                channel_id,
+                user_profile,
+                envelope,
+                blob_hashes,
+            ) {
                 Ok((ch, msg)) => {
                     state
                         .broadcast_for_channel(&ch, ControlServerFrame::MessageAdded(msg))
@@ -46,6 +71,14 @@ pub async fn handle_text_plane_frame(
             message_id,
             envelope,
         } => {
+            if !bucket.allow_cost(30.0, 12.0, 1.0) {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Terlalu cepat mengedit pesan!".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
             match state.storage.messages().edit_encrypted_message(
                 channel_id,
                 message_id,
@@ -107,7 +140,8 @@ pub async fn handle_text_plane_frame(
                 .messages()
                 .delete_message(channel_id, message_id, user_profile)
             {
-                Ok(ch) => {
+                Ok((ch, deleted_blobs)) => {
+                    let _ = state.storage.blobs().delete_if_unreferenced(&deleted_blobs);
                     state
                         .broadcast_for_channel(
                             &ch,
@@ -202,10 +236,18 @@ pub async fn handle_text_plane_frame(
             Ok(())
         }
         ControlClientFrame::ProposeGroupEpoch(mut prop) => {
+            if !bucket.allow_cost(30.0, 12.0, 3.0) {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Terlalu cepat melakukan rotasi epoch kunci!".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
             prop.proposer_id = user_profile.id;
             let channel_id = prop.channel_id;
             match state.storage.epochs().propose_epoch_cas(prop) {
-                Ok(Ok(signed)) => {
+                Ok(EpochCasOutcome::Confirmed(signed)) => {
                     if let Ok(Some(ch)) = state.storage.topology().get_channel(channel_id) {
                         state
                             .broadcast_for_channel(
@@ -215,13 +257,30 @@ pub async fn handle_text_plane_frame(
                             .await;
                     }
                 }
-                Ok(Err(active_epoch)) => {
+                Ok(EpochCasOutcome::Collision(active_epoch)) => {
+                    state.audit.record(
+                        SecurityEventKind::EpochCollision,
+                        format!(
+                            "Channel {channel_id} CAS collision by UID {}",
+                            user_profile.id
+                        ),
+                    );
                     let _ = out_tx
                         .send(ControlServerFrame::EpochCollision {
                             channel_id,
                             active_epoch,
                         })
                         .await;
+                }
+                Ok(EpochCasOutcome::ChainMismatch(msg)) => {
+                    state.audit.record(
+                        SecurityEventKind::EquivocationRejected,
+                        format!(
+                            "Channel {channel_id} chain mismatch by UID {}: {msg}",
+                            user_profile.id
+                        ),
+                    );
+                    let _ = out_tx.send(ControlServerFrame::ActionError(msg)).await;
                 }
                 Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
@@ -247,12 +306,33 @@ pub async fn handle_text_plane_frame(
             Ok(())
         }
         ControlClientFrame::UploadAttachmentStart {
+            channel_id,
             transfer_id,
             filename,
             mime,
             total_bytes,
             expected_blake3,
         } => {
+            if !bucket.allow_cost(30.0, 12.0, 4.0) {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Upload lampiran dibatasi oleh rate limiter.".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
+            let allowed = matches!(
+                state.storage.topology().get_channel(channel_id),
+                Ok(Some(ch)) if ch.allows_user(user_profile.id)
+            );
+            if !allowed {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Tidak punya akses upload lampiran ke channel ini.".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
             if total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 || total_bytes == 0 {
                 let _ = out_tx
                     .send(ControlServerFrame::ActionError(
@@ -262,12 +342,14 @@ pub async fn handle_text_plane_frame(
                 return Ok(());
             }
             *pending_upload = Some(PendingUpload {
+                channel_id,
                 transfer_id,
                 filename,
                 mime,
                 total_bytes: total_bytes as usize,
                 expected_blake3,
                 buf: Vec::with_capacity(total_bytes as usize),
+                started_at: Instant::now(),
             });
             let _ = out_tx
                 .send(ControlServerFrame::AttachmentUploadReady { transfer_id })
@@ -283,7 +365,8 @@ pub async fn handle_text_plane_frame(
                     .await;
                 return Ok(());
             };
-            if up.transfer_id != transfer_id || up.buf.len().saturating_add(data.len()) > up.total_bytes
+            if up.transfer_id != transfer_id
+                || up.buf.len().saturating_add(data.len()) > up.total_bytes
             {
                 let _ = out_tx
                     .send(ControlServerFrame::ActionError(
@@ -295,6 +378,8 @@ pub async fn handle_text_plane_frame(
             up.buf.extend_from_slice(&data);
             if up.buf.len() == up.total_bytes {
                 match state.storage.blobs().store_blob(
+                    up.channel_id,
+                    user_profile.id,
                     &up.filename,
                     &up.mime,
                     up.expected_blake3,
@@ -316,12 +401,24 @@ pub async fn handle_text_plane_frame(
         }
         ControlClientFrame::DownloadAttachment { hash } => {
             match state.storage.blobs().load_blob(&hash) {
-                Ok((meta, bytes)) => {
+                Ok((rec, bytes)) => {
+                    let allowed = matches!(
+                        state.storage.topology().get_channel(rec.channel_id),
+                        Ok(Some(ch)) if ch.allows_user(user_profile.id)
+                    );
+                    if !allowed {
+                        let _ = out_tx
+                            .send(ControlServerFrame::ActionError(
+                                "Tidak diizinkan mengunduh lampiran dari channel ini.".into(),
+                            ))
+                            .await;
+                        return Ok(());
+                    }
                     let _ = out_tx
                         .send(ControlServerFrame::AttachmentData {
                             hash,
-                            filename: meta.filename,
-                            mime: meta.mime,
+                            filename: rec.meta.filename,
+                            mime: rec.meta.mime,
                             bytes,
                         })
                         .await;
@@ -348,12 +445,11 @@ pub async fn handle_text_plane_frame(
                     .epochs()
                     .load_channel_epochs(channel_id, 1)
                     .unwrap_or_default();
-                if let Ok(messages) =
-                    state
-                        .storage
-                        .messages()
-                        .load_messages(channel_id, Some(before_message_id), bounded)
-                {
+                if let Ok(messages) = state.storage.messages().load_messages(
+                    channel_id,
+                    Some(before_message_id),
+                    bounded,
+                ) {
                     let _ = out_tx
                         .send(ControlServerFrame::OlderMessages {
                             channel_id,
@@ -365,6 +461,6 @@ pub async fn handle_text_plane_frame(
             }
             Ok(())
         }
-        other => Err(other),
+        other => Err(Box::new(other)),
     }
 }

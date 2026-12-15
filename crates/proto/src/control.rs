@@ -1,4 +1,6 @@
-use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys, SignedGroupEpoch, UserPublicBundle};
+use crate::e2ee::{
+    AuthProof, GroupEpochProposal, PublicIdentityKeys, SignedGroupEpoch, UserPublicBundle,
+};
 use crate::text::{EncryptedChatMessage, EncryptedChatPayload};
 use crate::types::{
     AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EpochId, GuildId, GuildInfo, MessageId,
@@ -62,6 +64,7 @@ pub enum ControlClientFrame {
     SendMessage {
         channel_id: ChannelId,
         envelope: EncryptedChatPayload,
+        blob_hashes: Vec<[u8; 32]>,
     },
     EditMessage {
         channel_id: ChannelId,
@@ -125,6 +128,7 @@ pub enum ControlClientFrame {
         from_epoch: EpochId,
     },
     UploadAttachmentStart {
+        channel_id: ChannelId,
         transfer_id: u64,
         filename: String,
         mime: String,

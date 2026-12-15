@@ -1,0 +1,293 @@
+pub mod capture;
+pub mod codec;
+pub mod device;
+pub mod jitter;
+pub mod mixer;
+pub mod playback;
+pub mod ringbuf;
+pub mod synth;
+pub mod vad;
+
+pub use device::list_audio_devices;
+
+use self::capture::open_capture_pipeline;
+use self::codec::{VOICE_SAMPLE_RATE, resample_linear};
+use self::mixer::spawn_mixer_worker;
+use self::playback::open_playback_stream;
+use self::ringbuf::SpscRing;
+use self::synth::synthesize_effect;
+use cescord_proto::{ChannelId, SoundEffect, UserId, VoicePayloadKind};
+use cpal::Stream;
+use cpal::traits::DeviceTrait;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::thread::JoinHandle;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+pub const MAX_PEER_SLOTS: usize = 16;
+
+#[derive(Clone, Debug)]
+pub struct DecodedVoiceEvent {
+    pub sender_id: UserId,
+    pub channel_id: ChannelId,
+    pub kind: VoicePayloadKind,
+}
+
+pub struct PeerAudioSlot {
+    pub user_id: AtomicU64,
+    pub last_heard_ms: AtomicU64,
+    pub ring: SpscRing,
+}
+
+pub struct SharedAudioState {
+    epoch: Instant,
+    pub shutdown: AtomicBool,
+    pub muted: AtomicBool,
+    pub deafened: AtomicBool,
+    pub push_to_talk: AtomicBool,
+    pub ptt_pressed: AtomicBool,
+    pub mic_test: AtomicBool,
+    pub mic_gain_bits: AtomicU32,
+    pub vad_threshold_bits: AtomicU32,
+    pub local_level_bits: AtomicU32,
+    pub local_speaking: AtomicBool,
+    pub mic_raw_ring: SpscRing,
+    pub loopback_ring: SpscRing,
+    pub local_sb_ring: SpscRing,
+    pub remote_sb_ring: SpscRing,
+    pub peer_slots: Vec<PeerAudioSlot>,
+    local_sb_guard: Mutex<()>,
+}
+
+impl SharedAudioState {
+    fn new(out_rate: u32) -> Self {
+        let cap = (out_rate as usize).max(VOICE_SAMPLE_RATE as usize);
+        let peer_slots = (0..MAX_PEER_SLOTS)
+            .map(|_| PeerAudioSlot {
+                user_id: AtomicU64::new(0),
+                last_heard_ms: AtomicU64::new(0),
+                ring: SpscRing::with_capacity(cap),
+            })
+            .collect();
+        Self {
+            epoch: Instant::now(),
+            shutdown: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            push_to_talk: AtomicBool::new(false),
+            ptt_pressed: AtomicBool::new(false),
+            mic_test: AtomicBool::new(false),
+            mic_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            vad_threshold_bits: AtomicU32::new(0.015f32.to_bits()),
+            local_level_bits: AtomicU32::new(0.0f32.to_bits()),
+            local_speaking: AtomicBool::new(false),
+            mic_raw_ring: SpscRing::with_capacity(96_000),
+            loopback_ring: SpscRing::with_capacity(cap),
+            local_sb_ring: SpscRing::with_capacity(cap * 2),
+            remote_sb_ring: SpscRing::with_capacity(cap * 2),
+            peer_slots,
+            local_sb_guard: Mutex::new(()),
+        }
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64 + 1
+    }
+}
+
+pub struct VoiceEngine {
+    shared: Arc<SharedAudioState>,
+    out_rate: u32,
+    _input_stream: Option<Stream>,
+    _output_stream: Option<Stream>,
+    capture_thread: Option<JoinHandle<()>>,
+    mixer_thread: Option<JoinHandle<()>>,
+    mixer_tx: std_mpsc::Sender<DecodedVoiceEvent>,
+    pub status_message: String,
+}
+
+impl Drop for VoiceEngine {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.capture_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.mixer_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl VoiceEngine {
+    pub fn start(outgoing_tx: mpsc::Sender<VoicePayloadKind>) -> Self {
+        Self::start_with_devices(outgoing_tx, None, None)
+    }
+
+    pub fn start_with_devices(
+        outgoing_tx: mpsc::Sender<VoicePayloadKind>,
+        input_name: Option<&str>,
+        output_name: Option<&str>,
+    ) -> Self {
+        let host = cpal::default_host();
+        // Open output first with temporary state to probe hardware rate?
+        // Actually probe default_output_config rate cleanly via a tiny pre-check so all rings share exact `out_rate`.
+        let probed_rate = self::device::pick_output_device(&host, output_name)
+            .and_then(|d| d.default_output_config().ok())
+            .map(|c| c.sample_rate().max(8000))
+            .unwrap_or(VOICE_SAMPLE_RATE);
+
+        let shared = Arc::new(SharedAudioState::new(probed_rate));
+        let mut notes = Vec::new();
+
+        let (output_stream, out_rate) =
+            match open_playback_stream(&host, output_name, Arc::clone(&shared)) {
+                Ok((s, rate)) => (Some(s), rate),
+                Err(e) => {
+                    notes.push(format!("Speaker: {e}"));
+                    (None, probed_rate)
+                }
+            };
+
+        let (input_stream, capture_thread) = match open_capture_pipeline(
+            &host,
+            input_name,
+            Arc::clone(&shared),
+            out_rate,
+            outgoing_tx,
+        ) {
+            Ok((s, h)) => (Some(s), Some(h)),
+            Err(e) => {
+                notes.push(format!("Mic: {e}"));
+                (None, None)
+            }
+        };
+
+        let (mixer_tx, mixer_rx) = std_mpsc::channel();
+        let mixer_thread = spawn_mixer_worker(Arc::clone(&shared), out_rate, mixer_rx).ok();
+
+        let status_message = if notes.is_empty() {
+            "Audio WASAPI aktif (Lock-Free SPSC + Jitter Buffer E2EE)".into()
+        } else {
+            notes.join(" | ")
+        };
+
+        Self {
+            shared,
+            out_rate,
+            _input_stream: input_stream,
+            _output_stream: output_stream,
+            capture_thread,
+            mixer_thread,
+            mixer_tx,
+            status_message,
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+        if muted {
+            self.shared.local_speaking.store(false, Ordering::Relaxed);
+            self.shared
+                .local_level_bits
+                .store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.shared.deafened.store(deafened, Ordering::Relaxed);
+        if deafened {
+            for slot in &self.shared.peer_slots {
+                slot.ring.request_clear();
+            }
+            self.shared.local_sb_ring.request_clear();
+            self.shared.remote_sb_ring.request_clear();
+        }
+    }
+
+    pub fn set_push_to_talk(&self, enabled: bool) {
+        self.shared.push_to_talk.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_ptt_pressed(&self, pressed: bool) {
+        self.shared.ptt_pressed.store(pressed, Ordering::Relaxed);
+    }
+
+    pub fn set_mic_test(&self, enabled: bool) {
+        self.shared.mic_test.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.shared.loopback_ring.request_clear();
+        }
+    }
+
+    pub fn set_mic_gain(&self, gain: f32) {
+        self.shared
+            .mic_gain_bits
+            .store(gain.clamp(0.2, 3.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_vad_threshold(&self, thresh: f32) {
+        self.shared
+            .vad_threshold_bits
+            .store(thresh.clamp(0.002, 0.2).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn local_mic_level(&self) -> f32 {
+        f32::from_bits(self.shared.local_level_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn is_local_speaking(&self) -> bool {
+        self.shared.local_speaking.load(Ordering::Relaxed)
+    }
+
+    pub fn is_user_speaking(&self, user_id: UserId) -> bool {
+        let now = self.shared.elapsed_ms();
+        self.shared.peer_slots.iter().any(|slot| {
+            slot.user_id.load(Ordering::Relaxed) == user_id
+                && now.saturating_sub(slot.last_heard_ms.load(Ordering::Relaxed)) < 260
+        })
+    }
+
+    pub fn play_local_soundboard(&self, effect: SoundEffect) {
+        if self.shared.deafened.load(Ordering::Relaxed) {
+            return;
+        }
+        let samples = synthesize_effect(effect);
+        let resampled = resample_linear(&samples, VOICE_SAMPLE_RATE, self.out_rate);
+        if let Ok(_guard) = self.shared.local_sb_guard.lock() {
+            self.shared.local_sb_ring.push_slice(&resampled);
+        }
+    }
+
+    pub fn push_remote_payload(&self, payload: DecodedVoiceEvent) {
+        if self.shared.deafened.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = self.shared.elapsed_ms();
+        for slot in &self.shared.peer_slots {
+            if slot.user_id.load(Ordering::Relaxed) == payload.sender_id {
+                slot.last_heard_ms.store(now, Ordering::Relaxed);
+                break;
+            }
+        }
+        // Also eagerly record speaker timestamp on free slot if first packet before mixer assigns one.
+        if !self
+            .shared
+            .peer_slots
+            .iter()
+            .any(|s| s.user_id.load(Ordering::Relaxed) == payload.sender_id)
+        {
+            for slot in &self.shared.peer_slots {
+                if slot
+                    .user_id
+                    .compare_exchange(0, payload.sender_id, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    slot.last_heard_ms.store(now, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        let _ = self.mixer_tx.send(payload);
+    }
+}

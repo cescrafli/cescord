@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 cescord-proto.workspace = true
 
-tokio.workspace = true
+tokio = { version = "1.54", features = ["io-util"] }
 serde.workspace = true
 postcard.workspace = true
 ml-kem.workspace = true

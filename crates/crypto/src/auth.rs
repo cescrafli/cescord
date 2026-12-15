@@ -1,4 +1,6 @@
-use crate::identity::{HybridUserIdentity, csprng_bytes, user_bundle_fingerprint, verify_user_hybrid_signature};
+use crate::identity::{
+    HybridUserIdentity, csprng_bytes, user_bundle_fingerprint, verify_user_hybrid_signature,
+};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
@@ -108,7 +110,9 @@ pub fn open_identity_vault(
                     aad: DOMAIN_VAULT_AAD,
                 },
             )
-            .map_err(|_| "Password/kunci pembuka vault identitas lokal salah atau vault korup.".to_string())?,
+            .map_err(|_| {
+                "Password/kunci pembuka vault identitas lokal salah atau vault korup.".to_string()
+            })?,
     );
     HybridUserIdentity::from_secret_bytes(&plain)
 }

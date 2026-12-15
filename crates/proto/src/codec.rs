@@ -1,0 +1,205 @@
+use crate::control::{ClientHello, ControlClientFrame, ControlServerFrame, ServerHello};
+use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys};
+use crate::limits::{
+    ATTACHMENT_CHUNK_SIZE, MAX_AUTH_FRAME_LEN, MAX_CIPHERTEXT_MSG_LEN, MAX_MEMBERS_PER_EPOCH,
+    MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
+    MAX_UDP_PACKET_LEN, MAX_WRAPPED_KEY_LEN,
+};
+use crate::voice::UdpVoiceWire;
+use serde::{Serialize, de::DeserializeOwned};
+
+pub fn encode_bounded<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, String> {
+    let bytes = postcard::to_allocvec(value).map_err(|e| format!("Encode gagal: {e}"))?;
+    if bytes.len() > max_len {
+        return Err(format!("Frame {} byte melebihi batas {max_len} byte.", bytes.len()));
+    }
+    Ok(bytes)
+}
+
+pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_len: usize) -> Result<T, String> {
+    if bytes.is_empty() || bytes.len() > max_len {
+        return Err(format!("Ukuran frame ditolak ({} byte, maks {max_len}).", bytes.len()));
+    }
+    postcard::from_bytes(bytes).map_err(|e| format!("Decode gagal: {e}"))
+}
+
+/// Safely reads and validates a 4-byte length-prefixed preauth packet before decoding.
+pub fn decode_length_prefixed_preauth<T: DeserializeOwned>(packet: &[u8]) -> Result<T, String> {
+    if packet.len() < 4 {
+        return Err("Header panjang preauth kurang dari 4 byte.".into());
+    }
+    let declared = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
+    if declared == 0 || declared > MAX_PREAUTH_FRAME_LEN {
+        return Err("Panjang frame preauth di luar batas 16 KiB.".into());
+    }
+    if packet.len() != 4 + declared {
+        return Err("Panjang payload preauth tidak cocok dengan header.".into());
+    }
+    decode_bounded(&packet[4..], MAX_PREAUTH_FRAME_LEN)
+}
+
+pub fn decode_client_hello(bytes: &[u8]) -> Result<ClientHello, String> {
+    let msg: ClientHello = decode_bounded(bytes, MAX_PREAUTH_FRAME_LEN)?;
+    if msg.mlkem768_ek.is_empty() || msg.mlkem768_ek.len() > MAX_PQC_KEY_LEN {
+        return Err("Panjang mlkem768_ek di luar batas.".into());
+    }
+    Ok(msg)
+}
+
+pub fn decode_server_hello(bytes: &[u8]) -> Result<ServerHello, String> {
+    let msg: ServerHello = decode_bounded(bytes, MAX_PREAUTH_FRAME_LEN)?;
+    if msg.mlkem768_ct.is_empty()
+        || msg.mlkem768_ct.len() > MAX_PQC_KEY_LEN
+        || msg.mldsa65_vk.is_empty()
+        || msg.mldsa65_vk.len() > MAX_PQC_KEY_LEN
+        || msg.ed25519_sig.len() > 128
+        || msg.mldsa65_sig.is_empty()
+        || msg.mldsa65_sig.len() > MAX_PQC_SIG_LEN
+    {
+        return Err("Panjang field kripto ServerHello tidak valid.".into());
+    }
+    Ok(msg)
+}
+
+fn validate_public_keys(pk: &PublicIdentityKeys) -> Result<(), String> {
+    if pk.mldsa65_vk.is_empty()
+        || pk.mldsa65_vk.len() > MAX_PQC_KEY_LEN
+        || pk.mlkem768_ek.is_empty()
+        || pk.mlkem768_ek.len() > MAX_PQC_KEY_LEN
+    {
+        return Err("Ukuran kunci publik user tidak valid.".into());
+    }
+    Ok(())
+}
+
+fn validate_auth_proof(proof: &AuthProof) -> Result<(), String> {
+    if proof.ed25519_sig.is_empty()
+        || proof.ed25519_sig.len() > 128
+        || proof.mldsa65_sig.is_empty()
+        || proof.mldsa65_sig.len() > MAX_PQC_SIG_LEN
+    {
+        return Err("Ukuran tanda tangan AuthProof tidak valid.".into());
+    }
+    Ok(())
+}
+
+fn validate_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), String> {
+    if prop.envelopes.is_empty() || prop.envelopes.len() > MAX_MEMBERS_PER_EPOCH {
+        return Err("Jumlah amplop kunci anggota di luar batas.".into());
+    }
+    if prop.ed25519_sig.len() > 128
+        || prop.mldsa65_sig.is_empty()
+        || prop.mldsa65_sig.len() > MAX_PQC_SIG_LEN
+    {
+        return Err("Ukuran tanda tangan proposal epoch tidak valid.".into());
+    }
+    for env in &prop.envelopes {
+        if env.mlkem768_ct.is_empty()
+            || env.mlkem768_ct.len() > MAX_PQC_KEY_LEN
+            || env.wrapped_epoch_secret.len() > MAX_WRAPPED_KEY_LEN
+        {
+            return Err("Ukuran amplop anggota tidak valid.".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
+    let frame: ControlClientFrame = decode_bounded(bytes, MAX_AUTH_FRAME_LEN)?;
+    match &frame {
+        ControlClientFrame::Register {
+            public_keys,
+            auth_proof,
+            ..
+        } => {
+            validate_public_keys(public_keys)?;
+            validate_auth_proof(auth_proof)?;
+        }
+        ControlClientFrame::Login { auth_proof, .. }
+        | ControlClientFrame::LoginWithToken { auth_proof, .. } => {
+            validate_auth_proof(auth_proof)?;
+        }
+        ControlClientFrame::SendMessage { envelope, .. }
+        | ControlClientFrame::EditMessage { envelope, .. } => {
+            if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
+                return Err("Ukuran ciphertext pesan tidak valid.".into());
+            }
+        }
+        ControlClientFrame::ProposeGroupEpoch(prop) => validate_epoch_proposal(prop)?,
+        ControlClientFrame::UploadAttachmentChunk { data, .. } => {
+            if data.len() > ATTACHMENT_CHUNK_SIZE + 64 {
+                return Err("Ukuran chunk lampiran melebihi batas.".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(frame)
+}
+
+pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
+    decode_bounded(bytes, MAX_SERVER_FRAME_LEN)
+}
+
+pub fn decode_voice_wire(bytes: &[u8]) -> Result<UdpVoiceWire, String> {
+    let wire: UdpVoiceWire = decode_bounded(bytes, MAX_UDP_PACKET_LEN)?;
+    if let UdpVoiceWire::E2eeFrame(ref pkt) = wire
+        && (pkt.ciphertext.is_empty() || pkt.ciphertext.len() > MAX_UDP_PACKET_LEN)
+    {
+        return Err("Ukuran payload suara E2EE tidak valid.".into());
+    }
+    Ok(wire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::PROTOCOL_VERSION;
+
+    #[test]
+    fn rejects_oversized_length_prefix_without_panic_or_oom() {
+        let mut fake = u32::MAX.to_le_bytes().to_vec();
+        fake.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(decode_length_prefixed_preauth::<ClientHello>(&fake).is_err());
+        assert!(decode_length_prefixed_preauth::<ClientHello>(&[0, 0, 0, 0]).is_err());
+        assert!(decode_length_prefixed_preauth::<ClientHello>(&[1, 2]).is_err());
+    }
+
+    #[test]
+    fn deterministic_protocol_byte_fuzz_never_panics() {
+        let valid_hello = ClientHello {
+            version: PROTOCOL_VERSION,
+            client_random: [7u8; 32],
+            x25519_pk: [9u8; 32],
+            mlkem768_ek: vec![42u8; 1184],
+        };
+        let encoded = encode_bounded(&valid_hello, MAX_PREAUTH_FRAME_LEN).unwrap();
+        assert!(decode_client_hello(&encoded).is_ok());
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        for iter in 0..10_000usize {
+            let mut buf = if iter % 3 == 0 {
+                encoded.clone()
+            } else {
+                let len = (next_u64() as usize) % 512;
+                (0..len).map(|_| (next_u64() >> 8) as u8).collect()
+            };
+            if !buf.is_empty() && iter % 2 == 0 {
+                let idx = (next_u64() as usize) % buf.len();
+                buf[idx] ^= (1u8).wrapping_shl((next_u64() as u32) % 8);
+            }
+            let _ = decode_client_hello(&buf);
+            let _ = decode_server_hello(&buf);
+            let _ = decode_client_frame(&buf);
+            let _ = decode_server_frame(&buf);
+            let _ = decode_voice_wire(&buf);
+            let _ = decode_length_prefixed_preauth::<ClientHello>(&buf);
+        }
+    }
+}

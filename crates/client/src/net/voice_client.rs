@@ -1,0 +1,176 @@
+use crate::audio::DecodedVoiceEvent;
+use crate::net::ClientEvent;
+use cescord_crypto::e2ee_voice::{UdpVoiceCipher, open_voice_e2ee, seal_voice_e2ee};
+use cescord_crypto::group_keys::{ChannelEpochKey, ReplayWindow};
+use cescord_proto::codec::{decode_voice_wire, encode_bounded};
+use cescord_proto::{
+    ChannelId, EpochId, MAX_UDP_PACKET_LEN, UdpVoiceWire, UserId, VoicePayloadKind,
+};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use tokio::net::UdpSocket;
+use tokio::sync::{Mutex, mpsc};
+
+/// Client-side separated UDP voice E2EE state updated by `AppController`.
+pub struct SharedVoiceCrypto {
+    my_user_id: UserId,
+    active_channel: AtomicU64,
+    active_epoch: AtomicU64,
+    keys: StdRwLock<HashMap<(ChannelId, EpochId), ChannelEpochKey>>,
+    tx_seq: StdMutex<HashMap<(ChannelId, EpochId), u64>>,
+    rx_replay: StdMutex<HashMap<(ChannelId, EpochId, UserId), ReplayWindow>>,
+}
+
+impl SharedVoiceCrypto {
+    pub fn new(my_user_id: UserId) -> Self {
+        Self {
+            my_user_id,
+            active_channel: AtomicU64::new(0),
+            active_epoch: AtomicU64::new(0),
+            keys: StdRwLock::new(HashMap::new()),
+            tx_seq: StdMutex::new(HashMap::new()),
+            rx_replay: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn install_epoch_key(&self, key: ChannelEpochKey) {
+        let cid = key.channel_id;
+        let ep = key.epoch;
+        if let Ok(mut guard) = self.keys.write() {
+            guard.insert((cid, ep), key);
+        }
+        if self.active_channel.load(Ordering::Relaxed) == cid {
+            let cur = self.active_epoch.load(Ordering::Relaxed);
+            if ep > cur {
+                self.active_epoch.store(ep, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn set_active_voice_channel(&self, channel_id: ChannelId, epoch: EpochId) {
+        self.active_channel.store(channel_id, Ordering::Relaxed);
+        self.active_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    pub fn active_channel(&self) -> ChannelId {
+        self.active_channel.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_active_channel(&self) {
+        self.active_channel.store(0, Ordering::Relaxed);
+        self.active_epoch.store(0, Ordering::Relaxed);
+    }
+
+    fn seal_outgoing(&self, kind: &VoicePayloadKind) -> Option<UdpVoiceWire> {
+        let ch = self.active_channel.load(Ordering::Relaxed);
+        let ep = self.active_epoch.load(Ordering::Relaxed);
+        if ch == 0 || ep == 0 {
+            return None;
+        }
+        let key = self.keys.read().ok()?.get(&(ch, ep))?.clone();
+        let seq = {
+            let mut seq_map = self.tx_seq.lock().ok()?;
+            let entry = seq_map.entry((ch, ep)).or_insert(0);
+            let s = *entry;
+            *entry += 1;
+            s
+        };
+        let pkt = seal_voice_e2ee(&key, self.my_user_id, seq, kind).ok()?;
+        Some(UdpVoiceWire::E2eeFrame(pkt))
+    }
+
+    fn open_incoming(&self, wire: UdpVoiceWire) -> Option<DecodedVoiceEvent> {
+        let UdpVoiceWire::E2eeFrame(pkt) = wire else {
+            return None;
+        };
+        let active_ch = self.active_channel.load(Ordering::Relaxed);
+        if active_ch == 0 || pkt.channel_id != active_ch {
+            return None;
+        }
+        let key = self
+            .keys
+            .read()
+            .ok()?
+            .get(&(pkt.channel_id, pkt.epoch))?
+            .clone();
+        let mut replay_map = self.rx_replay.lock().ok()?;
+        let guard = replay_map
+            .entry((pkt.channel_id, pkt.epoch, pkt.sender_id))
+            .or_default();
+        let kind = open_voice_e2ee(&key, &pkt, guard).ok()?;
+        Some(DecodedVoiceEvent {
+            sender_id: pkt.sender_id,
+            channel_id: pkt.channel_id,
+            kind,
+        })
+    }
+}
+
+pub fn spawn_udp_voice_loops(
+    udp_sock: Arc<UdpSocket>,
+    udp_cipher: Arc<Mutex<UdpVoiceCipher>>,
+    udp_session_id: u64,
+    voice_crypto: Arc<SharedVoiceCrypto>,
+    mut voice_rx: mpsc::Receiver<VoicePayloadKind>,
+    event_tx: mpsc::UnboundedSender<ClientEvent>,
+) {
+    // Outgoing E2EE voice sender loop
+    let tx_sock = Arc::clone(&udp_sock);
+    let tx_cipher = Arc::clone(&udp_cipher);
+    let tx_vc = Arc::clone(&voice_crypto);
+    tokio::spawn(async move {
+        while let Some(kind) = voice_rx.recv().await {
+            let Some(wire) = tx_vc.seal_outgoing(&kind) else {
+                continue;
+            };
+            if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32) {
+                let pkt = {
+                    let mut c = tx_cipher.lock().await;
+                    c.seal_packet(udp_session_id, &plain)
+                };
+                if let Ok(bytes) = pkt {
+                    let _ = tx_sock.send(&bytes).await;
+                }
+            }
+        }
+    });
+
+    // Incoming E2EE voice receiver loop
+    let rx_sock = udp_sock;
+    let rx_cipher = udp_cipher;
+    let rx_vc = voice_crypto;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok(len) = rx_sock.recv(&mut buf).await {
+            let plain = {
+                let mut c = rx_cipher.lock().await;
+                c.open_packet(udp_session_id, &buf[..len])
+            };
+            if let Ok(bytes) = plain
+                && let Ok(wire) = decode_voice_wire(&bytes)
+                && let Some(decoded) = rx_vc.open_incoming(wire)
+            {
+                let _ = event_tx.send(ClientEvent::Voice(decoded));
+            }
+        }
+    });
+}
+
+pub async fn send_udp_keepalive(
+    sock: &UdpSocket,
+    cipher: &Mutex<UdpVoiceCipher>,
+    session_id: u64,
+    channel_id: ChannelId,
+) {
+    let wire = UdpVoiceWire::KeepAlive { channel_id };
+    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32) {
+        let pkt = {
+            let mut guard = cipher.lock().await;
+            guard.seal_packet(session_id, &plain)
+        };
+        if let Ok(bytes) = pkt {
+            let _ = sock.send(&bytes).await;
+        }
+    }
+}

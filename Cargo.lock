@@ -614,27 +614,64 @@ dependencies = [
 ]
 
 [[package]]
-name = "cescord"
-version = "0.1.0"
+name = "cescord-client"
+version = "0.2.0"
 dependencies = [
- "argon2",
  "blake3",
- "chacha20poly1305",
+ "cescord-crypto",
+ "cescord-proto",
+ "cescord-server",
  "cpal",
- "ed25519-dalek",
  "eframe",
  "egui",
- "getrandom",
  "image",
- "ml-dsa",
- "ml-kem",
  "postcard",
  "redb",
  "rfd",
  "serde",
  "tokio",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "cescord-crypto"
+version = "0.2.0"
+dependencies = [
+ "argon2",
+ "blake3",
+ "cescord-proto",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom",
+ "ml-dsa",
+ "ml-kem",
+ "postcard",
+ "serde",
+ "tokio",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "cescord-proto"
+version = "0.2.0"
+dependencies = [
+ "postcard",
+ "serde",
+]
+
+[[package]]
+name = "cescord-server"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "cescord-crypto",
+ "cescord-proto",
+ "postcard",
+ "redb",
+ "serde",
+ "tokio",
  "zeroize",
 ]
 

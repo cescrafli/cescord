@@ -1,33 +1,31 @@
 # CesCord
 
-**CesCord** is a fast, lightweight, 100% pure-Rust local chat and voice desktop application built with native GPU rendering and Hybrid Classical + Post-Quantum Cryptography.
+**CesCord** is a fast, lightweight, 100% pure-Rust local chat and voice desktop application built with native GPU rendering and **True End-to-End Encryption (E2EE)** backed by Hybrid Classical + Post-Quantum Cryptography.
 
-## Features
+## Workspace Architecture
 
-- **100% Pure Rust Stack**: Native GPU desktop UI (`eframe` / `egui`), async networking (`tokio`), embedded ACID storage (`redb`), and WASAPI audio (`cpal`) with zero browser runtime overhead.
-- **Hybrid Classical + Post-Quantum Security**:
-  - **Key Exchange**: `X25519` + **NIST FIPS 203 `ML-KEM-768`** combined via domain-separated `BLAKE3` KDF.
-  - **Server Identity & Anti-MITM**: Dual signatures with **`Ed25519` + NIST FIPS 204 `ML-DSA-65`** and client-side Trust-On-First-Use (`TOFU`) pinning.
-  - **Transport & Voice Encryption**: `ChaCha20-Poly1305` (256-bit keys) with automatic/manual key ratcheting and a 64-packet UDP anti-replay window.
-  - **Authentication & Integrity**: `Argon2id` password hashing, `BLAKE3` content-addressed file attachments, and `Zeroize` secret memory clearing.
-- **Chat, Direct Messages, & Voice**:
-  - Categorized text and voice channels, private Direct Messages (`DM`), message grouping, Markdown formatting, replies, edits, pinned messages, reactions, typing indicators, search, drag-and-drop file sharing, and `Ctrl+K` Quick Switcher.
-  - Real-time 24 kHz **IMA-ADPCM (4:1)** voice channels, Voice Stage view, Push-to-Talk, WASAPI device selection, mic loopback test, and procedural synthesizer soundboard.
+CesCord is organized into four decoupled workspace crates plus fuzz targets:
+
+- `crates/proto` (`cescord-proto`) — Separated Control, Text E2EE, Blind Voice E2EE, and Group Epoch wire definitions with bounded deserialization.
+- `crates/crypto` (`cescord-crypto`) — Hybrid PQC transport handshake (`X25519 + ML-KEM-768`, `Ed25519 + ML-DSA-65`), encrypted local identity vaults (`Argon2id` + `ChaCha20-Poly1305`), transcript-bound `AuthProof`, Dual-Level TOFU (server & peer verification), and per-channel E2EE Group Epoch keys with sender-isolated subkeys.
+- `crates/server` (`cescord-server`) — Lightweight headless server (zero GUI/audio dependencies) with transactional `redb` schema migrations (`v2 -> v3`), separated repositories, rate limiting, atomic CAS group epoch synchronization, and a blind zero-knowledge UDP voice relay.
+- `crates/client` (`cescord-client`) — Native `egui`/`eframe` GPU desktop client with separated local trust store, decoupled TCP text / UDP voice clients, WASAPI 24 kHz IMA-ADPCM voice engine, and UTF-8-safe Markdown parser.
+- `fuzz/` — Fuzz targets for bounded protocol codecs (`fuzz_protocol`) and Markdown parsing (`fuzz_markdown`).
 
 ## Building & Running
 
 Requires Rust (`1.89+`, tested on `1.100.1`).
 
 ```sh
-# Run all unit and integration tests
-cargo test
+# Run unit, migration, adversarial E2EE, and in-tree fuzz tests across all crates
+cargo test --workspace
 
 # Build optimized release binaries
-cargo build --release
+cargo build --release --workspace
 ```
 
 Release executables are produced at:
-- `target/release/cescord.exe` — Desktop client (also supports 1-click embedded local server hosting)
+- `target/release/cescord.exe` — Desktop client (can spawn local `cescord-server.exe` on demand)
 - `target/release/cescord-server.exe` — Standalone local/LAN server
 
 ### Keyboard Shortcuts

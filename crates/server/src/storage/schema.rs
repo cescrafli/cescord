@@ -1,0 +1,84 @@
+use cescord_proto::{PresenceStatus, Role, UserId, UserProfile};
+use redb::{ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SCHEMA_VERSION_CURRENT: u32 = 3;
+
+pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+pub const USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("users");
+pub const USERNAMES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("usernames");
+pub const USER_BUNDLES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("user_bundles");
+pub const SESSIONS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("sessions");
+pub const GUILDS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("guilds");
+pub const CHANNELS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("channels");
+pub const DM_PAIRS_TABLE: TableDefinition<(u64, u64), u64> = TableDefinition::new("dm_pairs");
+pub const MESSAGES_TABLE: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("messages");
+pub const ATTACHMENTS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("attachments");
+pub const CHANNEL_EPOCHS_TABLE: TableDefinition<(u64, u64), &[u8]> =
+    TableDefinition::new("channel_epochs");
+pub const CHANNEL_ACTIVE_EPOCH_TABLE: TableDefinition<u64, u64> =
+    TableDefinition::new("channel_active_epoch");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredUser {
+    pub id: UserId,
+    pub username: String,
+    pub display_name: String,
+    pub password_phc: String,
+    pub role: Role,
+    pub duck_color: [u8; 3],
+    pub status_line: String,
+    pub presence: PresenceStatus,
+}
+
+impl StoredUser {
+    pub fn to_profile(&self, online: bool) -> UserProfile {
+        UserProfile {
+            id: self.id,
+            username: self.username.clone(),
+            display_name: self.display_name.clone(),
+            role: self.role,
+            duck_color: self.duck_color,
+            status_line: self.status_line.clone(),
+            presence: self.presence,
+            online,
+            voice_channel: None,
+            muted: false,
+            deafened: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub user_id: UserId,
+    pub expires_unix_ms: u64,
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn hex_blake3(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, String> {
+    let mut meta = write_txn.open_table(META_TABLE).map_err(|e| e.to_string())?;
+    let current = meta
+        .get(key)
+        .map_err(|e| e.to_string())?
+        .map(|g| {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&g.value()[..8]);
+            u64::from_le_bytes(arr)
+        })
+        .unwrap_or(1);
+    meta.insert(key, (current + 1).to_le_bytes().as_slice())
+        .map_err(|e| e.to_string())?;
+    Ok(current)
+}

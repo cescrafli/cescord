@@ -1,0 +1,118 @@
+use crate::identity::{format_fingerprint_short, user_bundle_fingerprint};
+use cescord_proto::{PublicIdentityKeys, UserId, UserPublicBundle};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TofuDecision {
+    FirstUsePin,
+    VerifiedMatch,
+    KeyMismatch {
+        expected: [u8; 32],
+        received: [u8; 32],
+    },
+}
+
+/// Pure Trust-On-First-Use evaluator usable for both Server keys and Peer User bundles.
+pub fn evaluate_tofu(pinned: Option<&[u8; 32]>, received: &[u8; 32]) -> TofuDecision {
+    match pinned {
+        None => TofuDecision::FirstUsePin,
+        Some(exp) if exp == received => TofuDecision::VerifiedMatch,
+        Some(exp) => TofuDecision::KeyMismatch {
+            expected: *exp,
+            received: *received,
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerTofuConflict {
+    pub user_id: UserId,
+    pub expected_fp: [u8; 32],
+    pub received_bundle: UserPublicBundle,
+    pub received_fp: [u8; 32],
+}
+
+/// Client-side in-memory Peer TOFU verifier tracking trusted user public bundles.
+#[derive(Default)]
+pub struct PeerTrustDirectory {
+    pinned: HashMap<UserId, [u8; 32]>,
+    verified_bundles: HashMap<UserId, UserPublicBundle>,
+    conflicts: HashMap<UserId, PeerTofuConflict>,
+}
+
+impl PeerTrustDirectory {
+    pub fn seed_pinned(&mut self, initial: impl IntoIterator<Item = (UserId, [u8; 32])>) {
+        for (uid, fp) in initial {
+            self.pinned.insert(uid, fp);
+        }
+    }
+
+    /// Evaluates an incoming `UserPublicBundle` against pinned Peer TOFU state.
+    /// Rejects conflicting key updates until explicitly trusted via `accept_conflict`.
+    pub fn ingest_bundle(&mut self, bundle: UserPublicBundle) -> TofuDecision {
+        let fp = user_bundle_fingerprint(&bundle.keys);
+        let decision = evaluate_tofu(self.pinned.get(&bundle.user_id), &fp);
+        match decision {
+            TofuDecision::FirstUsePin => {
+                self.pinned.insert(bundle.user_id, fp);
+                self.conflicts.remove(&bundle.user_id);
+                self.verified_bundles.insert(bundle.user_id, bundle);
+            }
+            TofuDecision::VerifiedMatch => {
+                self.conflicts.remove(&bundle.user_id);
+                self.verified_bundles.insert(bundle.user_id, bundle);
+            }
+            TofuDecision::KeyMismatch { expected, received } => {
+                self.conflicts.insert(
+                    bundle.user_id,
+                    PeerTofuConflict {
+                        user_id: bundle.user_id,
+                        expected_fp: expected,
+                        received_bundle: bundle,
+                        received_fp: received,
+                    },
+                );
+            }
+        }
+        decision
+    }
+
+    /// Manually trusts a changed peer key after user confirmation.
+    pub fn accept_conflict(&mut self, user_id: UserId) -> Option<[u8; 32]> {
+        let conflict = self.conflicts.remove(&user_id)?;
+        self.pinned.insert(user_id, conflict.received_fp);
+        self.verified_bundles
+            .insert(user_id, conflict.received_bundle);
+        Some(conflict.received_fp)
+    }
+
+    pub fn get_verified_keys(&self, user_id: UserId) -> Result<&PublicIdentityKeys, String> {
+        if let Some(c) = self.conflicts.get(&user_id) {
+            return Err(format!(
+                "PERINGATAN TOFU PEER (UID {}): Kunci berubah {} -> {}, enkripsi ditolak!",
+                user_id,
+                format_fingerprint_short(&c.expected_fp),
+                format_fingerprint_short(&c.received_fp)
+            ));
+        }
+        self.verified_bundles
+            .get(&user_id)
+            .map(|b| &b.keys)
+            .ok_or_else(|| format!("Bundle kunci publik user #{user_id} belum tersedia."))
+    }
+
+    pub fn get_verified_fp(&self, user_id: UserId) -> Option<[u8; 32]> {
+        if self.conflicts.contains_key(&user_id) {
+            return None;
+        }
+        self.pinned.get(&user_id).copied()
+    }
+
+    pub fn active_conflicts(&self) -> Vec<PeerTofuConflict> {
+        self.conflicts.values().cloned().collect()
+    }
+
+    pub fn has_conflict(&self, user_id: UserId) -> bool {
+        self.conflicts.contains_key(&user_id)
+    }
+}

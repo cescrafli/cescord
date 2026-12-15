@@ -1,0 +1,256 @@
+use crate::storage::schema::{CHANNELS_TABLE, MESSAGES_TABLE, alloc_id, now_unix_ms};
+use cescord_proto::{
+    ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EncryptedChatPayload,
+    MAX_CIPHERTEXT_MSG_LEN, MessageBody, MessageId, ReactionCount, ReactionKind, UserId,
+    UserProfile,
+};
+use redb::{Database, ReadableDatabase, ReadableTable};
+
+pub struct MessagesRepo<'a> {
+    pub(crate) db: &'a Database,
+}
+
+impl<'a> MessagesRepo<'a> {
+    pub fn add_encrypted_message(
+        &self,
+        channel_id: ChannelId,
+        sender: &UserProfile,
+        envelope: EncryptedChatPayload,
+    ) -> Result<(ChannelInfo, EncryptedChatMessage), String> {
+        if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
+            return Err("Ukuran ciphertext pesan tidak valid.".into());
+        }
+        if envelope.epoch == 0 {
+            return Err("Pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
+        }
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let ch: ChannelInfo = {
+            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let raw = channels
+                .get(channel_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+        };
+        if !ch.allows_user(sender.id) {
+            return Err("Anda bukan anggota percakapan DM ini.".into());
+        }
+        let msg_id = alloc_id(&write_txn, "next_message_id")?;
+        let msg = EncryptedChatMessage {
+            id: msg_id,
+            channel_id,
+            sender_id: sender.id,
+            sender_name: sender.display_name.clone(),
+            sender_color: sender.duck_color,
+            timestamp_unix_ms: now_unix_ms(),
+            edited_at_ms: None,
+            pinned: false,
+            payload: MessageBody::E2ee(envelope),
+            reactions: Vec::new(),
+        };
+        {
+            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            msgs.insert((channel_id, msg_id), postcard::to_allocvec(&msg).unwrap().as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok((ch, msg))
+    }
+
+    pub fn edit_encrypted_message(
+        &self,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        actor: &UserProfile,
+        envelope: EncryptedChatPayload,
+    ) -> Result<(ChannelInfo, u64), String> {
+        if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
+            return Err("Ukuran ciphertext edit tidak valid.".into());
+        }
+        let edited_at = now_unix_ms();
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let ch: ChannelInfo = {
+            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let raw = channels
+                .get(channel_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+        };
+        if !ch.allows_user(actor.id) {
+            return Err("Tidak punya akses ke channel ini.".into());
+        }
+        {
+            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            let raw = msgs
+                .get((channel_id, message_id))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Pesan tidak ditemukan.".to_string())?;
+            let mut msg: EncryptedChatMessage =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            drop(raw);
+            if msg.sender_id != actor.id {
+                return Err("Hanya pengirim asli yang dapat mengedit pesan.".into());
+            }
+            msg.payload = MessageBody::E2ee(envelope);
+            msg.edited_at_ms = Some(edited_at);
+            msgs.insert((channel_id, message_id), postcard::to_allocvec(&msg).unwrap().as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok((ch, edited_at))
+    }
+
+    pub fn toggle_pin_message(
+        &self,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        actor: &UserProfile,
+    ) -> Result<(ChannelInfo, bool), String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let ch: ChannelInfo = {
+            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let raw = channels
+                .get(channel_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+        };
+        if !ch.allows_user(actor.id) {
+            return Err("Tidak punya akses ke channel ini.".into());
+        }
+        let new_pinned = {
+            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            let raw = msgs
+                .get((channel_id, message_id))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Pesan tidak ditemukan.".to_string())?;
+            let mut msg: EncryptedChatMessage =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            drop(raw);
+            if ch.kind != ChannelKind::DirectMessage
+                && msg.sender_id != actor.id
+                && !actor.role.can_moderate_messages()
+            {
+                return Err("Hanya pengirim atau Moderator/Owner yang dapat pin pesan.".into());
+            }
+            msg.pinned = !msg.pinned;
+            let p = msg.pinned;
+            msgs.insert((channel_id, message_id), postcard::to_allocvec(&msg).unwrap().as_slice())
+                .map_err(|e| e.to_string())?;
+            p
+        };
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok((ch, new_pinned))
+    }
+
+    pub fn delete_message(
+        &self,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        actor: &UserProfile,
+    ) -> Result<ChannelInfo, String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let ch: ChannelInfo = {
+            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let raw = channels
+                .get(channel_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+        };
+        if !ch.allows_user(actor.id) {
+            return Err("Tidak punya akses ke channel ini.".into());
+        }
+        {
+            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            let Some(raw) = msgs.get((channel_id, message_id)).map_err(|e| e.to_string())? else {
+                return Err("Pesan tidak ditemukan.".into());
+            };
+            let msg: EncryptedChatMessage =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            drop(raw);
+            if msg.sender_id != actor.id && !actor.role.can_moderate_messages() {
+                return Err(
+                    "Hanya pengirim atau Moderator/Owner yang boleh menghapus pesan ini.".into(),
+                );
+            }
+            msgs.remove((channel_id, message_id))
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(ch)
+    }
+
+    pub fn toggle_reaction(
+        &self,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        user_id: UserId,
+        kind: ReactionKind,
+    ) -> Result<(ChannelInfo, Vec<ReactionCount>), String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let ch: ChannelInfo = {
+            let channels = write_txn.open_table(CHANNELS_TABLE).map_err(|e| e.to_string())?;
+            let raw = channels
+                .get(channel_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+        };
+        if !ch.allows_user(user_id) {
+            return Err("Tidak punya akses ke channel ini.".into());
+        }
+        let reactions = {
+            let mut msgs = write_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+            let Some(raw) = msgs.get((channel_id, message_id)).map_err(|e| e.to_string())? else {
+                return Err("Pesan tidak ditemukan.".into());
+            };
+            let mut msg: EncryptedChatMessage =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            drop(raw);
+            if let Some(rc) = msg.reactions.iter_mut().find(|r| r.kind == kind) {
+                if let Some(pos) = rc.users.iter().position(|&u| u == user_id) {
+                    rc.users.remove(pos);
+                } else {
+                    rc.users.push(user_id);
+                }
+            } else {
+                msg.reactions.push(ReactionCount {
+                    kind,
+                    users: vec![user_id],
+                });
+            }
+            msg.reactions.retain(|r| !r.users.is_empty());
+            let out = msg.reactions.clone();
+            msgs.insert((channel_id, message_id), postcard::to_allocvec(&msg).unwrap().as_slice())
+                .map_err(|e| e.to_string())?;
+            out
+        };
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok((ch, reactions))
+    }
+
+    pub fn load_messages(
+        &self,
+        channel_id: ChannelId,
+        before_id: Option<MessageId>,
+        limit: usize,
+    ) -> Result<Vec<EncryptedChatMessage>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let msgs = read_txn.open_table(MESSAGES_TABLE).map_err(|e| e.to_string())?;
+        let upper = before_id.map(|b| b.saturating_sub(1)).unwrap_or(u64::MAX);
+        let range = msgs
+            .range((channel_id, 0)..=(channel_id, upper))
+            .map_err(|e| e.to_string())?;
+        let mut collected = Vec::new();
+        for entry in range.rev().take(limit) {
+            let (_, val) = entry.map_err(|e| e.to_string())?;
+            let msg: EncryptedChatMessage =
+                postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
+            collected.push(msg);
+        }
+        collected.reverse();
+        Ok(collected)
+    }
+}

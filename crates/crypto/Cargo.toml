@@ -1,0 +1,20 @@
+[package]
+name = "cescord-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cescord-proto.workspace = true
+
+tokio.workspace = true
+serde.workspace = true
+postcard.workspace = true
+ml-kem.workspace = true
+ml-dsa.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+blake3.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true

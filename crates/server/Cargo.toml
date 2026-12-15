@@ -1,0 +1,19 @@
+[package]
+name = "cescord-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cescord-server"
+path = "src/main.rs"
+
+[dependencies]
+cescord-proto.workspace = true
+cescord-crypto.workspace = true
+
+tokio.workspace = true
+serde.workspace = true
+postcard.workspace = true
+redb.workspace = true
+blake3.workspace = true
+zeroize.workspace = true

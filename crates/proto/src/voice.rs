@@ -1,0 +1,31 @@
+use crate::types::{ChannelId, EpochId, SoundEffect, UserId};
+use serde::{Deserialize, Serialize};
+
+/// Raw voice payload encrypted end-to-end inside `VoiceE2eePacket`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoicePayloadKind {
+    AdpcmFrame {
+        sample_rate: u32,
+        pred_sample: i16,
+        step_index: u8,
+        data: Vec<u8>,
+    },
+    Soundboard(SoundEffect),
+}
+
+/// End-to-end encrypted audio frame relayed blindly by the UDP server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceE2eePacket {
+    pub channel_id: ChannelId,
+    pub sender_id: UserId,
+    pub epoch: EpochId,
+    pub seq: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+/// Separated UDP voice plane framing wrapped inside transport AEAD between client and server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UdpVoiceWire {
+    KeepAlive { channel_id: ChannelId },
+    E2eeFrame(VoiceE2eePacket),
+}

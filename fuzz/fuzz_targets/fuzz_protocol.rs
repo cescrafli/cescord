@@ -1,0 +1,17 @@
+#![no_main]
+
+use cescord_proto::codec::{
+    decode_client_frame, decode_client_hello, decode_length_prefixed_preauth, decode_server_frame,
+    decode_server_hello, decode_voice_wire,
+};
+use cescord_proto::ClientHello;
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|data: &[u8]| {
+    let _ = decode_client_hello(data);
+    let _ = decode_server_hello(data);
+    let _ = decode_client_frame(data);
+    let _ = decode_server_frame(data);
+    let _ = decode_voice_wire(data);
+    let _ = decode_length_prefixed_preauth::<ClientHello>(data);
+});

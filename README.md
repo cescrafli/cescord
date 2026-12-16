@@ -2,6 +2,40 @@
 
 CesCord is a local first chat and voice application written purely in Rust for Windows (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`). Messages, file attachments, and voice audio are encrypted end to end using classical cryptography paired with post quantum primitives (`X25519` alongside `ML-KEM-768`, and `Ed25519` alongside `ML-DSA-65`).
 
+## Architecture overview
+
+The diagram below traces the Windows client, relay server, encrypted storage, and real time audio pipeline.
+
+```mermaid
+flowchart LR
+    subgraph Client["cescord (Windows Desktop App)"]
+        UI["egui / eframe OpenGL UI"]
+        Core["cescord-client-core (Controllers, E2EE Ring, Trust DB)"]
+        NetTCP["TCP Control & Chat Transport"]
+        NetUDP["UDP Voice Transport"]
+        Audio["VoiceAudioSink -> Mixer -> WASAPI"]
+    end
+
+    subgraph Security["Hybrid Crypto & Windows Storage"]
+        PQ["X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65"]
+        DPAPI["Windows DPAPI + MoveFileExW + redb"]
+    end
+
+    subgraph Server["cescord-server (Local or LAN Relay)"]
+        Relay["TCP Plane + Room Indexed UDP Forwarder"]
+        Store["cescord_server_v7.redb + Encrypted Blobs"]
+    end
+
+    UI <-->|"WakeupSlot + State"| Core
+    Core --- PQ
+    Core --- DPAPI
+    Core <--> NetTCP
+    NetTCP <-->|"ChaCha20-Poly1305"| Relay
+    Relay <-->|"ChaCha20-Poly1305"| NetUDP
+    NetUDP -->|"Direct bypass"| Audio
+    Relay <--> Store
+```
+
 ## Project layout
 
 The repository contains five private workspace crates (`publish = false`) plus a standalone fuzzing package:

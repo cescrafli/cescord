@@ -31,12 +31,19 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             ctrl.session = SessionMode::Disconnected;
         }
         ControlServerFrame::ActionError(err) => {
+            let err_lower = err.to_ascii_lowercase();
+            let is_upload_err = err_lower.contains("lampiran")
+                || err_lower.contains("unggahan")
+                || err_lower.contains("transfer");
             ctrl.banner_message = Some((err, true));
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 sess.epoch_proposal_inflight.clear();
                 sess.self_pending_create_guild = false;
                 sess.self_pending_create_channel = false;
                 sess.self_initiated_dm = None;
+                if is_upload_err {
+                    sess.pending_uploads.clear();
+                }
                 let failed_loads: Vec<ChannelId> = sess
                     .history_load_inflight
                     .iter()
@@ -279,11 +286,15 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 sess.history_load_inflight.remove(&channel_id);
-                sess.stalled_epoch_bridges.remove(&channel_id);
-                let non_empty = !epochs.is_empty();
+                if messages.is_empty() {
+                    sess.history_exhausted_channels.insert(channel_id);
+                }
+                if !epochs.is_empty() || !messages.is_empty() {
+                    sess.stalled_epoch_bridges.remove(&channel_id);
+                }
                 ingest_epoch_batch_smart(sess, channel_id, &epochs, false, None);
                 ingest_history_batch(sess, channel_id, messages);
-                request_next_epoch_page_if_needed(sess, channel_id, non_empty);
+                request_next_epoch_page_if_needed(sess, channel_id, true);
             }
         }
         ControlServerFrame::AttachmentUploadReady { .. }
@@ -372,6 +383,7 @@ fn handle_channel_deleted(sess: &mut ActiveSession, cid: ChannelId) {
     sess.unread_counts.remove(&cid);
     sess.known_server_epochs.remove(&cid);
     sess.loaded_history_channels.remove(&cid);
+    sess.history_exhausted_channels.remove(&cid);
     sess.history_load_inflight.remove(&cid);
     sess.epoch_bridge_step.remove(&cid);
     sess.stalled_epoch_bridges.remove(&cid);

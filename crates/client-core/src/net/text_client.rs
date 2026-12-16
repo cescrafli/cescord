@@ -103,6 +103,7 @@ pub struct EncryptedUploadTicket {
     pub original_size_bytes: u64,
     pub file_key: [u8; 32],
     pub file_nonce: [u8; 12],
+    pub started_at: Instant,
 }
 
 /// Structured task guard cancelling all spawned TCP/UDP/upload loops automatically when a session drops.
@@ -215,6 +216,7 @@ impl ClientConnection {
             original_size_bytes,
             file_key,
             file_nonce,
+            started_at: Instant::now(),
         };
         self.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3);
         Ok(ticket)
@@ -339,7 +341,7 @@ pub async fn connect_client(
             let frame = ControlClientFrame::Register {
                 username: username.clone(),
                 display_name: display_name.clone(),
-                password: password.clone(),
+                password: password.clone().into(),
                 duck_color: *duck_color,
                 public_keys,
                 auth_proof,
@@ -365,7 +367,7 @@ pub async fn connect_client(
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("login:{lower}"));
             let frame = ControlClientFrame::Login {
                 username: username.clone(),
-                password: password.clone(),
+                password: password.clone().into(),
                 auth_proof,
             };
             (id, None, frame)

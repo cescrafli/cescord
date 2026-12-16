@@ -283,7 +283,7 @@ async fn handle_tcp_client(
         }
         ControlClientFrame::LoginWithToken { token, auth_proof } => {
             let st_clone = Arc::clone(&state);
-            let tok_copy = token;
+            let tok_copy = zeroize::Zeroizing::new(token);
             let res = tokio::task::spawn_blocking(move || {
                 st_clone.storage.users().login_token_signed(
                     &tok_copy,

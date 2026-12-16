@@ -6,7 +6,7 @@ use cescord_proto::{
     AuthProof, ClientHello, ControlClientFrame, ControlServerFrame, EncryptedChatPayload,
     GroupEpochProposal, MAX_AUTH_FRAME_LEN, MAX_PREAUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
     MAX_UDP_PACKET_LEN, PROTOCOL_VERSION, PlainChatContent, PresenceStatus, PublicIdentityKeys,
-    Role, ServerHello, ServerSnapshot, UdpVoiceWire, UserProfile, VoiceE2eePacket,
+    Role, SecretString, ServerHello, ServerSnapshot, UdpVoiceWire, UserProfile, VoiceE2eePacket,
     VoicePayloadKind, WrappedMemberKey,
 };
 
@@ -113,7 +113,7 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
     // 3. Reject oversized password / blob_hashes on ControlClientFrame
     let bad_pw = ControlClientFrame::Login {
         username: "cescr".into(),
-        password: "A".repeat(200),
+        password: "A".repeat(200).into(),
         auth_proof: AuthProof {
             ed25519_sig: vec![1; 64],
             mldsa65_sig: vec![2; 64],
@@ -146,6 +146,9 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
             mldsa65_sig: vec![2; 64],
         },
     };
+    let dbg_login = format!("{bad_space_login:?}");
+    assert!(dbg_login.contains("[REDACTED]"));
+    assert!(!dbg_login.contains("valid_password"));
     assert!(
         decode_client_frame(&encode_bounded(&bad_space_login, MAX_AUTH_FRAME_LEN).unwrap())
             .is_err()
@@ -296,4 +299,11 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
     let dec_plain: PlainChatContent =
         cescord_proto::codec::decode_bounded(&enc_plain, MAX_AUTH_FRAME_LEN).unwrap();
     assert_eq!(dec_plain, plain);
+
+    // 5. SecretString preserves exact transparent postcard bytes while redacting Debug output.
+    let s1 = SecretString::from("rahasia-super");
+    let raw_bytes = encode_bounded(&"rahasia-super".to_string(), MAX_AUTH_FRAME_LEN).unwrap();
+    let sec_bytes = encode_bounded(&s1, MAX_AUTH_FRAME_LEN).unwrap();
+    assert_eq!(raw_bytes, sec_bytes);
+    assert!(!format!("{s1:?}").contains("rahasia-super"));
 }

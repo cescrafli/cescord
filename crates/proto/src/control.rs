@@ -7,6 +7,45 @@ use crate::types::{
     PresenceStatus, ReactionCount, ReactionKind, Role, UserId, UserProfile,
 };
 use serde::{Deserialize, Serialize};
+use std::ops::Deref;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Zeroizing password wrapper preserving identical transparent `postcard` wire representation.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
 
 /// First unencrypted handshake frame sent by client with ephemeral X25519 + ML-KEM-768 keys.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,14 +85,14 @@ pub enum ControlClientFrame {
     Register {
         username: String,
         display_name: String,
-        password: String,
+        password: SecretString,
         duck_color: [u8; 3],
         public_keys: PublicIdentityKeys,
         auth_proof: AuthProof,
     },
     Login {
         username: String,
-        password: String,
+        password: SecretString,
         auth_proof: AuthProof,
     },
     LoginWithToken {

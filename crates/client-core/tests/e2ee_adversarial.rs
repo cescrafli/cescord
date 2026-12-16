@@ -2147,3 +2147,364 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         let _ = fs::remove_dir_all(&root);
     });
 }
+
+#[test]
+fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_owned = Arc::new(rt);
+
+    rt_owned.block_on(async {
+        let root = temp_test_root("kick_gate_bridge_save");
+        let srv_dir = root.join("srv");
+        let cfg = ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            srv_dir,
+            "Gate & Bridge Lab".into(),
+        );
+        let mut srv = start_server(cfg).await.unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        // 1. Register Owner (uid=1) & Peer (uid=2), sync ch 3 so roster is ONLY {1, 2}.
+        let mut owner = AppController::new(Arc::clone(&rt_owned), root.join("owner"));
+        owner.server_addr_input = addr.clone();
+        owner.auth_tab = AuthTab::Register;
+        owner.username_input = "owner_g".into();
+        owner.password_input = "pw-owner-1".into();
+        owner.password_confirm_input = "pw-owner-1".into();
+        let r_o = owner.build_auth_request().unwrap();
+        owner.begin_connect(r_o, false);
+        pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        let mut peer = AppController::new(Arc::clone(&rt_owned), root.join("peer"));
+        peer.server_addr_input = addr.clone();
+        peer.auth_tab = AuthTab::Register;
+        peer.username_input = "peer_g".into();
+        peer.password_input = "pw-peer-1".into();
+        peer.password_confirm_input = "pw-peer-1".into();
+        let r_p = peer.build_auth_request().unwrap();
+        peer.begin_connect(r_p, false);
+        pump_until(&mut peer, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.users.len() >= 2 && s.peer_trust.get_verified_keys(2).is_ok()
+            )
+        })
+        .await;
+
+        let ch3 = 3u64;
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            ensure_channel_epoch(so, 2, false);
+            ensure_channel_epoch(so, ch3, false);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(2) >= 1 && s.keyring.active_epoch(ch3) >= 1
+            )
+        })
+        .await;
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(2) >= 1 && s.keyring.active_epoch(ch3) >= 1
+            )
+        })
+        .await;
+
+        // 2. Register Newcomer (uid=3) WITHOUT ever rotating ch 3 for uid=3!
+        let mut newcomer = AppController::new(Arc::clone(&rt_owned), root.join("newc"));
+        newcomer.server_addr_input = addr.clone();
+        newcomer.auth_tab = AuthTab::Register;
+        newcomer.username_input = "newcomer_g".into();
+        newcomer.password_input = "pw-newc-1".into();
+        newcomer.password_confirm_input = "pw-newc-1".into();
+        let r_n = newcomer.build_auth_request().unwrap();
+        newcomer.begin_connect(r_n, false);
+        pump_until(&mut newcomer, |a| {
+            matches!(a.session, SessionMode::Connected(_))
+        })
+        .await;
+
+        // Rotate ch 2 to include Newcomer, leaving ch 3 strictly at roster {1, 2}.
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.users.len() >= 3 && s.peer_trust.get_verified_keys(3).is_ok()
+            )
+        })
+        .await;
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            ensure_channel_epoch(so, 2, true);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.epoch_rosters
+                        .get(&(2, s.keyring.active_epoch(2)))
+                        .is_some_and(|r| r.contains(&3))
+            )
+        })
+        .await;
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.epoch_rosters
+                        .get(&(2, s.keyring.active_epoch(2)))
+                        .is_some_and(|r| r.contains(&3))
+            )
+        })
+        .await;
+        let ch2_pre_kick = match &owner.session {
+            SessionMode::Connected(s) => s.keyring.active_epoch(2),
+            _ => unreachable!(),
+        };
+        let ch3_ep = match &owner.session {
+            SessionMode::Connected(s) => s.keyring.active_epoch(ch3),
+            _ => unreachable!(),
+        };
+
+        // 3. Scenario A: On Peer (non-rotator), MemberKicked puts ch 2 into `pending_kick_rotations`.
+        // Calling `send_active_message` & `flush_pending_messages` MUST queue locally instead of sealing with pre-kick key!
+        handle_server_frame(
+            &mut peer,
+            ControlServerFrame::MemberKicked {
+                user_id: 3,
+                reason: "uji kick".into(),
+            },
+        );
+        if let SessionMode::Connected(ref mut sp) = peer.session {
+            assert!(
+                !sp.keyring.is_epoch_allowed_live(2, ch2_pre_kick),
+                "Pre-kick epoch must be blocked immediately"
+            );
+            assert!(
+                !ensure_channel_epoch(sp, 2, false),
+                "ensure_channel_epoch MUST return false while post-kick epoch is still pending"
+            );
+            sp.ui.draft = "Pesan aman pasca rotasi".into();
+            send_active_message(sp);
+            cescord_client_core::core::chat_ctrl::flush_pending_messages(sp, 2);
+            assert_eq!(
+                sp.pending_outgoing.get(&2).map(|v| v.len()).unwrap_or(0),
+                1,
+                "Message queued during post-kick rotation window MUST wait in pending_outgoing (never seal with pre-kick key)"
+            );
+        } else {
+            panic!();
+        }
+
+        // Now Owner actually kicks uid=3 on server -> Owner rotates ch 2 -> Peer flushes on post-kick epoch cleanly!
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            so.conn.send(ControlClientFrame::KickUser {
+                user_id: 3,
+                reason: "uji kick gate".into(),
+            });
+        }
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s) if s.keyring.active_epoch(2) > ch2_pre_kick
+            )
+        })
+        .await;
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(2) > ch2_pre_kick
+                        && s.pending_outgoing.get(&2).is_none_or(|v| v.is_empty())
+                        && s.messages
+                            .get(&2)
+                            .is_some_and(|v| v.iter().any(|m| m.body == "Pesan aman pasca rotasi" && m.locked_notice.is_none()))
+            )
+        })
+        .await;
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.messages
+                        .get(&2)
+                        .is_some_and(|v| v.iter().any(|m| m.body == "Pesan aman pasca rotasi" && m.locked_notice.is_none()))
+            )
+        })
+        .await;
+
+        // 4. Scenario B: Simulate Owner restarting cleanly (`epoch_rosters[ch3]` empty, `known_server_epochs[ch3] == ch3_ep`),
+        // AND receiving `MemberKicked(3)` BEFORE `ch3` finishes syncing!
+        // Because `uid=3` was NEVER in ch3 roster, `owner_re` MUST NOT lock out ch3 at `min_live_epoch = ch3_ep + 1`.
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut owner_re = AppController::new(Arc::clone(&rt_owned), root.join("owner"));
+        owner_re.server_addr_input = addr.clone();
+        owner_re.auth_tab = AuthTab::Login;
+        owner_re.username_input = "owner_g".into();
+        owner_re.password_input = "pw-owner-1".into();
+        let req_re = owner_re.build_auth_request().unwrap();
+        owner_re.begin_connect(req_re, false);
+
+        // Wait only until AuthOk arrives (ch3 is queued, NOT synced yet!).
+        pump_until(&mut owner_re, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if !s.epoch_rosters.contains_key(&(ch3, ch3_ep)))
+        })
+        .await;
+
+        handle_server_frame(
+            &mut owner_re,
+            ControlServerFrame::MemberKicked {
+                user_id: 3,
+                reason: "uji kick".into(),
+            },
+        );
+        if let SessionMode::Connected(ref s) = owner_re.session {
+            assert!(
+                s.keyring.is_epoch_allowed_live(ch3, ch3_ep),
+                "Must NOT blindly raise min_live_epoch for unhydrated ch3 before inspecting its roster"
+            );
+        }
+
+        pump_until(&mut owner_re, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.epoch_rosters.contains_key(&(ch3, ch3_ep))
+                        && !s.pending_kick_rotations.contains_key(&ch3)
+                        && s.keyring.is_epoch_allowed_live(ch3, ch3_ep)
+            )
+        })
+        .await;
+
+        if let SessionMode::Connected(ref mut so) = owner_re.session {
+            so.selected_channel = ch3;
+            so.ui.draft = "Ch3 bebas lockout!".into();
+            send_active_message(so);
+        }
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.messages.get(&ch3).is_some_and(|v| v.iter().any(|m| m.body == "Ch3 bebas lockout!" && m.locked_notice.is_none()))
+            )
+        })
+        .await;
+
+        // 5. MEDIUM + LOW #2 tests:
+        //    - `OlderMessages` with empty epochs (SystemNotice page) MUST NOT kill active bridge.
+        //    - `OlderMessages` with empty messages marks `history_exhausted_channels`.
+        //    - Silent server re-queues stop at `MAX_BRIDGE_STALLS = 3`.
+        //    - Save click inside `decrypting_attachments` avoids duplicate download & emits save dialog on finish.
+        if let SessionMode::Connected(ref mut so) = owner_re.session {
+            let synthetic_ch = 777u64;
+            let ep_item = cescord_proto::SignedGroupEpoch {
+                proposal: create_epoch_proposal(
+                    &so.user_identity,
+                    so.me.id,
+                    synthetic_ch,
+                    4,
+                    [0x11; 32],
+                    5,
+                    &[(so.me.id, so.user_identity.public_keys())],
+                )
+                .unwrap()
+                .1,
+                confirmed_at_ms: 5,
+            };
+            so.pending_epochs.insert((synthetic_ch, 5), ep_item);
+            let h_dec = [0xABu8; 32];
+            so.decrypting_attachments.insert(h_dec);
+            so.download_queue.clear();
+            so.request_attachment_download(h_dec, true);
+            assert!(
+                so.download_queue.is_empty(),
+                "Save click while decrypting_attachments active MUST NOT enqueue a duplicate download"
+            );
+            let mut imgs = Vec::new();
+            let mut saves = Vec::new();
+            let mut errs = Vec::new();
+            cescord_client_core::core::transfer_ctrl::handle_bg_op_result(
+                so,
+                cescord_client_core::core::state::BgOpResult::AttachmentDecrypted {
+                    hash: h_dec,
+                    filename: "dok.bin".into(),
+                    plain_bytes: vec![1, 2, 3, 4],
+                    decoded_image: None,
+                    open_save_dialog: false,
+                },
+                &mut imgs,
+                &mut saves,
+                &mut errs,
+            );
+            assert_eq!(saves.len(), 1);
+            assert!(!so.decrypting_attachments.contains(&h_dec));
+        }
+
+        handle_server_frame(
+            &mut owner_re,
+            ControlServerFrame::OlderMessages {
+                channel_id: 777,
+                epochs: Vec::new(),
+                messages: vec![EncryptedChatMessage {
+                    id: 10,
+                    channel_id: 777,
+                    sender_id: 0,
+                    sender_name: "System".into(),
+                    sender_color: [0, 0, 0],
+                    timestamp_unix_ms: 1,
+                    edited_at_ms: None,
+                    pinned: false,
+                    payload: MessageBody::SystemNotice("notice".into()),
+                    reactions: Vec::new(),
+                }],
+            },
+        );
+        if let SessionMode::Connected(ref mut so) = owner_re.session {
+            assert!(
+                so.stalled_epoch_bridges
+                    .get(&777)
+                    .is_none_or(|&(_, c)| c < 3),
+                "SystemNotice-only OlderMessages page MUST NOT mark bridge permanently stalled"
+            );
+            // Simulate silent server dropping 3 retries without any ChannelEpochs reply.
+            for _ in 0..5 {
+                so.last_epoch_sync_req.clear();
+                so.queued_epoch_syncs.clear();
+                so.last_paced_sync_at = std::time::Instant::now() - Duration::from_secs(1);
+                drive_paced_e2ee_queues(so);
+            }
+            assert!(
+                !so.queued_epoch_syncs.iter().any(|&(c, _)| c == 777),
+                "Silent server dropping ChannelEpochs MUST stop retrying after MAX_BRIDGE_STALLS=3"
+            );
+        }
+
+        handle_server_frame(
+            &mut owner_re,
+            ControlServerFrame::OlderMessages {
+                channel_id: 777,
+                epochs: Vec::new(),
+                messages: Vec::new(),
+            },
+        );
+        if let SessionMode::Connected(ref so) = owner_re.session {
+            assert!(so.history_exhausted_channels.contains(&777));
+        }
+
+        srv.shutdown_graceful().await;
+        drop(owner_re);
+        drop(peer);
+        drop(newcomer);
+        let _ = fs::remove_dir_all(&root);
+    });
+}

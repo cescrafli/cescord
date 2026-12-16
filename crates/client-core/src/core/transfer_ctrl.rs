@@ -73,6 +73,7 @@ pub fn seal_and_send_upload_op(
             original_size_bytes,
             file_key,
             file_nonce,
+            started_at: Instant::now(),
         };
         Ok(BgOpResult::PreparedUpload {
             ticket,
@@ -157,6 +158,8 @@ pub fn prune_stale_downloads(sess: &mut ActiveSession) {
     });
     sess.failed_attachments
         .retain(|_, ts| ts.elapsed() < DOWNLOAD_RETRY_COOLDOWN);
+    sess.pending_uploads
+        .retain(|_, t| t.started_at.elapsed() < DOWNLOAD_TTL * 2);
     for h in &expired {
         sess.requested_attachments.remove(h);
         sess.pending_save_dialogs.remove(h);
@@ -179,7 +182,8 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
     }
 
     let already_active = sess.wire_downloads_inflight.contains_key(&hash)
-        || sess.inflight_downloads.contains_key(&hash);
+        || sess.inflight_downloads.contains_key(&hash)
+        || sess.decrypting_attachments.contains(&hash);
     let newly_requested = sess.requested_attachments.insert(hash);
     if !already_active {
         if save_dialog {
@@ -193,7 +197,10 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
 }
 
 pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
-    if sess.decoding_images.contains(&hash) || sess.undecodable_images.contains(&hash) {
+    if sess.decrypting_attachments.contains(&hash)
+        || sess.decoding_images.contains(&hash)
+        || sess.undecodable_images.contains(&hash)
+    {
         return;
     }
     if let Some((_, plain_bytes)) = sess.file_downloads.get(&hash) {
@@ -339,6 +346,7 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
     let tx = sess.bg_tx.clone();
     let wakeup = Arc::clone(&sess.wakeup);
     let is_image = att_ref.meta.mime.starts_with("image/");
+    sess.decrypting_attachments.insert(hash);
     if is_image {
         sess.decoding_images.insert(hash);
     }
@@ -429,9 +437,10 @@ pub fn handle_bg_op_result(
             decoded_image,
             open_save_dialog,
         } => {
+            sess.decrypting_attachments.remove(&hash);
             sess.requested_attachments.remove(&hash);
             sess.decoding_images.remove(&hash);
-            if open_save_dialog {
+            if open_save_dialog || sess.pending_save_dialogs.remove(&hash) {
                 save_dialogs.push((filename.clone(), plain_bytes.clone()));
             }
             sess.insert_downloaded_file(hash, filename, plain_bytes);
@@ -446,6 +455,8 @@ pub fn handle_bg_op_result(
             }
         }
         BgOpResult::AttachmentDecryptFailed { hash, reason } => {
+            sess.decrypting_attachments.remove(&hash);
+            sess.pending_save_dialogs.remove(&hash);
             sess.requested_attachments.remove(&hash);
             sess.decoding_images.remove(&hash);
             sess.failed_attachments.insert(hash, Instant::now());

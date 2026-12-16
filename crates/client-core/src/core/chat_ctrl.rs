@@ -149,6 +149,18 @@ fn encrypt_and_send_now(
         sess.pending_outgoing.entry(ch_id).or_default().push(item);
         return Ok(());
     };
+    let roster_has_kicked = sess
+        .epoch_rosters
+        .get(&(ch_id, epoch_key.epoch))
+        .is_some_and(|r| r.iter().any(|uid| sess.kicked_users.contains(uid)));
+    if !sess.keyring.is_epoch_allowed_live(ch_id, epoch_key.epoch)
+        || sess.pending_kick_rotations.contains_key(&ch_id)
+        || sess.queued_kick_rotations.iter().any(|&(c, _)| c == ch_id)
+        || roster_has_kicked
+    {
+        sess.pending_outgoing.entry(ch_id).or_default().push(item);
+        return Ok(());
+    }
     let seq = sess.keyring.next_text_seq(ch_id, epoch_key.epoch)?;
     let inst_id = sess.keyring.sender_instance_id();
     let my_id = sess.me.id;

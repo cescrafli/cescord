@@ -33,17 +33,29 @@ pub fn render_message_feed(
             ui.add_space(10.0);
 
             if let Some(first_id) = oldest_id
+                && first_id > 1
                 && query.is_empty()
+                && !sess.history_exhausted_channels.contains(&ch_id)
             {
+                let loading = sess.history_load_inflight.contains_key(&ch_id);
                 ui.horizontal(|ui| {
                     ui.add_space(18.0);
-                    if ui.small_button("Load Older Messages").clicked() {
-                        sess.conn.send(ControlClientFrame::LoadOlderMessages {
-                            channel_id: ch_id,
-                            before_message_id: first_id,
-                            limit: 30,
-                        });
-                    }
+                    ui.add_enabled_ui(!loading, |ui| {
+                        let label = if loading {
+                            "Loading..."
+                        } else {
+                            "Load Older Messages"
+                        };
+                        if ui.small_button(label).clicked() {
+                            sess.history_load_inflight
+                                .insert(ch_id, std::time::Instant::now());
+                            sess.conn.send(ControlClientFrame::LoadOlderMessages {
+                                channel_id: ch_id,
+                                before_message_id: first_id,
+                                limit: 30,
+                            });
+                        }
+                    });
                 });
                 ui.add_space(6.0);
             }

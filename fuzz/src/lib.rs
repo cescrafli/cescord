@@ -139,7 +139,7 @@ fn default_seeds() -> Vec<Vec<u8>> {
         "🦆🦀✨ **teks** @hansip #warung".as_bytes().to_vec(),
     ];
 
-    // Seed valid postcard v6 wire frames, handshakes, and signed E2EE payloads using the SAME
+    // Seed valid postcard v7 wire frames, handshakes, and signed E2EE payloads using the SAME
     // deterministic keys as fuzz targets so mutators pierce directly into AEAD & deserialization.
     let srv_id = fuzz_server_identity();
     if let Ok((_hs_st, client_hello)) = client_begin_handshake() {

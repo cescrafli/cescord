@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const MAX_PENDING_EPOCHS: usize = 512;
 const EPOCH_SYNC_PACING: Duration = Duration::from_millis(200);
 const KICK_ROTATION_PACING: Duration = Duration::from_millis(350);
-const MAX_BRIDGE_STALLS: u8 = 2;
+const MAX_BRIDGE_STALLS: u8 = 3;
 
 pub fn send_epoch_sync_request(
     sess: &mut ActiveSession,
@@ -246,10 +246,18 @@ fn apply_single_epoch_step(
     }
     sess.epoch_rosters.insert((cid, ep), roster.clone());
     sess.pending_epochs.remove(&(cid, ep));
-    if let Some(pending_kick) = sess.pending_kick_rotations.get(&cid)
-        && !roster.contains(&pending_kick.kicked_uid)
+    if let Some(pending_kick) = sess.pending_kick_rotations.get(&cid).copied() {
+        if !roster.contains(&pending_kick.kicked_uid) {
+            sess.pending_kick_rotations.remove(&cid);
+        } else if let Some(next) = ep.checked_add(1) {
+            sess.keyring.raise_min_live_epoch(cid, next);
+            sess.conn.voice_crypto.raise_min_live_epoch(cid, next);
+        }
+    } else if roster.iter().any(|uid| sess.kicked_users.contains(uid))
+        && let Some(next) = ep.checked_add(1)
     {
-        sess.pending_kick_rotations.remove(&cid);
+        sess.keyring.raise_min_live_epoch(cid, next);
+        sess.conn.voice_crypto.raise_min_live_epoch(cid, next);
     }
 
     if let Ok(key) = open_epoch_proposal(&sess.user_identity, sess.me.id, &signed.proposal, &pk) {
@@ -529,16 +537,27 @@ pub fn ensure_channel_epoch(
         .max()
         .unwrap_or(0);
 
+    let pending_kick = sess.pending_kick_rotations.contains_key(&channel_id);
+    let queued_kick = sess
+        .queued_kick_rotations
+        .iter()
+        .any(|&(c, _)| c == channel_id);
+    let epoch_live_allowed = cur_ep > 0
+        && sess.keyring.is_epoch_allowed_live(channel_id, cur_ep)
+        && !pending_kick
+        && !queued_kick;
+
     let recipients = authorized_verified_recipients(sess, &ch, None);
-    let need_rotate = if force_rotate || cur_ep == 0 {
+    let need_rotate = if force_rotate || cur_ep == 0 || !epoch_live_allowed {
         true
     } else if let Some(roster) = sess.epoch_rosters.get(&(channel_id, cur_ep)) {
-        recipients.iter().any(|(uid, _)| !roster.contains(uid))
+        roster.iter().any(|uid| sess.kicked_users.contains(uid))
+            || recipients.iter().any(|(uid, _)| !roster.contains(uid))
     } else {
         true
     };
 
-    let have_active_key = cur_ep > 0
+    let have_active_key = epoch_live_allowed
         && cur_ep >= server_latest_ep
         && sess.keyring.get_key(channel_id, cur_ep).is_some();
 
@@ -546,7 +565,7 @@ pub fn ensure_channel_epoch(
         return true;
     }
 
-    if sess.epoch_proposal_inflight.contains_key(&channel_id) {
+    if sess.epoch_proposal_inflight.contains_key(&channel_id) || pending_kick {
         return false;
     }
 
@@ -585,6 +604,7 @@ pub fn ensure_channel_epoch(
         next,
         &recipients,
     ) {
+        sess.queued_kick_rotations.retain(|&(c, _)| c != channel_id);
         sess.epoch_proposal_inflight
             .insert(channel_id, Instant::now());
         sess.conn
@@ -592,7 +612,7 @@ pub fn ensure_channel_epoch(
         return false;
     }
 
-    have_active_key
+    false
 }
 
 fn role_priority(role: Role) -> u8 {
@@ -689,10 +709,6 @@ pub fn rotate_channels_excluding_user(sess: &mut ActiveSession, kicked_uid: User
         if latest == 0 {
             let server_ep = sess.known_server_epochs.get(&ch.id).copied().unwrap_or(0);
             if server_ep > 0 {
-                if let Some(next) = server_ep.checked_add(1) {
-                    sess.keyring.raise_min_live_epoch(ch.id, next);
-                    sess.conn.voice_crypto.raise_min_live_epoch(ch.id, next);
-                }
                 if !sess.queued_epoch_syncs.iter().any(|&(c, _)| c == ch.id) {
                     sess.queued_epoch_syncs.push_front((ch.id, server_ep));
                 }
@@ -873,11 +889,17 @@ pub fn drive_paced_e2ee_queues(sess: &mut ActiveSession) {
         if !sess.last_epoch_sync_req.contains_key(&cid)
             && let Some(next_ep) = compute_next_bridge_request(sess, cid)
         {
-            let stalled = sess
+            let stall_count = sess
                 .stalled_epoch_bridges
                 .get(&cid)
-                .is_some_and(|&(ep, count)| ep == next_ep && count >= MAX_BRIDGE_STALLS);
-            if !stalled && !sess.queued_epoch_syncs.iter().any(|&(c, _)| c == cid) {
+                .filter(|&&(ep, _)| ep == next_ep)
+                .map(|&(_, c)| c)
+                .unwrap_or(0);
+            if stall_count < MAX_BRIDGE_STALLS
+                && !sess.queued_epoch_syncs.iter().any(|&(c, _)| c == cid)
+            {
+                sess.stalled_epoch_bridges
+                    .insert(cid, (next_ep, stall_count.saturating_add(1)));
                 sess.queued_epoch_syncs.push_back((cid, next_ep));
             }
         }

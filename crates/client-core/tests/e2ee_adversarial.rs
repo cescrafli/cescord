@@ -2508,3 +2508,324 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         let _ = fs::remove_dir_all(&root);
     });
 }
+
+#[test]
+fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isolation() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_owned = Arc::new(rt);
+
+    rt_owned.block_on(async {
+        let root = temp_test_root("kick_prune_hist_upload_iso");
+        let srv_dir = root.join("srv");
+        let cfg = ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            srv_dir,
+            "Prune & Upload Isolation".into(),
+        );
+        let mut srv = start_server(cfg).await.unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        let mut owner = AppController::new(Arc::clone(&rt_owned), root.join("owner"));
+        owner.server_addr_input = addr.clone();
+        owner.auth_tab = AuthTab::Register;
+        owner.username_input = "owner_p".into();
+        owner.password_input = "pw-owner-1".into();
+        owner.password_confirm_input = "pw-owner-1".into();
+        let r_o = owner.build_auth_request().unwrap();
+        owner.begin_connect(r_o, false);
+        pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        let mut peer = AppController::new(Arc::clone(&rt_owned), root.join("peer"));
+        peer.server_addr_input = addr.clone();
+        peer.auth_tab = AuthTab::Register;
+        peer.username_input = "peer_p".into();
+        peer.password_input = "pw-peer-1".into();
+        peer.password_confirm_input = "pw-peer-1".into();
+        let r_p = peer.build_auth_request().unwrap();
+        peer.begin_connect(r_p, false);
+        pump_until(&mut peer, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        let mut eve = AppController::new(Arc::clone(&rt_owned), root.join("eve"));
+        eve.server_addr_input = addr.clone();
+        eve.auth_tab = AuthTab::Register;
+        eve.username_input = "eve_p".into();
+        eve.password_input = "pw-eve-1".into();
+        eve.password_confirm_input = "pw-eve-1".into();
+        let r_e = eve.build_auth_request().unwrap();
+        eve.begin_connect(r_e, false);
+        pump_until(&mut eve, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.users.len() >= 3
+                        && s.peer_trust.get_verified_keys(2).is_ok()
+                        && s.peer_trust.get_verified_keys(3).is_ok()
+            )
+        })
+        .await;
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.users.len() >= 3 && s.peer_trust.get_verified_keys(1).is_ok()
+            )
+        })
+        .await;
+
+        let ch3 = 3u64;
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            ensure_channel_epoch(so, ch3, false);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(ch3) >= 1
+                        && s.epoch_rosters
+                            .get(&(ch3, s.keyring.active_epoch(ch3)))
+                            .is_some_and(|r| r.contains(&2) && r.contains(&3))
+            )
+        })
+        .await;
+        let ch3_ep1 = match &owner.session {
+            SessionMode::Connected(s) => s.keyring.active_epoch(ch3),
+            _ => unreachable!(),
+        };
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s) if s.keyring.active_epoch(ch3) >= ch3_ep1
+            )
+        })
+        .await;
+
+        // 1. MEDIUM: Owner has `(ch3, 3)` queued in `queued_kick_rotations` + pending outgoing msg,
+        //    and Peer rotates `ch3` FIRST excluding uid=3 (`GroupEpochConfirmed`).
+        //    Owner MUST prune `(ch3, 3)` and flush `pending_outgoing[ch3]` without stalling or double-rotating!
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            so.kicked_users.insert(3);
+            so.keyring.raise_min_live_epoch(ch3, ch3_ep1 + 1);
+            so.queued_kick_rotations.push_back((ch3, 3));
+            so.selected_channel = ch3;
+            so.ui.draft = "Pesan tertahan lalu ter-flush pasca preempt peer".into();
+            send_active_message(so);
+            assert_eq!(so.pending_outgoing.get(&ch3).map(|v| v.len()).unwrap_or(0), 1);
+        }
+        if let SessionMode::Connected(ref mut sp) = peer.session {
+            sp.kicked_users.insert(3);
+            let recips = vec![
+                (sp.me.id, sp.user_identity.public_keys()),
+                (1, sp.peer_trust.get_verified_keys(1).unwrap().clone()),
+            ];
+            let prev_h = *sp.epoch_hashes.get(&(ch3, ch3_ep1)).unwrap();
+            let (_, prop) = create_epoch_proposal(
+                &sp.user_identity,
+                sp.me.id,
+                ch3,
+                ch3_ep1,
+                prev_h,
+                ch3_ep1 + 1,
+                &recips,
+            )
+            .unwrap();
+            sp.conn.send(ControlClientFrame::ProposeGroupEpoch(prop));
+        }
+
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(ch3) == ch3_ep1 + 1
+                        && !s.queued_kick_rotations.iter().any(|&(c, _)| c == ch3)
+                        && s.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty())
+                        && s.messages
+                            .get(&ch3)
+                            .is_some_and(|v| v.iter().any(|m| m.body == "Pesan tertahan lalu ter-flush pasca preempt peer" && m.locked_notice.is_none()))
+            )
+        })
+        .await;
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.messages
+                        .get(&ch3)
+                        .is_some_and(|v| v.iter().any(|m| m.body == "Pesan tertahan lalu ter-flush pasca preempt peer" && m.locked_notice.is_none()))
+            )
+        })
+        .await;
+
+        // Also verify safety net in `drive_paced_e2ee_queues`: popping a satisfied `(ch3, 3)` flushes pending_outgoing.
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            so.queued_kick_rotations.push_back((ch3, 3));
+            so.pending_outgoing.entry(ch3).or_default().push(
+                cescord_client_core::core::state::QueuedE2eeWrite::New {
+                    content: PlainChatContent {
+                        body: "Safety net flush OK".into(),
+                        reply_to: None,
+                        reply_preview: None,
+                        attachment: None,
+                    },
+                },
+            );
+            so.last_paced_rotation_at = std::time::Instant::now() - Duration::from_secs(1);
+            drive_paced_e2ee_queues(so);
+            assert!(
+                so.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty()),
+                "drive_paced_e2ee_queues safety net must flush pending_outgoing if kick rotation was unnecessary"
+            );
+            assert_eq!(so.keyring.active_epoch(ch3), ch3_ep1 + 1);
+        }
+
+        // 2. LOW-MEDIUM guards + LOW `trim_channel_messages` reset:
+        //    (a) `process_pending_kick_rotations` MUST NOT drop `pending_kick_rotations` while queued in `queued_epoch_syncs`.
+        //    (b) Historical epoch `< known_server_epochs` without kicked user MUST NOT clear `pending_kick_rotations`.
+        //    (c) `trim_channel_messages` resets `history_exhausted_channels`.
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            let ch_hist = 444u64;
+            so.known_server_epochs.insert(ch_hist, 5);
+            so.queued_epoch_syncs.push_front((ch_hist, 5));
+            let past = std::time::Instant::now() - Duration::from_secs(1);
+            so.pending_kick_rotations.insert(
+                ch_hist,
+                cescord_client_core::core::state::PendingKickRotation {
+                    kicked_uid: 3,
+                    primary_uid: 2,
+                    primary_deadline: past,
+                    hard_deadline: past + Duration::from_secs(5),
+                },
+            );
+            cescord_client_core::core::e2ee_ctrl::process_pending_kick_rotations(so);
+            assert!(
+                so.pending_kick_rotations.contains_key(&ch_hist),
+                "Active queued sync MUST NOT drop pending_kick_rotations when deadline passes"
+            );
+
+            let (_, hist_prop1) = create_epoch_proposal(
+                &so.user_identity,
+                so.me.id,
+                ch_hist,
+                0,
+                [0u8; 32],
+                1,
+                &[(so.me.id, so.user_identity.public_keys())],
+            )
+            .unwrap();
+            apply_signed_epoch(
+                so,
+                &SignedGroupEpoch {
+                    proposal: hist_prop1,
+                    confirmed_at_ms: 1,
+                },
+            );
+            assert!(
+                so.pending_kick_rotations.contains_key(&ch_hist),
+                "Historical epoch (1 < known 5) without kicked user MUST NOT clear pending_kick_rotations"
+            );
+
+            so.history_exhausted_channels.insert(ch_hist);
+            so.messages.insert(
+                ch_hist,
+                (1..=5u64)
+                    .map(|id| cescord_client_core::core::state::DecryptedChatMessage {
+                        id,
+                        channel_id: ch_hist,
+                        sender_id: 1,
+                        sender_name: "owner".into(),
+                        sender_color: [1, 2, 3],
+                        timestamp_unix_ms: id,
+                        edited_at_ms: None,
+                        pinned: false,
+                        body: format!("m{id}"),
+                        reply_to: None,
+                        reply_preview: None,
+                        attachment: None,
+                        reactions: Vec::new(),
+                        locked_notice: None,
+                    })
+                    .collect(),
+            );
+            so.trim_channel_messages(ch_hist, 3);
+            assert!(
+                !so.history_exhausted_channels.contains(&ch_hist),
+                "trim_channel_messages draining oldest messages must reset history_exhausted_channels"
+            );
+        }
+
+        // 3. LOW #1: Symmetrical `AttachmentUploadFailed { transfer_id }` + `Ready` gating + non-upload ActionError safety.
+        let bad_file = root.join("denied.bin");
+        let good_file = root.join("ok.bin");
+        fs::write(&bad_file, vec![0xAAu8; 1024]).unwrap();
+        fs::write(&good_file, vec![0xBBu8; 4096]).unwrap();
+
+        let (tid_bad, tid_ok) = if let SessionMode::Connected(ref mut so) = owner.session {
+            so.selected_channel = 99999; // non-existent channel -> server rejects UploadAttachmentStart!
+            let tid1 = so.next_transfer_id;
+            cescord_client_core::core::upload_file_for_session(so, &bad_file);
+            so.selected_channel = 2;
+            let tid2 = so.next_transfer_id;
+            cescord_client_core::core::upload_file_for_session(so, &good_file);
+            (tid1, tid2)
+        } else {
+            panic!();
+        };
+
+        // Wait until both PreparedUpload tickets have entered `pending_uploads` or worker.
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if !s.pending_uploads.contains_key(&tid_bad)
+                        && s.pending_attachment_for_active().is_some()
+                        && s.pending_uploads.is_empty()
+            )
+        })
+        .await;
+        assert!(
+            owner
+                .banner_message
+                .as_ref()
+                .is_some_and(|(m, is_err)| *is_err && m.contains("Tidak punya akses upload")),
+            "Rejected upload must display explicit AttachmentUploadFailed reason banner while healthy concurrent upload completes"
+        );
+        // Verify an unrelated ActionError containing the word "lampiran" never wipes healthy pending_uploads.
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            so.pending_uploads.insert(
+                tid_ok,
+                cescord_client_core::net::EncryptedUploadTicket {
+                    transfer_id: tid_ok,
+                    channel_id: 2,
+                    sender_id: 1,
+                    original_filename: "ok.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    original_size_bytes: 10,
+                    file_key: [1u8; 32],
+                    file_nonce: [2u8; 12],
+                    started_at: std::time::Instant::now(),
+                },
+            );
+        }
+        handle_server_frame(
+            &mut owner,
+            ControlServerFrame::ActionError("Pesan biasa menyebut lampiran gagal.".into()),
+        );
+        if let SessionMode::Connected(ref so) = owner.session {
+            assert!(
+                so.pending_uploads.contains_key(&tid_ok),
+                "Unrelated ActionError mentioning 'lampiran' MUST NOT wipe active upload tickets"
+            );
+        }
+
+        srv.shutdown_graceful().await;
+        drop(owner);
+        drop(peer);
+        drop(eve);
+        let _ = fs::remove_dir_all(&root);
+    });
+}

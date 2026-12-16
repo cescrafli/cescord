@@ -289,6 +289,26 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
         decode_server_frame(&encode_bounded(&bad_dl_fail, MAX_SERVER_FRAME_LEN).unwrap()).is_err()
     );
 
+    let ul_fail = ControlServerFrame::AttachmentUploadFailed {
+        transfer_id: 77,
+        reason: "Unggahan ditolak.".into(),
+    };
+    let enc_ul_fail = encode_bounded(&ul_fail, MAX_SERVER_FRAME_LEN).unwrap();
+    assert!(matches!(
+        decode_server_frame(&enc_ul_fail).unwrap(),
+        ControlServerFrame::AttachmentUploadFailed {
+            transfer_id: 77,
+            ..
+        }
+    ));
+    let bad_ul_fail = ControlServerFrame::AttachmentUploadFailed {
+        transfer_id: 77,
+        reason: "Y".repeat(300),
+    };
+    assert!(
+        decode_server_frame(&encode_bounded(&bad_ul_fail, MAX_SERVER_FRAME_LEN).unwrap()).is_err()
+    );
+
     let plain = PlainChatContent {
         body: "Siap!".into(),
         reply_to: Some(9),

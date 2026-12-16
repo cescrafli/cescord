@@ -18,12 +18,12 @@ use cescord_proto::{
     ATTACHMENT_CHUNK_SIZE, ChannelId, ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES,
     MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, UserId, VoicePayloadKind,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -81,6 +81,65 @@ struct QueuedUploadJob {
     mime: String,
     cipher_bytes: Vec<u8>,
     expected_blake3: [u8; 32],
+}
+
+struct UploadSyncTracker {
+    ready_waiters: StdMutex<HashMap<u64, oneshot::Sender<bool>>>,
+    aborted: StdMutex<VecDeque<u64>>,
+}
+
+impl UploadSyncTracker {
+    fn new() -> Self {
+        Self {
+            ready_waiters: StdMutex::new(HashMap::new()),
+            aborted: StdMutex::new(VecDeque::new()),
+        }
+    }
+
+    fn register_waiter(&self, tid: u64) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut g) = self.ready_waiters.lock() {
+            g.insert(tid, tx);
+        }
+        rx
+    }
+
+    fn clear_waiter(&self, tid: u64) {
+        if let Ok(mut g) = self.ready_waiters.lock() {
+            g.remove(&tid);
+        }
+    }
+
+    fn signal_ready(&self, tid: u64) {
+        if let Ok(mut g) = self.ready_waiters.lock()
+            && let Some(tx) = g.remove(&tid)
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn mark_failed(&self, tid: u64) {
+        if let Ok(mut ab) = self.aborted.lock()
+            && !ab.contains(&tid)
+        {
+            if ab.len() >= 64 {
+                ab.pop_front();
+            }
+            ab.push_back(tid);
+        }
+        if let Ok(mut g) = self.ready_waiters.lock()
+            && let Some(tx) = g.remove(&tid)
+        {
+            let _ = tx.send(false);
+        }
+    }
+
+    fn is_aborted(&self, tid: u64) -> bool {
+        self.aborted
+            .lock()
+            .map(|ab| ab.contains(&tid))
+            .unwrap_or(false)
+    }
 }
 
 fn send_event_and_wake(
@@ -494,11 +553,17 @@ pub async fn connect_client(
     let (upload_frame_tx, mut upload_rx) = mpsc::channel::<ControlClientFrame>(16);
     let (upload_job_tx, mut upload_job_rx) = mpsc::channel::<QueuedUploadJob>(16);
     let (voice_tx, voice_rx) = mpsc::channel::<VoicePayloadKind>(128);
+    let upload_tracker = Arc::new(UploadSyncTracker::new());
 
-    // Serialize whole-file upload streaming cleanly through a single worker per session
-    // so concurrent uploads from the UI never interleave `Start` / `Chunk` frames.
+    // Serialize whole-file upload streaming cleanly through a single worker per session,
+    // gating chunks on `AttachmentUploadReady` and aborting immediately on `AttachmentUploadFailed`.
+    let worker_tracker = Arc::clone(&upload_tracker);
     let upload_worker_task = tokio::spawn(async move {
         while let Some(job) = upload_job_rx.recv().await {
+            if worker_tracker.is_aborted(job.transfer_id) {
+                continue;
+            }
+            let ready_rx = worker_tracker.register_waiter(job.transfer_id);
             if upload_frame_tx
                 .send(ControlClientFrame::UploadAttachmentStart {
                     channel_id: job.channel_id,
@@ -511,10 +576,23 @@ pub async fn connect_client(
                 .await
                 .is_err()
             {
+                worker_tracker.clear_waiter(job.transfer_id);
                 break;
+            }
+            let ready = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+            if !ready {
+                worker_tracker.clear_waiter(job.transfer_id);
+                continue;
             }
             let mut broken = false;
             for chunk in job.cipher_bytes.chunks(ATTACHMENT_CHUNK_SIZE) {
+                if worker_tracker.is_aborted(job.transfer_id) {
+                    break;
+                }
                 if upload_frame_tx
                     .send(ControlClientFrame::UploadAttachmentChunk {
                         transfer_id: job.transfer_id,
@@ -594,6 +672,7 @@ pub async fn connect_client(
     let rx_event = event_tx.clone();
     let rx_wake = wakeup.clone();
     let rx_hb = Arc::clone(&heartbeat);
+    let rx_upload_tracker = Arc::clone(&upload_tracker);
     let tcp_rx_task = tokio::spawn(async move {
         let idle_limit = Duration::from_secs(20);
         loop {
@@ -637,6 +716,15 @@ pub async fn connect_client(
                 Ok(frame) => {
                     if let Ok(mut guard) = rx_hb.lock() {
                         guard.2 = Instant::now();
+                    }
+                    match &frame {
+                        ControlServerFrame::AttachmentUploadReady { transfer_id } => {
+                            rx_upload_tracker.signal_ready(*transfer_id);
+                        }
+                        ControlServerFrame::AttachmentUploadFailed { transfer_id, .. } => {
+                            rx_upload_tracker.mark_failed(*transfer_id);
+                        }
+                        _ => {}
                     }
                     let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
                     send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Server(frame));

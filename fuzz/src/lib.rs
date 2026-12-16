@@ -225,6 +225,12 @@ fn default_seeds() -> Vec<Vec<u8>> {
     }) {
         seeds.push(b);
     }
+    if let Ok(b) = postcard::to_allocvec(&ControlServerFrame::AttachmentUploadFailed {
+        transfer_id: 9,
+        reason: "Batas unggahan".into(),
+    }) {
+        seeds.push(b);
+    }
     if let Ok(vpkt) = seal_voice_e2ee(
         ep_key,
         user_id,

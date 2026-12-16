@@ -82,7 +82,8 @@ fn estimate_msg_bytes(msg: &cescord_proto::EncryptedChatMessage) -> usize {
 fn estimate_server_frame_bytes(frame: &ControlServerFrame) -> usize {
     match frame {
         ControlServerFrame::AttachmentDownloadChunk { data, .. } => data.len() + 64,
-        ControlServerFrame::AttachmentDownloadFailed { reason, .. } => 128 + reason.len(),
+        ControlServerFrame::AttachmentDownloadFailed { reason, .. }
+        | ControlServerFrame::AttachmentUploadFailed { reason, .. } => 128 + reason.len(),
         ControlServerFrame::AuthOk { snapshot, .. } => {
             2048 + snapshot.channels.len() * 160
                 + snapshot.users.len() * 192

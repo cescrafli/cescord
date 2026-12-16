@@ -422,6 +422,7 @@ impl ActiveSession {
         {
             let overflow = list.len() - max_len;
             list.drain(..overflow);
+            self.history_exhausted_channels.remove(&channel_id);
         }
     }
 

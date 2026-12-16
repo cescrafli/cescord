@@ -823,8 +823,11 @@ async fn concurrent_two_slot_uploads_on_single_connection_do_not_clobber() {
     let mut rejected_third = false;
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline2 {
-        if let Ok(ControlServerFrame::ActionError(err)) = rx.recv().await
-            && err.contains("Maksimal 2 unggahan")
+        if let Ok(ControlServerFrame::AttachmentUploadFailed {
+            transfer_id: 203,
+            reason,
+        }) = rx.recv().await
+            && reason.contains("Maksimal 2 unggahan")
         {
             rejected_third = true;
             break;
@@ -832,7 +835,7 @@ async fn concurrent_two_slot_uploads_on_single_connection_do_not_clobber() {
     }
     assert!(
         rejected_third,
-        "3rd simultaneous UploadAttachmentStart must be rejected cleanly"
+        "3rd simultaneous UploadAttachmentStart must be rejected with AttachmentUploadFailed(203)"
     );
 
     handle.shutdown_graceful().await;

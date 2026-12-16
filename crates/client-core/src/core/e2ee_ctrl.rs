@@ -244,20 +244,37 @@ fn apply_single_epoch_step(
             &this_hash,
         );
     }
+    let known_latest = sess
+        .known_server_epochs
+        .get(&cid)
+        .copied()
+        .unwrap_or(0)
+        .max(
+            sess.epoch_rosters
+                .keys()
+                .filter(|(c, _)| *c == cid)
+                .map(|(_, e)| *e)
+                .max()
+                .unwrap_or(0),
+        );
     sess.epoch_rosters.insert((cid, ep), roster.clone());
     sess.pending_epochs.remove(&(cid, ep));
-    if let Some(pending_kick) = sess.pending_kick_rotations.get(&cid).copied() {
-        if !roster.contains(&pending_kick.kicked_uid) {
-            sess.pending_kick_rotations.remove(&cid);
-        } else if let Some(next) = ep.checked_add(1) {
+    if ep >= known_latest {
+        sess.queued_kick_rotations
+            .retain(|&(c, ku)| c != cid || roster.contains(&ku));
+        if let Some(pending_kick) = sess.pending_kick_rotations.get(&cid).copied() {
+            if !roster.contains(&pending_kick.kicked_uid) {
+                sess.pending_kick_rotations.remove(&cid);
+            } else if let Some(next) = ep.checked_add(1) {
+                sess.keyring.raise_min_live_epoch(cid, next);
+                sess.conn.voice_crypto.raise_min_live_epoch(cid, next);
+            }
+        } else if roster.iter().any(|uid| sess.kicked_users.contains(uid))
+            && let Some(next) = ep.checked_add(1)
+        {
             sess.keyring.raise_min_live_epoch(cid, next);
             sess.conn.voice_crypto.raise_min_live_epoch(cid, next);
         }
-    } else if roster.iter().any(|uid| sess.kicked_users.contains(uid))
-        && let Some(next) = ep.checked_add(1)
-    {
-        sess.keyring.raise_min_live_epoch(cid, next);
-        sess.conn.voice_crypto.raise_min_live_epoch(cid, next);
     }
 
     if let Ok(key) = open_epoch_proposal(&sess.user_identity, sess.me.id, &signed.proposal, &pk) {
@@ -639,7 +656,11 @@ fn ranked_rotator_candidates(sess: &ActiveSession, kicked_uid: UserId) -> Vec<Us
     candidates.into_iter().map(|(_, uid)| uid).collect()
 }
 
-fn send_kick_rotation_proposal(sess: &mut ActiveSession, ch: &ChannelInfo, kicked_uid: UserId) {
+fn send_kick_rotation_proposal(
+    sess: &mut ActiveSession,
+    ch: &ChannelInfo,
+    kicked_uid: UserId,
+) -> bool {
     let latest = sess
         .epoch_rosters
         .keys()
@@ -648,20 +669,20 @@ fn send_kick_rotation_proposal(sess: &mut ActiveSession, ch: &ChannelInfo, kicke
         .max()
         .unwrap_or(0);
     if latest == 0 {
-        return;
+        return false;
     }
     if sess
         .epoch_rosters
         .get(&(ch.id, latest))
         .is_some_and(|r| !r.contains(&kicked_uid))
     {
-        return;
+        return false;
     }
     let Some(next) = latest.checked_add(1) else {
-        return;
+        return false;
     };
     let Some(prev_hash) = sess.epoch_hashes.get(&(ch.id, latest)).copied() else {
-        return;
+        return false;
     };
     let recipients = authorized_verified_recipients(sess, ch, Some(kicked_uid));
     if let Ok((_, proposal)) = create_epoch_proposal(
@@ -676,7 +697,9 @@ fn send_kick_rotation_proposal(sess: &mut ActiveSession, ch: &ChannelInfo, kicke
         sess.epoch_proposal_inflight.insert(ch.id, Instant::now());
         sess.conn
             .send(ControlClientFrame::ProposeGroupEpoch(proposal));
+        return true;
     }
+    false
 }
 
 /// Invalidates pre-kick epochs immediately across all channels, elects the primary rotator,
@@ -744,7 +767,7 @@ pub fn rotate_channels_excluding_user(sess: &mut ActiveSession, kicked_uid: User
         if elected_rotator_id == sess.me.id {
             if sent_now < 2 && !sess.epoch_proposal_inflight.contains_key(&ch.id) {
                 sent_now += 1;
-                send_kick_rotation_proposal(sess, &ch, kicked_uid);
+                let _ = send_kick_rotation_proposal(sess, &ch, kicked_uid);
             } else if !sess.queued_kick_rotations.iter().any(|&(c, _)| c == ch.id) {
                 sess.queued_kick_rotations.push_back((ch.id, kicked_uid));
             }
@@ -782,7 +805,12 @@ pub fn check_kick_rotation_after_sync(sess: &mut ActiveSession, channel_id: Chan
         .map(|(_, e)| *e)
         .max()
         .unwrap_or(0);
-    if latest == 0 {
+    let known_ep = sess
+        .known_server_epochs
+        .get(&channel_id)
+        .copied()
+        .unwrap_or(0);
+    if latest == 0 || latest < known_ep {
         return;
     }
     let still_needed = sess
@@ -821,12 +849,12 @@ pub fn process_pending_kick_rotations(sess: &mut ActiveSession) {
             .map(|(_, e)| *e)
             .max()
             .unwrap_or(0);
-        if latest == 0 {
-            if let Some(&server_ep) = sess.known_server_epochs.get(&cid)
-                && server_ep > 0
-                && !sess.queued_epoch_syncs.iter().any(|&(c, _)| c == cid)
-            {
-                sess.queued_epoch_syncs.push_front((cid, server_ep));
+        let server_ep = sess.known_server_epochs.get(&cid).copied().unwrap_or(0);
+        if latest == 0 || latest < server_ep {
+            if server_ep > 0 {
+                if !sess.queued_epoch_syncs.iter().any(|&(c, _)| c == cid) {
+                    sess.queued_epoch_syncs.push_front((cid, server_ep));
+                }
             } else {
                 sess.pending_kick_rotations.remove(&cid);
             }
@@ -873,8 +901,12 @@ pub fn drive_paced_e2ee_queues(sess: &mut ActiveSession) {
         sess.last_paced_rotation_at = Instant::now();
         if !sess.epoch_proposal_inflight.contains_key(&cid)
             && let Some(ch) = sess.channels.iter().find(|c| c.id == cid).cloned()
+            && !send_kick_rotation_proposal(sess, &ch, kicked_uid)
         {
-            send_kick_rotation_proposal(sess, &ch, kicked_uid);
+            let active_ep = sess.keyring.active_epoch(cid);
+            if active_ep > 0 && sess.keyring.is_epoch_allowed_live(cid, active_ep) {
+                crate::core::chat_ctrl::flush_pending_messages(sess, cid);
+            }
         }
     }
 

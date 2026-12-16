@@ -31,19 +31,12 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             ctrl.session = SessionMode::Disconnected;
         }
         ControlServerFrame::ActionError(err) => {
-            let err_lower = err.to_ascii_lowercase();
-            let is_upload_err = err_lower.contains("lampiran")
-                || err_lower.contains("unggahan")
-                || err_lower.contains("transfer");
             ctrl.banner_message = Some((err, true));
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 sess.epoch_proposal_inflight.clear();
                 sess.self_pending_create_guild = false;
                 sess.self_pending_create_channel = false;
                 sess.self_initiated_dm = None;
-                if is_upload_err {
-                    sess.pending_uploads.clear();
-                }
                 let failed_loads: Vec<ChannelId> = sess
                     .history_load_inflight
                     .iter()
@@ -304,6 +297,15 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 handle_attachment_uploaded(sess, transfer_id, meta);
             }
+        }
+        ControlServerFrame::AttachmentUploadFailed {
+            transfer_id,
+            reason,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.pending_uploads.remove(&transfer_id);
+            }
+            ctrl.banner_message = Some((reason, true));
         }
         ControlServerFrame::AttachmentDownloadStart { hash, total_bytes } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {

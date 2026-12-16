@@ -91,14 +91,18 @@ pub struct PendingUpload {
     pub started_at: Instant,
 }
 
-async fn check_cost(
+async fn check_cost_with_error<F>(
     bucket: &mut TokenBucket,
     cost: f64,
     state: &SharedState,
     user_id: u64,
     action: &str,
     out_tx: &OutboundTx,
-) -> bool {
+    make_frame: F,
+) -> bool
+where
+    F: FnOnce(String) -> ControlServerFrame,
+{
     if bucket.allow_cost(BUCKET_CAP, BUCKET_REFILL, cost) {
         return true;
     }
@@ -107,11 +111,40 @@ async fn check_cost(
         format!("Rate limited UID {user_id} on {action}"),
     );
     let _ = out_tx
-        .send(ControlServerFrame::ActionError(format!(
+        .send(make_frame(format!(
             "Permintaan '{action}' terlalu cepat, silakan tunggu sebentar."
         )))
         .await;
     false
+}
+
+async fn check_cost(
+    bucket: &mut TokenBucket,
+    cost: f64,
+    state: &SharedState,
+    user_id: u64,
+    action: &str,
+    out_tx: &OutboundTx,
+) -> bool {
+    check_cost_with_error(
+        bucket,
+        cost,
+        state,
+        user_id,
+        action,
+        out_tx,
+        ControlServerFrame::ActionError,
+    )
+    .await
+}
+
+async fn send_upload_failed(out_tx: &OutboundTx, transfer_id: u64, reason: impl Into<String>) {
+    let _ = out_tx
+        .send(ControlServerFrame::AttachmentUploadFailed {
+            transfer_id,
+            reason: reason.into(),
+        })
+        .await;
 }
 
 /// Handles Text Plane, Hash-Chained Group Epochs, & Channel-Scoped Encrypted Attachment Blobs.
@@ -479,24 +512,24 @@ pub async fn handle_text_plane_frame(
             total_bytes,
             expected_blake3,
         } => {
-            if !check_cost(
+            if !check_cost_with_error(
                 bucket,
                 4.0,
                 state,
                 user_profile.id,
                 "upload lampiran",
                 out_tx,
+                |reason| ControlServerFrame::AttachmentUploadFailed {
+                    transfer_id,
+                    reason,
+                },
             )
             .await
             {
                 return Ok(());
             }
             if total_bytes == 0 || total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 {
-                let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Ukuran lampiran harus 1 B - 8 MiB.".into(),
-                    ))
-                    .await;
+                send_upload_failed(out_tx, transfer_id, "Ukuran lampiran harus 1 B - 8 MiB.").await;
                 return Ok(());
             }
             let st = Arc::clone(state);
@@ -511,22 +544,24 @@ pub async fn handle_text_plane_frame(
             .unwrap_or(false);
 
             if !allowed {
-                let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Tidak punya akses upload lampiran ke channel ini.".into(),
-                    ))
-                    .await;
+                send_upload_failed(
+                    out_tx,
+                    transfer_id,
+                    "Tidak punya akses upload lampiran ke channel ini.",
+                )
+                .await;
                 return Ok(());
             }
 
             if !pending_uploads.contains_key(&transfer_id)
                 && pending_uploads.len() >= MAX_CONCURRENT_UPLOADS_PER_CONN
             {
-                let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Maksimal 2 unggahan lampiran berjalan bersamaan.".into(),
-                    ))
-                    .await;
+                send_upload_failed(
+                    out_tx,
+                    transfer_id,
+                    "Maksimal 2 unggahan lampiran berjalan bersamaan.",
+                )
+                .await;
                 return Ok(());
             }
 
@@ -550,13 +585,17 @@ pub async fn handle_text_plane_frame(
             Ok(())
         }
         ControlClientFrame::UploadAttachmentChunk { transfer_id, data } => {
-            if !check_cost(
+            if !check_cost_with_error(
                 bucket,
                 0.02,
                 state,
                 user_profile.id,
                 "chunk lampiran",
                 out_tx,
+                |reason| ControlServerFrame::AttachmentUploadFailed {
+                    transfer_id,
+                    reason,
+                },
             )
             .await
             {
@@ -564,22 +603,14 @@ pub async fn handle_text_plane_frame(
                 return Ok(());
             }
             let Some(mut up) = pending_uploads.remove(&transfer_id) else {
-                let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Tidak ada transfer aktif.".into(),
-                    ))
-                    .await;
+                send_upload_failed(out_tx, transfer_id, "Tidak ada transfer aktif.").await;
                 return Ok(());
             };
             if up.transfer_id != transfer_id
                 || data.is_empty()
                 || up.buf.len().saturating_add(data.len()) > up.total_bytes
             {
-                let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Chunk lampiran tidak valid.".into(),
-                    ))
-                    .await;
+                send_upload_failed(out_tx, transfer_id, "Chunk lampiran tidak valid.").await;
                 return Ok(());
             }
             up.buf.extend_from_slice(&data);
@@ -606,7 +637,7 @@ pub async fn handle_text_plane_frame(
                             .await;
                     }
                     Ok(Err(e)) | Err(e) => {
-                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                        send_upload_failed(out_tx, transfer_id, e).await;
                     }
                 }
             } else {

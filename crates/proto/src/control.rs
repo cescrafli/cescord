@@ -289,4 +289,8 @@ pub enum ControlServerFrame {
     Kicked(String),
     RekeyAck,
     Pong(u64),
+    AttachmentUploadFailed {
+        transfer_id: u64,
+        reason: String,
+    },
 }

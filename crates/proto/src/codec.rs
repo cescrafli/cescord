@@ -299,8 +299,9 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
             }
             validate_chat_payload(envelope)?;
         }
-        ControlServerFrame::AttachmentDownloadFailed { reason, .. } => {
-            check_char_bound(reason, MAX_REASON_LEN, "attachment.download_failed")?;
+        ControlServerFrame::AttachmentDownloadFailed { reason, .. }
+        | ControlServerFrame::AttachmentUploadFailed { reason, .. } => {
+            check_char_bound(reason, MAX_REASON_LEN, "attachment.transfer_failed")?;
         }
         ControlServerFrame::AttachmentDownloadStart { total_bytes, .. }
             if *total_bytes == 0 || *total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 =>

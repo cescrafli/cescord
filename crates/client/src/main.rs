@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("CesCord saat ini dikhususkan untuk platform Windows.");
 
+#[cfg(feature = "smoke-test")]
 mod smoke_test;
 
 use cescord_client::ui::CesCordApp;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
     );
 
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "smoke-test")]
     if args.iter().any(|a| a == "--smoke-test-windows") {
         let report_path = args
             .iter()
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
             .map(PathBuf::from);
         return smoke_test::run_windows_smoke_test(rt, report_path);
     }
+    let _ = &args;
 
     let data_root = resolve_data_root();
     let viewport = egui::ViewportBuilder::default()

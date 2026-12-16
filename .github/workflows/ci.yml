@@ -22,8 +22,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy across workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy across workspace including optional features
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run workspace test suites
         run: cargo test --workspace
@@ -47,7 +47,7 @@ jobs:
           cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
           cargo build --manifest-path fuzz/Cargo.toml --release --bins
           foreach ($t in @('fuzz_protocol','fuzz_markdown','fuzz_crypto_transport','fuzz_crypto_e2ee','fuzz_audio_codec')) {
-            & "fuzz\target\release\$t.exe" --runs=5000
+            & "fuzz\target\release\$t.exe" --runs=25000
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -55,6 +55,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories bans sources licenses
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Audit dependencies, licenses, and bans
+        run: cargo deny check advisories bans sources licenses

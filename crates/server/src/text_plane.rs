@@ -1,15 +1,15 @@
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::TokenBucket;
-use crate::rooms::SharedState;
+use crate::rooms::{OutboundTx, SharedState};
 use crate::storage::repo::epochs::EpochCasOutcome;
 use cescord_proto::{
-    ATTACHMENT_CHUNK_SIZE, ChannelId, ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES,
-    UserProfile,
+    ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ChannelId, ControlClientFrame,
+    ControlServerFrame, MAX_ATTACHMENT_BYTES, UserProfile,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::io::AsyncReadExt;
 
 const BUCKET_CAP: f64 = 40.0;
 const BUCKET_REFILL: f64 = 15.0;
@@ -31,7 +31,7 @@ async fn check_cost(
     state: &SharedState,
     user_id: u64,
     action: &str,
-    out_tx: &mpsc::Sender<ControlServerFrame>,
+    out_tx: &OutboundTx,
 ) -> bool {
     if bucket.allow_cost(BUCKET_CAP, BUCKET_REFILL, cost) {
         return true;
@@ -53,7 +53,7 @@ pub async fn handle_text_plane_frame(
     frame: ControlClientFrame,
     user_profile: &UserProfile,
     state: &Arc<SharedState>,
-    out_tx: &mpsc::Sender<ControlServerFrame>,
+    out_tx: &OutboundTx,
     pending_upload: &mut Option<PendingUpload>,
     bucket: &mut TokenBucket,
 ) -> Result<(), Box<ControlClientFrame>> {
@@ -482,7 +482,7 @@ pub async fn handle_text_plane_frame(
         ControlClientFrame::UploadAttachmentChunk { transfer_id, data } => {
             if !check_cost(
                 bucket,
-                0.1,
+                0.02,
                 state,
                 user_profile.id,
                 "chunk lampiran",
@@ -490,6 +490,7 @@ pub async fn handle_text_plane_frame(
             )
             .await
             {
+                *pending_upload = None;
                 return Ok(());
             }
             let Some(mut up) = pending_upload.take() else {
@@ -559,21 +560,58 @@ pub async fn handle_text_plane_frame(
             let st = Arc::clone(state);
             let uid = user_profile.id;
             let res = tokio::task::spawn_blocking(move || {
-                st.storage.blobs().load_blob_for_user(&hash, uid)
+                st.storage.blobs().open_verified_blob_for_user(&hash, uid)
             })
             .await
             .map_err(|e| format!("Blob load worker error: {e}"));
 
             match res {
-                Ok(Ok((meta, bytes))) => {
-                    let _ = out_tx
-                        .send(ControlServerFrame::AttachmentData {
+                Ok(Ok((meta, std_file))) => {
+                    if out_tx
+                        .send(ControlServerFrame::AttachmentDownloadStart {
                             hash,
-                            filename: meta.filename,
-                            mime: meta.mime,
-                            bytes,
+                            total_bytes: meta.size_bytes,
                         })
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    let mut file = tokio::fs::File::from_std(std_file);
+                    let mut chunk_buf = vec![0u8; ATTACHMENT_DOWNLOAD_CHUNK_SIZE];
+                    let mut stream_ok = true;
+                    loop {
+                        match file.read(&mut chunk_buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if out_tx
+                                    .send(ControlServerFrame::AttachmentDownloadChunk {
+                                        hash,
+                                        data: chunk_buf[..n].to_vec(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    stream_ok = false;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = out_tx
+                                    .send(ControlServerFrame::ActionError(format!(
+                                        "Gagal membaca chunk lampiran: {e}"
+                                    )))
+                                    .await;
+                                stream_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if stream_ok {
+                        let _ = out_tx
+                            .send(ControlServerFrame::AttachmentDownloadEnd { hash })
+                            .await;
+                    }
                 }
                 Ok(Err(e)) | Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;

@@ -198,17 +198,16 @@ impl<'a> UsersRepo<'a> {
         .map_err(|e| e.to_string())?;
         drop(read_txn);
 
-        if !verify_password(password, &stored.password_phc) {
-            return Err("Username atau password salah.".into());
+        let context = format!("login:{lower}");
+        let pw_ok = verify_password(password, &stored.password_phc);
+        let proof_ok =
+            verify_auth_proof(&bundle.keys, transcript_hash, &context, auth_proof).is_ok();
+        if !pw_ok || !proof_ok {
+            return Err("Username, password, atau bukti identitas salah.".into());
         }
         if is_user_banned {
             return Err("Akun Anda telah dikeluarkan dan diblokir dari server ini.".into());
         }
-
-        let context = format!("login:{lower}");
-        verify_auth_proof(&bundle.keys, transcript_hash, &context, auth_proof).map_err(|e| {
-            format!("Verifikasi kunci identitas Ed25519+ML-DSA-65 user gagal saat login: {e}")
-        })?;
 
         let now = now_unix_ms();
         let token = random_bytes::<32>()?;

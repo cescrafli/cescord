@@ -3,7 +3,7 @@ use redb::{
     WriteTransaction,
 };
 
-pub const CLIENT_SCHEMA_VERSION: u32 = 5;
+pub const CLIENT_SCHEMA_VERSION: u32 = 6;
 
 pub const CLIENT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("client_meta");
 pub const TRUSTED_SERVERS_TABLE: TableDefinition<&str, &[u8; 32]> =
@@ -18,6 +18,8 @@ pub const CLIENT_SESSION_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("client_session");
 pub const EPOCH_HASHES_TABLE: TableDefinition<(&str, u64, u64), &[u8; 32]> =
     TableDefinition::new("epoch_hashes");
+pub const EPOCH_CHAIN_V6_TABLE: TableDefinition<(&str, u64, u64), &[u8; 64]> =
+    TableDefinition::new("epoch_chain_v6");
 
 pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
     if let Ok(rtx) = db.begin_read()
@@ -55,6 +57,9 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
         let _ = wtx
             .open_table(EPOCH_HASHES_TABLE)
             .map_err(|e| e.to_string())?;
+        let _ = wtx
+            .open_table(EPOCH_CHAIN_V6_TABLE)
+            .map_err(|e| e.to_string())?;
 
         let ver = meta
             .get("schema_version")
@@ -80,9 +85,9 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            None | Some(2) | Some(3) | Some(4) => {
+            None | Some(2) | Some(3) | Some(4) | Some(5) => {
                 drop(meta);
-                migrate_client_to_v5(&wtx, ver.unwrap_or(2))?;
+                migrate_client_to_v6(&wtx, ver.unwrap_or(2))?;
                 let mut m2 = wtx
                     .open_table(CLIENT_META_TABLE)
                     .map_err(|e| e.to_string())?;
@@ -104,19 +109,31 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
     Ok(())
 }
 
-fn migrate_client_to_v5(wtx: &WriteTransaction, from_ver: u32) -> Result<(), String> {
-    if from_ver < 4 {
-        // v2/v3 stored unsealed `auto_key` inside `CLIENT_SESSION_TABLE`.
+fn migrate_client_to_v6(wtx: &WriteTransaction, from_ver: u32) -> Result<(), String> {
+    if from_ver <= 4 {
+        // Pre-v5 saved sessions held unsealed keys/tokens.
         let mut sess_tbl = wtx
             .open_table(CLIENT_SESSION_TABLE)
             .map_err(|e| e.to_string())?;
         let _ = sess_tbl.remove("last");
-    } else if from_ver == 4 {
-        // v4 stored plaintext `token`; clear saved session so user re-authenticates once to seal token in v5.
-        let mut sess_tbl = wtx
-            .open_table(CLIENT_SESSION_TABLE)
+    }
+    if from_ver <= 5 {
+        // Pre-v6 server epochs reset during v6 migration; clear legacy epoch hashes so v6 chain starts clean.
+        let mut legacy_ep = wtx
+            .open_table(EPOCH_HASHES_TABLE)
             .map_err(|e| e.to_string())?;
-        let _ = sess_tbl.remove("last");
+        let keys: Vec<(String, u64, u64)> = legacy_ep
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| {
+                let (k, _) = r.ok()?;
+                let (s, c, e) = k.value();
+                Some((s.to_string(), c, e))
+            })
+            .collect();
+        for (s, c, e) in keys {
+            let _ = legacy_ep.remove((s.as_str(), c, e));
+        }
     }
     Ok(())
 }

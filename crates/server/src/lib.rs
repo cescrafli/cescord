@@ -1,3 +1,8 @@
+#[cfg(not(windows))]
+compile_error!(
+    "CesCord server saat ini menargetkan platform Windows dengan proteksi DPAPI native."
+);
+
 pub mod audit;
 pub mod config;
 pub mod connection;
@@ -90,6 +95,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
 
     let max_conns = config.limits.max_connections.max(1);
     let max_argon2 = config.limits.max_argon2_concurrent.max(1);
+    let max_handshakes = config.limits.max_handshake_concurrent.max(1);
     let audit_path = config.data_dir.join("security_audit.jsonl");
 
     let state = Arc::new(SharedState {
@@ -99,9 +105,11 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         limits: config.limits,
         connection_semaphore: Arc::new(Semaphore::new(max_conns)),
         argon2_semaphore: Arc::new(Semaphore::new(max_argon2)),
+        handshake_semaphore: Arc::new(Semaphore::new(max_handshakes)),
         audit: SecurityAuditLog::with_jsonl_file(audit_path),
         clients: RwLock::new(HashMap::new()),
         udp_peers: RwLock::new(HashMap::new()),
+        udp_rooms: RwLock::new(HashMap::new()),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -37,7 +37,7 @@ pub struct ServerSnapshot {
     pub channels: Vec<ChannelInfo>,
     pub users: Vec<UserProfile>,
     pub peer_bundles: Vec<UserPublicBundle>,
-    pub channel_epochs: Vec<SignedGroupEpoch>,
+    pub active_channel_epochs: Vec<(ChannelId, EpochId)>,
     pub recent_messages: Vec<EncryptedChatMessage>,
 }
 
@@ -233,11 +233,16 @@ pub enum ControlServerFrame {
         transfer_id: u64,
         meta: AttachmentMeta,
     },
-    AttachmentData {
+    AttachmentDownloadStart {
         hash: [u8; 32],
-        filename: String,
-        mime: String,
-        bytes: Vec<u8>,
+        total_bytes: u64,
+    },
+    AttachmentDownloadChunk {
+        hash: [u8; 32],
+        data: Vec<u8>,
+    },
+    AttachmentDownloadEnd {
+        hash: [u8; 32],
     },
     Kicked(String),
     RekeyAck,

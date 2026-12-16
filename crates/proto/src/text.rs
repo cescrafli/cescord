@@ -20,13 +20,16 @@ pub struct PlainChatContent {
     pub attachment: Option<EncryptedAttachmentRef>,
 }
 
-/// Server-blind AEAD payload bound to `(channel_id, epoch, sender_id, sender_instance_id, sender_seq)`.
+/// Server-blind AEAD payload bound to `(channel_id, epoch, sender_id, sender_instance_id, sender_seq)`
+/// and dual-signed by the sender (`Ed25519 + ML-DSA-65`) to block group-member or server impersonation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedChatPayload {
     pub epoch: EpochId,
     pub sender_instance_id: u64,
     pub sender_seq: u64,
     pub ciphertext: Vec<u8>,
+    pub ed25519_sig: Vec<u8>,
+    pub mldsa65_sig: Vec<u8>,
 }
 
 /// Distinguishes E2EE user messages from local server system notices (`sender_id == 0`).

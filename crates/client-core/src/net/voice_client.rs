@@ -2,9 +2,10 @@ use crate::audio::DecodedVoiceEvent;
 use crate::net::ClientEvent;
 use cescord_crypto::auth::random_bytes;
 use cescord_crypto::e2ee_voice::{
-    UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee, seal_voice_e2ee,
+    UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee_stateless, seal_voice_e2ee,
 };
-use cescord_crypto::group_keys::{ChannelEpochKey, ReplayWindow};
+use cescord_crypto::group_keys::{ChannelEpochKey, ReplayMap, check_replay_map, commit_replay_map};
+use cescord_crypto::identity::HybridUserIdentity;
 use cescord_proto::codec::{decode_voice_wire, encode_bounded};
 use cescord_proto::{
     ChannelId, EpochId, MAX_UDP_PACKET_LEN, UdpVoiceWire, UserId, VoicePayloadKind,
@@ -18,31 +19,48 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 /// Client-side separated UDP voice E2EE state enforcing unique `sender_instance_id`,
-/// directional UDP ciphers, and monotonic post-kick epoch floors.
+/// directional UDP ciphers, sender Ed25519 signature verification, bounded replay maps,
+/// and monotonic post-kick epoch floors.
 pub struct SharedVoiceCrypto {
     my_user_id: UserId,
+    sender_identity: HybridUserIdentity,
     sender_instance_id: u64,
     active_channel: AtomicU64,
     active_epoch: AtomicU64,
     keys: StdRwLock<HashMap<(ChannelId, EpochId), ChannelEpochKey>>,
+    peer_ed25519_keys: StdRwLock<HashMap<UserId, [u8; 32]>>,
     min_live_epoch: StdRwLock<HashMap<ChannelId, EpochId>>,
     tx_seq: StdMutex<HashMap<(ChannelId, EpochId), u64>>,
-    rx_replay: StdMutex<HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>>,
+    rx_replay: StdMutex<ReplayMap>,
 }
 
 impl SharedVoiceCrypto {
-    pub fn new(my_user_id: UserId) -> Result<Self, String> {
+    pub fn new(my_user_id: UserId, sender_identity: HybridUserIdentity) -> Result<Self, String> {
         let sender_instance_id = u64::from_le_bytes(random_bytes::<8>()?);
         Ok(Self {
             my_user_id,
+            sender_identity,
             sender_instance_id,
             active_channel: AtomicU64::new(0),
             active_epoch: AtomicU64::new(0),
             keys: StdRwLock::new(HashMap::new()),
+            peer_ed25519_keys: StdRwLock::new(HashMap::new()),
             min_live_epoch: StdRwLock::new(HashMap::new()),
             tx_seq: StdMutex::new(HashMap::new()),
             rx_replay: StdMutex::new(HashMap::new()),
         })
+    }
+
+    pub fn set_peer_ed25519_key(&self, user_id: UserId, ed25519_vk: [u8; 32]) {
+        if let Ok(mut guard) = self.peer_ed25519_keys.write() {
+            guard.insert(user_id, ed25519_vk);
+        }
+    }
+
+    pub fn remove_peer_key(&self, user_id: UserId) {
+        if let Ok(mut guard) = self.peer_ed25519_keys.write() {
+            guard.remove(&user_id);
+        }
     }
 
     pub fn raise_min_live_epoch(&self, channel_id: ChannelId, min_epoch: EpochId) {
@@ -108,8 +126,15 @@ impl SharedVoiceCrypto {
             *entry = s.checked_add(1)?;
             s
         };
-        let pkt =
-            seal_voice_e2ee(&key, self.my_user_id, self.sender_instance_id, seq, kind).ok()?;
+        let pkt = seal_voice_e2ee(
+            &key,
+            &self.sender_identity,
+            self.my_user_id,
+            self.sender_instance_id,
+            seq,
+            kind,
+        )
+        .ok()?;
         Some(UdpVoiceWire::E2eeFrame(pkt))
     }
 
@@ -124,22 +149,54 @@ impl SharedVoiceCrypto {
         if !self.is_epoch_allowed_live(pkt.channel_id, pkt.epoch) {
             return None;
         }
+        let sender_ed_vk = if pkt.sender_id == self.my_user_id {
+            self.sender_identity.public_keys().ed25519_vk
+        } else {
+            *self.peer_ed25519_keys.read().ok()?.get(&pkt.sender_id)?
+        };
         let key = self
             .keys
             .read()
             .ok()?
             .get(&(pkt.channel_id, pkt.epoch))?
             .clone();
-        let mut replay_map = self.rx_replay.lock().ok()?;
-        let guard = replay_map
-            .entry((
+
+        // Pre-check replay without allocating; commit ONLY after Ed25519 + AEAD succeed.
+        {
+            let replay_map = self.rx_replay.lock().ok()?;
+            if !check_replay_map(
+                &replay_map,
                 pkt.channel_id,
                 pkt.epoch,
                 pkt.sender_id,
                 pkt.sender_instance_id,
-            ))
-            .or_default();
-        let kind = open_voice_e2ee(&key, &pkt, guard).ok()?;
+                pkt.seq,
+            ) {
+                return None;
+            }
+        }
+        let kind = open_voice_e2ee_stateless(&key, &sender_ed_vk, &pkt).ok()?;
+        {
+            let mut replay_map = self.rx_replay.lock().ok()?;
+            if !check_replay_map(
+                &replay_map,
+                pkt.channel_id,
+                pkt.epoch,
+                pkt.sender_id,
+                pkt.sender_instance_id,
+                pkt.seq,
+            ) {
+                return None;
+            }
+            commit_replay_map(
+                &mut replay_map,
+                pkt.channel_id,
+                pkt.epoch,
+                pkt.sender_id,
+                pkt.sender_instance_id,
+                pkt.seq,
+            );
+        }
         Some(DecodedVoiceEvent {
             sender_id: pkt.sender_id,
             sender_instance_id: pkt.sender_instance_id,

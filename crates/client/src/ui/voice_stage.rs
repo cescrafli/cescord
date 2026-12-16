@@ -103,6 +103,7 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     );
                                     if mute.clicked() {
                                         let next = !sess.me.muted;
+                                        sess.me.muted = next;
                                         if let Some(ref voice) = sess.voice {
                                             voice.set_muted(next);
                                         }
@@ -133,6 +134,7 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     );
                                     if deaf.clicked() {
                                         let next = !sess.me.deafened;
+                                        sess.me.deafened = next;
                                         if let Some(ref voice) = sess.voice {
                                             voice.set_deafened(next);
                                         }

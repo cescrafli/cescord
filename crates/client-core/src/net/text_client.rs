@@ -1,6 +1,6 @@
 use crate::net::ClientEvent;
 use crate::net::voice_client::{SharedVoiceCrypto, spawn_udp_voice_loops};
-use crate::store::TofuTrustStore;
+use crate::store::{TofuTrustStore, fp_scope_key};
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
 use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
@@ -129,36 +129,23 @@ impl ClientConnection {
         let _ = self.voice_tx.try_send(kind);
     }
 
-    /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT5`),
-    /// verifies BLAKE3 digest of ciphertext, and streams encrypted chunks through the backpressured upload lane
-    /// using the stored Tokio runtime handle (safe to call from the GUI thread).
-    pub fn upload_e2ee_file(
+    fn spawn_upload_stream_task(
         &self,
         channel_id: ChannelId,
-        sender_id: UserId,
         transfer_id: u64,
         filename: String,
         mime: String,
-        plaintext_bytes: Vec<u8>,
-    ) -> Result<EncryptedUploadTicket, String> {
-        if plaintext_bytes.is_empty() || plaintext_bytes.len() > MAX_ATTACHMENT_BYTES {
-            return Err("Ukuran file harus antara 1 byte sampai 8 MiB.".into());
-        }
-        let original_size_bytes = plaintext_bytes.len() as u64;
-        let (cipher_bytes, file_key, file_nonce) =
-            encrypt_attachment_bytes(&plaintext_bytes, channel_id, sender_id)?;
-        let expected_blake3 = *blake3::hash(&cipher_bytes).as_bytes();
+        cipher_bytes: Vec<u8>,
+        expected_blake3: [u8; 32],
+    ) {
         let tx = self.upload_tx.clone();
-        let send_name = filename.clone();
-        let send_mime = mime.clone();
-
         let h = self.rt_handle.spawn(async move {
             if tx
                 .send(ControlClientFrame::UploadAttachmentStart {
                     channel_id,
                     transfer_id,
-                    filename: send_name,
-                    mime: send_mime,
+                    filename,
+                    mime,
                     total_bytes: cipher_bytes.len() as u64,
                     expected_blake3,
                 })
@@ -181,8 +168,44 @@ impl ClientConnection {
             }
         });
         self._tasks.push(h);
+    }
 
-        Ok(EncryptedUploadTicket {
+    pub fn stream_prepared_upload(
+        &self,
+        ticket: &EncryptedUploadTicket,
+        cipher_bytes: Vec<u8>,
+        expected_blake3: [u8; 32],
+    ) {
+        self.spawn_upload_stream_task(
+            ticket.channel_id,
+            ticket.transfer_id,
+            ticket.original_filename.clone(),
+            ticket.mime.clone(),
+            cipher_bytes,
+            expected_blake3,
+        );
+    }
+
+    /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT5`),
+    /// verifies BLAKE3 digest of ciphertext, and streams encrypted chunks through the backpressured upload lane
+    /// using the stored Tokio runtime handle (safe to call from the GUI thread).
+    pub fn upload_e2ee_file(
+        &self,
+        channel_id: ChannelId,
+        sender_id: UserId,
+        transfer_id: u64,
+        filename: String,
+        mime: String,
+        plaintext_bytes: Vec<u8>,
+    ) -> Result<EncryptedUploadTicket, String> {
+        if plaintext_bytes.is_empty() || plaintext_bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err("Ukuran file harus antara 1 byte sampai 8 MiB.".into());
+        }
+        let original_size_bytes = plaintext_bytes.len() as u64;
+        let (cipher_bytes, file_key, file_nonce) =
+            encrypt_attachment_bytes(&plaintext_bytes, channel_id, sender_id)?;
+        let expected_blake3 = *blake3::hash(&cipher_bytes).as_bytes();
+        let ticket = EncryptedUploadTicket {
             transfer_id,
             channel_id,
             sender_id,
@@ -191,14 +214,16 @@ impl ClientConnection {
             original_size_bytes,
             file_key,
             file_nonce,
-        })
+        };
+        self.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3);
+        Ok(ticket)
     }
 }
 
 pub async fn connect_client(
     addr_str: &str,
     auth: AuthRequest,
-    tofu_store: Option<&TofuTrustStore>,
+    tofu_store: Option<Arc<TofuTrustStore>>,
     accept_changed_tofu: bool,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
 ) -> Result<ClientConnection, String> {
@@ -232,9 +257,14 @@ pub async fn connect_client(
     let received_fp =
         composite_identity_fingerprint(&server_hello.ed25519_vk, &server_hello.mldsa65_vk);
 
-    let pinned = match tofu_store {
-        Some(store) => store.get_pinned(addr_str)?,
-        None => None,
+    let pinned = if let Some(ref store) = tofu_store {
+        let st = Arc::clone(store);
+        let addr_own = addr_str.to_string();
+        tokio::task::spawn_blocking(move || st.get_pinned(&addr_own))
+            .await
+            .map_err(|e| format!("Store worker error: {e}"))??
+    } else {
+        None
     };
 
     if let TofuDecision::KeyMismatch { expected, received } =
@@ -256,8 +286,13 @@ pub async fn connect_client(
         pinned.as_ref()
     };
     let keys = client_finish_handshake(hs_state, &server_hello, expected_opt)?;
-    if let Some(store) = tofu_store {
-        store.pin(addr_str, &keys.server_fingerprint)?;
+    if let Some(ref store) = tofu_store {
+        let st = Arc::clone(store);
+        let addr_own = addr_str.to_string();
+        let fp = keys.server_fingerprint;
+        tokio::task::spawn_blocking(move || st.pin(&addr_own, &fp))
+            .await
+            .map_err(|e| format!("Store worker error: {e}"))??;
     }
     let _ = event_tx.send(ClientEvent::HandshakeInfo {
         fingerprint: keys.server_fingerprint,
@@ -302,16 +337,20 @@ pub async fn connect_client(
             (id, Some(Zeroizing::new(password)), frame)
         }
         AuthRequest::Login { username, password } => {
-            let id = match tofu_store {
-                Some(store) => {
-                    store.load_user_vault(addr_str, server_fp.as_ref(), &username, &password)?
-                }
-                None => {
-                    return Err(
-                        "Store identitas lokal diperlukan untuk login bertanda tangan PQC.".into(),
-                    );
-                }
+            let Some(ref store) = tofu_store else {
+                return Err(
+                    "Store identitas lokal diperlukan untuk login bertanda tangan PQC.".into(),
+                );
             };
+            let st = Arc::clone(store);
+            let addr_own = addr_str.to_string();
+            let u_own = username.clone();
+            let p_own = Zeroizing::new(password.clone());
+            let id = tokio::task::spawn_blocking(move || {
+                st.load_user_vault(&addr_own, server_fp.as_ref(), &u_own, &p_own)
+            })
+            .await
+            .map_err(|e| format!("Vault unlock worker error: {e}"))??;
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("login:{lower}"));
             let frame = ControlClientFrame::Login {
@@ -322,17 +361,18 @@ pub async fn connect_client(
             (id, None, frame)
         }
         AuthRequest::LoginWithToken { username, token } => {
-            let id = match tofu_store {
-                Some(store) => {
-                    let (saved, _) = store
-                        .load_last_session()?
-                        .ok_or_else(|| "Sesi auto-login tersimpan tidak ditemukan.".to_string())?;
-                    store.unlock_saved_identity(&saved)?
-                }
-                None => {
-                    return Err("Store identitas lokal diperlukan untuk token resume.".into());
-                }
+            let Some(ref store) = tofu_store else {
+                return Err("Store identitas lokal diperlukan untuk token resume.".into());
             };
+            let st = Arc::clone(store);
+            let id = tokio::task::spawn_blocking(move || {
+                let (saved, _) = st
+                    .load_last_session()?
+                    .ok_or_else(|| "Sesi auto-login tersimpan tidak ditemukan.".to_string())?;
+                st.unlock_saved_identity(&saved)
+            })
+            .await
+            .map_err(|e| format!("Session keystore worker error: {e}"))??;
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("token:{lower}"));
             let frame = ControlClientFrame::LoginWithToken { token, auth_proof };
@@ -348,6 +388,7 @@ pub async fn connect_client(
         .await
         .map_err(|_| "Timeout menunggu respon autentikasi dari server.".to_string())??;
     let first_reply = decode_server_frame(&first_raw)?;
+    let scope = fp_scope_key(&keys.server_fingerprint);
     let (
         my_user_id,
         udp_session_id,
@@ -355,6 +396,7 @@ pub async fn connect_client(
         pinned_peers,
         verified_safety_peers,
         persisted_epoch_hashes,
+        persisted_epoch_prev_hashes,
     ) = match &first_reply {
         ControlServerFrame::AuthOk {
             user,
@@ -363,47 +405,49 @@ pub async fn connect_client(
             udp_port,
             ..
         } => {
-            if let Some(store) = tofu_store {
-                if let Some(ref pw) = register_password {
-                    store.save_user_vault(
-                        addr_str,
-                        server_fp.as_ref(),
-                        &user.username,
-                        pw,
-                        &user_identity,
-                    )?;
-                }
-                let _ = store.save_last_session(
-                    addr_str,
-                    server_fp,
-                    &user.username,
-                    *token,
-                    &user_identity,
-                );
+            if let Some(ref store) = tofu_store {
+                let st = Arc::clone(store);
+                let addr_own = addr_str.to_string();
+                let scope_own = scope.clone();
+                let uname = user.username.clone();
+                let tok = *token;
+                let id_clone = user_identity.clone();
+                let pw_opt = register_password.clone();
+                let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    if let Some(ref pw) = pw_opt {
+                        st.save_user_vault(&addr_own, server_fp.as_ref(), &uname, pw, &id_clone)?;
+                    }
+                    let _ = st.save_last_session(&addr_own, server_fp, &uname, tok, &id_clone);
+                    let peers = st.load_all_pinned_peers(&scope_own).unwrap_or_default();
+                    let verified = st
+                        .load_verified_safety_peers(&scope_own, &peers)
+                        .unwrap_or_default();
+                    let (ep_hashes, ep_prev_hashes) =
+                        st.load_epoch_chains(&scope_own).unwrap_or_default();
+                    Ok((peers, verified, ep_hashes, ep_prev_hashes))
+                })
+                .await
+                .map_err(|e| format!("Store persist worker error: {e}"))??;
+                (
+                    user.id,
+                    *udp_session_id,
+                    *udp_port,
+                    res.0,
+                    res.1,
+                    res.2,
+                    res.3,
+                )
+            } else {
+                (
+                    user.id,
+                    *udp_session_id,
+                    *udp_port,
+                    Vec::new(),
+                    HashSet::new(),
+                    Default::default(),
+                    Default::default(),
+                )
             }
-            let scope = addr_str;
-            let peers = match tofu_store {
-                Some(store) => store.load_all_pinned_peers(scope).unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let verified = match tofu_store {
-                Some(store) => store
-                    .load_verified_safety_peers(scope, &peers)
-                    .unwrap_or_default(),
-                None => HashSet::new(),
-            };
-            let ep_hashes = match tofu_store {
-                Some(store) => store.load_epoch_hashes(scope).unwrap_or_default(),
-                None => Default::default(),
-            };
-            (
-                user.id,
-                *udp_session_id,
-                *udp_port,
-                peers,
-                verified,
-                ep_hashes,
-            )
         }
         ControlServerFrame::AuthError(err) => return Err(err.clone()),
         other => return Err(format!("Respon login tidak terduga: {other:?}")),
@@ -427,7 +471,7 @@ pub async fn connect_client(
 
     let c2s_udp_sender = UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S);
     let s2c_udp_receiver = UdpVoiceReceiver::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C);
-    let voice_crypto = Arc::new(SharedVoiceCrypto::new(my_user_id)?);
+    let voice_crypto = Arc::new(SharedVoiceCrypto::new(my_user_id, user_identity.clone())?);
     let ka_notify = Arc::new(Notify::new());
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlClientFrame>(256);
@@ -571,6 +615,7 @@ pub async fn connect_client(
         pinned_peers,
         verified_safety_peers,
         persisted_epoch_hashes,
+        persisted_epoch_prev_hashes,
         server_addr: addr_str.to_string(),
     });
     let _ = event_tx.send(ClientEvent::Connected(ClientConnection {

@@ -8,6 +8,7 @@ use std::time::Duration;
 /// Manages an external `cescord-server` child process when the user hosts locally.
 /// Uses both a Win32 Job Object (`KILL_ON_JOB_CLOSE`) and a cross-platform stdin EOF watchdog
 /// so crashes or force-kills never leave orphaned child servers.
+#[derive(Debug)]
 pub struct LocalServerProcess {
     pub tcp_addr: String,
     pub udp_port: u16,

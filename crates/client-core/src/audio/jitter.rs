@@ -18,6 +18,7 @@ pub struct AdaptiveJitterBuffer {
     last_sample: f32,
     underrun_streak: u32,
     steady_pulls: u32,
+    stalled_underruns: u8,
 }
 
 impl Default for AdaptiveJitterBuffer {
@@ -32,6 +33,7 @@ impl Default for AdaptiveJitterBuffer {
             last_sample: 0.0,
             underrun_streak: 0,
             steady_pulls: 0,
+            stalled_underruns: 0,
         }
     }
 }
@@ -60,13 +62,12 @@ impl AdaptiveJitterBuffer {
 
         // If queue holds more than MAX_REORDER_FRAMES due to a permanently lost earlier packet, advance window.
         while self.reorder_queue.len() > MAX_REORDER_FRAMES {
-            if let Some((&oldest_seq, frame)) = self.reorder_queue.first_key_value() {
-                let frame_clone = frame.clone();
-                self.reorder_queue.remove(&oldest_seq);
+            if let Some((oldest_seq, frame)) = self.reorder_queue.pop_first() {
                 self.next_expected_seq = Some(oldest_seq + 1);
-                self.push_decoded(&frame_clone);
+                self.push_decoded(&frame);
             }
         }
+        self.stalled_underruns = 0;
 
         self.drain_in_order();
     }
@@ -98,14 +99,20 @@ impl AdaptiveJitterBuffer {
         out.reserve(count);
 
         if self.samples.len() < count && !self.reorder_queue.is_empty() {
-            // If an intermediate packet was dropped and later packets await in `reorder_queue`,
-            // advance `next_expected_seq` once remaining playout samples run below `count`.
+            // Advance stalled reorder gaps cleanly even when only 1 final tail packet waits behind a dropped seq.
+            self.stalled_underruns = self.stalled_underruns.saturating_add(1);
             if let Some(&first_queued) = self.reorder_queue.keys().next()
-                && self.reorder_queue.len() >= 2
+                && (self.reorder_queue.len() >= 2 || self.stalled_underruns >= 2)
             {
                 self.next_expected_seq = Some(first_queued);
+                self.stalled_underruns = 0;
                 self.drain_in_order();
+                if !self.samples.is_empty() {
+                    self.primed = true;
+                }
             }
+        } else {
+            self.stalled_underruns = 0;
         }
 
         if !self.primed {
@@ -183,5 +190,15 @@ mod tests {
         assert!(out[0].abs() <= 0.6 && out[VOICE_FRAME_SAMPLES - 1].abs() < 0.05);
         jb.pull_samples(VOICE_FRAME_SAMPLES, &mut out);
         assert!(jb.target_prefill > MIN_PREFILL_SAMPLES);
+
+        // Single tail packet behind a permanently dropped gap flushes within 2 stalled pulls.
+        let f_tail = vec![0.75f32; VOICE_FRAME_SAMPLES];
+        jb.primed = true;
+        jb.push_sequenced(11, 50, f_tail);
+        assert_eq!(jb.reorder_queue.len(), 1);
+        jb.pull_samples(VOICE_FRAME_SAMPLES, &mut out);
+        jb.pull_samples(VOICE_FRAME_SAMPLES, &mut out);
+        assert!((out[0] - 0.75).abs() < 1e-6);
+        assert!(jb.reorder_queue.is_empty());
     }
 }

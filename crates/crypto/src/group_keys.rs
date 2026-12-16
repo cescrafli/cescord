@@ -354,7 +354,7 @@ pub fn open_epoch_proposal(
     ))
 }
 
-/// Sliding 128-sequence bitmap replay detector committed only after AEAD verification.
+/// Sliding 128-sequence bitmap replay detector committed only after signature + AEAD verification.
 #[derive(Clone, Default)]
 pub struct ReplayWindow {
     max_seq: u64,
@@ -398,8 +398,52 @@ impl ReplayWindow {
     }
 }
 
+/// Hard cap per `(channel_id, epoch, sender_id)` preventing unauthenticated `sender_instance_id` memory exhaustion.
+pub const MAX_INSTANCES_PER_SENDER_EPOCH: usize = 4;
+
+pub type ReplayMap = HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>;
+
+pub fn check_replay_map(
+    map: &ReplayMap,
+    channel_id: ChannelId,
+    epoch: EpochId,
+    sender_id: UserId,
+    sender_instance_id: u64,
+    seq: u64,
+) -> bool {
+    map.get(&(channel_id, epoch, sender_id, sender_instance_id))
+        .is_none_or(|rw| rw.check_candidate(seq))
+}
+
+pub fn commit_replay_map(
+    map: &mut ReplayMap,
+    channel_id: ChannelId,
+    epoch: EpochId,
+    sender_id: UserId,
+    sender_instance_id: u64,
+    seq: u64,
+) {
+    let key = (channel_id, epoch, sender_id, sender_instance_id);
+    if !map.contains_key(&key) {
+        let same_sender_count = map
+            .keys()
+            .filter(|(c, e, s, _)| *c == channel_id && *e == epoch && *s == sender_id)
+            .count();
+        if same_sender_count >= MAX_INSTANCES_PER_SENDER_EPOCH
+            && let Some(evict_key) = map
+                .iter()
+                .filter(|((c, e, s, _), _)| *c == channel_id && *e == epoch && *s == sender_id)
+                .min_by_key(|(_, rw)| rw.max_seq)
+                .map(|(k, _)| *k)
+        {
+            map.remove(&evict_key);
+        }
+    }
+    map.entry(key).or_default().commit(seq);
+}
+
 /// Client-side E2EE keyring managing active & historical `ChannelEpochKey`s, post-kick epoch floors,
-/// fresh per-session `sender_instance_id`, and replay windows.
+/// fresh per-session `sender_instance_id`, and bounded replay windows.
 pub struct ChannelKeyring {
     sender_instance_id: u64,
     keys: HashMap<(ChannelId, EpochId), ChannelEpochKey>,
@@ -407,17 +451,20 @@ pub struct ChannelKeyring {
     min_live_epoch: HashMap<ChannelId, EpochId>,
     tx_text_seq: HashMap<(ChannelId, EpochId), u64>,
     tx_voice_seq: HashMap<(ChannelId, EpochId), u64>,
-    live_text_replay: HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>,
-    live_voice_replay: HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>,
+    live_text_replay: ReplayMap,
+    live_voice_replay: ReplayMap,
 }
 
 impl Default for ChannelKeyring {
     fn default() -> Self {
-        let mut buf = [0u8; 8];
-        if getrandom::fill(&mut buf).is_err() {
-            buf = 0x517C_C1B7_2722_0A95u64.to_le_bytes();
-        }
-        Self {
+        Self::new().expect("OS CSPRNG gagal saat menginisialisasi ChannelKeyring")
+    }
+}
+
+impl ChannelKeyring {
+    pub fn new() -> Result<Self, String> {
+        let buf = crate::identity::csprng_bytes::<8>()?;
+        Ok(Self {
             sender_instance_id: u64::from_le_bytes(buf),
             keys: HashMap::new(),
             active_epoch: HashMap::new(),
@@ -426,11 +473,8 @@ impl Default for ChannelKeyring {
             tx_voice_seq: HashMap::new(),
             live_text_replay: HashMap::new(),
             live_voice_replay: HashMap::new(),
-        }
+        })
     }
-}
-
-impl ChannelKeyring {
     pub fn sender_instance_id(&self) -> u64 {
         self.sender_instance_id
     }
@@ -487,41 +531,93 @@ impl ChannelKeyring {
         self.keys.get(&(channel_id, epoch))
     }
 
-    pub fn next_text_seq(&mut self, channel_id: ChannelId, epoch: EpochId) -> u64 {
+    pub fn next_text_seq(&mut self, channel_id: ChannelId, epoch: EpochId) -> Result<u64, String> {
         let entry = self.tx_text_seq.entry((channel_id, epoch)).or_insert(0);
         let seq = *entry;
-        *entry = entry.saturating_add(1);
-        seq
+        *entry = entry.checked_add(1).ok_or_else(|| {
+            "Batas u64 sequence teks tercapai; rotasi epoch diperlukan.".to_string()
+        })?;
+        Ok(seq)
     }
 
-    pub fn next_voice_seq(&mut self, channel_id: ChannelId, epoch: EpochId) -> u64 {
+    pub fn next_voice_seq(&mut self, channel_id: ChannelId, epoch: EpochId) -> Result<u64, String> {
         let entry = self.tx_voice_seq.entry((channel_id, epoch)).or_insert(0);
         let seq = *entry;
-        *entry = entry.saturating_add(1);
-        seq
+        *entry = entry.checked_add(1).ok_or_else(|| {
+            "Batas u64 sequence suara tercapai; rotasi epoch diperlukan.".to_string()
+        })?;
+        Ok(seq)
     }
 
-    pub fn live_text_replay_mut(
+    pub fn check_text_replay(
+        &self,
+        channel_id: ChannelId,
+        epoch: EpochId,
+        sender_id: UserId,
+        sender_instance_id: u64,
+        seq: u64,
+    ) -> bool {
+        check_replay_map(
+            &self.live_text_replay,
+            channel_id,
+            epoch,
+            sender_id,
+            sender_instance_id,
+            seq,
+        )
+    }
+
+    pub fn commit_text_replay(
         &mut self,
         channel_id: ChannelId,
         epoch: EpochId,
         sender_id: UserId,
         sender_instance_id: u64,
-    ) -> &mut ReplayWindow {
-        self.live_text_replay
-            .entry((channel_id, epoch, sender_id, sender_instance_id))
-            .or_default()
+        seq: u64,
+    ) {
+        commit_replay_map(
+            &mut self.live_text_replay,
+            channel_id,
+            epoch,
+            sender_id,
+            sender_instance_id,
+            seq,
+        );
     }
 
-    pub fn live_voice_replay_mut(
+    pub fn check_voice_replay(
+        &self,
+        channel_id: ChannelId,
+        epoch: EpochId,
+        sender_id: UserId,
+        sender_instance_id: u64,
+        seq: u64,
+    ) -> bool {
+        check_replay_map(
+            &self.live_voice_replay,
+            channel_id,
+            epoch,
+            sender_id,
+            sender_instance_id,
+            seq,
+        )
+    }
+
+    pub fn commit_voice_replay(
         &mut self,
         channel_id: ChannelId,
         epoch: EpochId,
         sender_id: UserId,
         sender_instance_id: u64,
-    ) -> &mut ReplayWindow {
-        self.live_voice_replay
-            .entry((channel_id, epoch, sender_id, sender_instance_id))
-            .or_default()
+        seq: u64,
+    ) {
+        commit_replay_map(
+            &mut self.live_voice_replay,
+            channel_id,
+            epoch,
+            sender_id,
+            sender_instance_id,
+            seq,
+        );
     }
 }

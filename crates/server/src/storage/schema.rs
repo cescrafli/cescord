@@ -3,7 +3,7 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION_CURRENT: u32 = 5;
+pub const SCHEMA_VERSION_CURRENT: u32 = 6;
 
 pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("users");

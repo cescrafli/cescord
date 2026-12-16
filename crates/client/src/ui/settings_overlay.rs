@@ -192,10 +192,7 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
 }
 
 fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
-    if sess.audio_inputs_cache.is_empty()
-        && sess.audio_outputs_cache.is_empty()
-        && !sess.audio_devices_loading
-    {
+    if !sess.audio_devices_probed && !sess.audio_devices_loading {
         sess.request_audio_devices_refresh();
     }
 

@@ -138,6 +138,7 @@ pub struct StreamingResampler {
     pos: f64,
     prev_tail: f32,
     lp_state: f32,
+    filtered_scratch: Vec<f32>,
 }
 
 impl StreamingResampler {
@@ -145,6 +146,7 @@ impl StreamingResampler {
         self.pos = 0.0;
         self.prev_tail = 0.0;
         self.lp_state = 0.0;
+        self.filtered_scratch.clear();
     }
 
     pub fn process_into(
@@ -186,22 +188,31 @@ impl StreamingResampler {
             }
         };
 
-        // Light pre-filter only when downsampling; zero-alloc shortcut when upsampling.
+        // Light pre-filter only when downsampling; zero-alloc scratch buffer reuse across callbacks.
         if alpha < 0.999 {
-            let mut filtered = Vec::with_capacity(input.len());
+            self.filtered_scratch.clear();
+            self.filtered_scratch.reserve(input.len());
             for &s in input {
                 self.lp_state += alpha * (s - self.lp_state);
-                filtered.push(self.lp_state);
+                self.filtered_scratch.push(self.lp_state);
             }
             while self.pos < len_f {
                 let idx = self.pos.floor() as isize;
                 let frac = (self.pos - idx as f64) as f32;
-                let s0 = sample_at(idx - 1, &filtered);
-                let s1 = sample_at(idx, &filtered);
+                let s0 = if idx - 1 < 0 {
+                    self.prev_tail
+                } else {
+                    self.filtered_scratch[((idx - 1) as usize).min(self.filtered_scratch.len() - 1)]
+                };
+                let s1 = if idx < 0 {
+                    self.prev_tail
+                } else {
+                    self.filtered_scratch[(idx as usize).min(self.filtered_scratch.len() - 1)]
+                };
                 out.push(s0 * (1.0 - frac) + s1 * frac);
                 self.pos += ratio;
             }
-            self.prev_tail = *filtered.last().unwrap_or(&self.prev_tail);
+            self.prev_tail = *self.filtered_scratch.last().unwrap_or(&self.prev_tail);
         } else {
             while self.pos < len_f {
                 let idx = self.pos.floor() as isize;

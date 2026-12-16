@@ -38,7 +38,7 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 egui = "0.38"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.18"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Time"] }
 
 [profile.release]
 opt-level = 3

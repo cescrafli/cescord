@@ -108,6 +108,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app1.username_input = "ketua".into();
         app1.display_name_input = "Ketua Bebek".into();
         app1.password_input = "pass-ketua-pqc".into();
+        app1.password_confirm_input = "pass-ketua-pqc".into();
         let auth1 = app1.build_auth_request().unwrap();
         app1.begin_connect(auth1, false);
         assert!(
@@ -125,6 +126,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app2.username_input = "warga".into();
         app2.display_name_input = "Warga Bebek".into();
         app2.password_input = "pass-warga-pqc".into();
+        app2.password_confirm_input = "pass-warga-pqc".into();
         let auth2 = app2.build_auth_request().unwrap();
         app2.begin_connect(auth2, false);
         pump_until(&mut app2, |a| {
@@ -143,6 +145,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app3.username_input = "eve".into();
         app3.display_name_input = "Eve".into();
         app3.password_input = "pass-eve-pqc".into();
+        app3.password_confirm_input = "pass-eve-pqc".into();
         let auth3 = app3.build_auth_request().unwrap();
         app3.begin_connect(auth3, false);
         pump_until(&mut app3, |a| {
@@ -319,13 +322,87 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         })
         .await;
 
-        // 3. Test E2EE encrypted attachment + channel/sender binding + ciphertext blindness
+        // Verify bidirectional chain check catches forged historical epoch (prev_epoch_hash of ep 2 rejects forged ep 1).
+        assert!(target_ep >= 2);
+        {
+            let SessionMode::Connected(ref mut s1) = app1.session else {
+                panic!()
+            };
+            let real_ep1_hash = *s1.epoch_hashes.get(&(2, 1)).expect("ep1 hash");
+            let roster = vec![
+                (1, s1.user_identity.public_keys()),
+                (2, s1.peer_trust.get_verified_keys(2).unwrap().clone()),
+                (3, s1.peer_trust.get_verified_keys(3).unwrap().clone()),
+            ];
+            let (_, forged_prev) = create_epoch_proposal(
+                &s1.user_identity,
+                1,
+                2,
+                0,
+                [0u8; 32],
+                1,
+                &roster,
+            )
+            .unwrap();
+            let alerts_before = s1.equivocation_alerts.len();
+            s1.epoch_hashes.remove(&(2, 1));
+            apply_signed_epoch(
+                s1,
+                &SignedGroupEpoch {
+                    proposal: forged_prev,
+                    confirmed_at_ms: 1,
+                },
+            );
+            assert!(
+                s1.equivocation_alerts.len() > alerts_before,
+                "Bidirectional forward chain check MUST reject forged historical epoch 1!"
+            );
+            s1.epoch_hashes.insert((2, 1), real_ep1_hash);
+        }
+
+        // 3. Test E2EE encrypted attachment + channel/sender binding + full 8 MiB GUI BgOpResult upload + streaming download + ciphertext blindness
+        let full_8m_plain = vec![0x3Cu8; cescord_proto::MAX_ATTACHMENT_BYTES];
         let secret_file = b"RAHASIA_FILE_TIDAK_BOLEH_TERBACA_SERVER_XYZ".to_vec();
+        let (_, tid_small) = {
+            let SessionMode::Connected(ref mut s1) = app1.session else {
+                panic!()
+            };
+            let t8 = 98;
+            cescord_client_core::core::seal_and_send_upload_op(
+                2,
+                1,
+                t8,
+                "full_8mib.bin".into(),
+                &full_8m_plain,
+                &s1.bg_tx,
+                &s1.wakeup,
+            );
+            let t_small = 99;
+            (t8, t_small)
+        };
+        pump_until(&mut app1, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&98) && s.pending_attachment.as_ref().is_some_and(|(_, name, _)| name == "full_8mib.bin"))
+        })
+        .await;
+        {
+            let SessionMode::Connected(ref mut s1) = app1.session else {
+                panic!()
+            };
+            let hash_8m = s1.pending_attachment.as_ref().unwrap().2.meta.hash;
+            s1.conn
+                .send(ControlClientFrame::DownloadAttachment { hash: hash_8m });
+            s1.pending_attachment = None;
+        }
+        pump_until(&mut app1, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.file_downloads.values().any(|(n, b)| n == "full_8mib.bin" && b == &full_8m_plain))
+        })
+        .await;
+
         let ticket = {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
             };
-            let tid = 99;
+            let tid = tid_small;
             let t = s1
                 .conn
                 .upload_e2ee_file(
@@ -428,7 +505,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         // Verify Eve's saved token was revoked & sealed key is not raw plaintext in SavedClientSession
         {
-            let tofu3 = app3.trust_store.as_deref().unwrap();
+            let tofu3 = app3.trust_store.clone().unwrap();
             let (saved3, eve_tok) = tofu3.load_last_session().unwrap().unwrap();
             assert!(!saved3.sealed_auto_key.is_empty());
             assert!(!saved3.sealed_token.is_empty());
@@ -452,7 +529,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel();
         let raw_client = {
-            let tofu2 = app2.trust_store.as_deref().unwrap();
+            let tofu2 = app2.trust_store.clone().unwrap();
             let (_, tok2) = tofu2.load_last_session().unwrap().unwrap();
             connect_client(
                 &addr,
@@ -617,7 +694,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         let (mitm_tx, mut mitm_rx) = mpsc::unbounded_channel();
         let mitm_res = {
-            let tofu2 = app2.trust_store.as_deref().unwrap();
+            let tofu2 = app2.trust_store.clone().unwrap();
             let (_, tok2) = tofu2.load_last_session().unwrap().unwrap();
             connect_client(
                 &addr,
@@ -653,6 +730,109 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         drop(app1);
         drop(app2);
         drop(app3);
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn fallback_kick_rotator_takes_over_when_primary_disconnects() {
+    let rt_owned = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let rt_run = Arc::clone(&rt_owned);
+    rt_run.block_on(async move {
+        let root = std::env::temp_dir().join(format!(
+            "cescord_fallback_kick_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut srv = start_server(ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            root.join("server"),
+            "FallbackTest".into(),
+        ))
+        .await
+        .unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        let register = |tag: &'static str| {
+            let rt = Arc::clone(&rt_owned);
+            let dir = root.join(tag);
+            let addr_c = addr.clone();
+            async move {
+                let mut app = AppController::new(rt, dir);
+                app.server_addr_input = addr_c;
+                app.auth_tab = AuthTab::Register;
+                app.username_input = tag.into();
+                app.display_name_input = tag.into();
+                app.password_input = "pw-fallback-1".into();
+                app.password_confirm_input = "pw-fallback-1".into();
+                let auth = app.build_auth_request().unwrap();
+                app.begin_connect(auth, false);
+                pump_until(&mut app, |a| matches!(a.session, SessionMode::Connected(_))).await;
+                app
+            }
+        };
+
+        let mut owner = register("owner_fb").await;
+        let mut warga_a = register("warga_fb_a").await;
+        let warga_b = register("warga_fb_b").await;
+        pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(2).is_ok() && s.peer_trust.get_verified_keys(3).is_ok())
+        })
+        .await;
+        pump_until(&mut warga_a, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(1).is_ok() && s.peer_trust.get_verified_keys(3).is_ok())
+        })
+        .await;
+
+        if let SessionMode::Connected(ref mut s) = owner.session {
+            ensure_channel_epoch(s, 2, true);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2)
+        })
+        .await;
+        let pre_ep = {
+            let SessionMode::Connected(ref s) = owner.session else {
+                panic!()
+            };
+            s.keyring.active_epoch(2)
+        };
+        pump_until(&mut warga_a, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == pre_ep)
+        })
+        .await;
+
+        // Owner kicks warga_b and immediately drops BEFORE proposing replacement epoch.
+        if let SessionMode::Connected(ref s) = owner.session {
+            s.conn.send(ControlClientFrame::KickUser {
+                user_id: 3,
+                reason: "fallback test".into(),
+            });
+        }
+        pump_until(&mut warga_a, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.kicked_users.contains(&3))
+        })
+        .await;
+        drop(owner);
+        drop(warga_b);
+
+        // Wait >3s so `warga_a` fallback timer fires and automatically proposes Epoch `pre_ep + 1`.
+        pump_until(&mut warga_a, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) > pre_ep)
+        })
+        .await;
+
+        srv.shutdown_graceful().await;
+        drop(warga_a);
         let _ = fs::remove_dir_all(&root);
     });
 }

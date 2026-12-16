@@ -40,14 +40,14 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(payload) = decode_bounded::<EncryptedChatPayload>(data, MAX_SERVER_FRAME_LEN) {
-        let _ = open_chat_payload_stateless(epoch_key, 1, &payload);
+        let _ = open_chat_payload_stateless(epoch_key, pk, 1, &payload);
         let mut replay = ReplayWindow::default();
-        let _ = open_chat_payload_live(epoch_key, 1, &payload, &mut replay);
+        let _ = open_chat_payload_live(epoch_key, pk, 1, &payload, &mut replay);
     }
 
     if let Ok(voice_pkt) = decode_bounded::<VoiceE2eePacket>(data, MAX_UDP_PACKET_LEN) {
         let mut replay = ReplayWindow::default();
-        let _ = open_voice_e2ee(epoch_key, &voice_pkt, &mut replay);
+        let _ = open_voice_e2ee(epoch_key, &pk.ed25519_vk, &voice_pkt, &mut replay);
     }
 
     let _ = decrypt_attachment_bytes(data, &[0x11u8; 32], &[0x22u8; 12], 1, 1);

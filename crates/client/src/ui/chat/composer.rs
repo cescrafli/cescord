@@ -20,15 +20,15 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
         )
         .show(ui, |ui| {
             let now = std::time::Instant::now();
-            sess.typing_users.retain(|(_, cid), (_, ts)| {
-                *cid == sess.selected_channel && now.duration_since(*ts).as_secs_f32() < 4.5
-            });
-            if !sess.typing_users.is_empty() {
-                let names: Vec<&str> = sess
-                    .typing_users
-                    .values()
-                    .map(|(n, _)| n.as_str())
-                    .collect();
+            sess.typing_users
+                .retain(|_, (_, ts)| now.duration_since(*ts).as_secs_f32() < 4.5);
+            let names: Vec<&str> = sess
+                .typing_users
+                .iter()
+                .filter(|((_, cid), _)| *cid == sess.selected_channel)
+                .map(|(_, (n, _))| n.as_str())
+                .collect();
+            if !names.is_empty() {
                 let t = ui.ctx().input(|i| i.time) as f32;
                 let dots = ".".repeat(((t * 3.0) as usize % 3) + 1);
                 ui.label(

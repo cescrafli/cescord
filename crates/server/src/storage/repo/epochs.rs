@@ -35,28 +35,97 @@ impl<'a> EpochsRepo<'a> {
             return Err("Jumlah penerima epoch di luar batas.".into());
         }
 
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
-        let ch: ChannelInfo = {
-            let channels = write_txn
+        // Phase 1 (read-only): validate membership, bans, and CPU-heavy ML-DSA-65 signature
+        // OUTSIDE the global `redb` write transaction lock.
+        let (ch, proposer_user, proposed_members) = {
+            let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+            let channels = read_txn
                 .open_table(CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
             let raw = channels
                 .get(proposal.channel_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Channel tidak ditemukan untuk rotasi epoch.".to_string())?;
-            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
-        };
-        if !ch.allows_user(proposal.proposer_id) {
-            return Err("Pengusul epoch tidak memiliki akses ke channel ini.".into());
-        }
+            let ch: ChannelInfo = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            if !ch.allows_user(proposal.proposer_id) {
+                return Err("Pengusul epoch tidak memiliki akses ke channel ini.".into());
+            }
 
+            let users_tbl = read_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let banned_tbl = read_txn
+                .open_table(BANNED_USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+
+            if banned_tbl
+                .get(proposal.proposer_id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("Akun yang diblokir tidak boleh mengusulkan rotasi epoch.".into());
+            }
+            let proposer_user: StoredUser = {
+                let raw = users_tbl
+                    .get(proposal.proposer_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Pengusul epoch tidak terdaftar.".to_string())?;
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+            };
+
+            let mut proposed_members = HashSet::with_capacity(proposal.envelopes.len());
+            for env in &proposal.envelopes {
+                if !proposed_members.insert(env.recipient_id) {
+                    return Err("Duplikat recipient_id di dalam proposal epoch.".into());
+                }
+                if !ch.allows_user(env.recipient_id) {
+                    return Err(
+                        "Proposal epoch mencoba membungkus kunci untuk user non-anggota DM.".into(),
+                    );
+                }
+                if users_tbl
+                    .get(env.recipient_id)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    return Err("Penerima kunci epoch tidak terdaftar di server.".into());
+                }
+                if banned_tbl
+                    .get(env.recipient_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    return Err(
+                        "Proposal epoch tidak boleh menyertakan pengguna yang diblokir.".into(),
+                    );
+                }
+            }
+            if !proposed_members.contains(&proposal.proposer_id) {
+                return Err("Pengusul wajib menyertakan dirinya sendiri di dalam epoch.".into());
+            }
+
+            let proposer_bundle: UserPublicBundle = {
+                let bundles = read_txn
+                    .open_table(USER_BUNDLES_TABLE)
+                    .map_err(|e| e.to_string())?;
+                let raw = bundles
+                    .get(proposal.proposer_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Bundle kunci publik pengusul tidak terdaftar.".to_string())?;
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+            };
+            verify_epoch_proposal_signature(&proposal, &proposer_bundle.keys)?;
+            (ch, proposer_user, proposed_members)
+        };
+
+        // Phase 2 (write tx): re-check live bans/owners and atomically commit CAS `expected -> new`.
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let users_tbl = write_txn
             .open_table(USERS_TABLE)
             .map_err(|e| e.to_string())?;
         let banned_tbl = write_txn
             .open_table(BANNED_USERS_TABLE)
             .map_err(|e| e.to_string())?;
-
         if banned_tbl
             .get(proposal.proposer_id)
             .map_err(|e| e.to_string())?
@@ -64,56 +133,13 @@ impl<'a> EpochsRepo<'a> {
         {
             return Err("Akun yang diblokir tidak boleh mengusulkan rotasi epoch.".into());
         }
-        let proposer_user: StoredUser = {
-            let raw = users_tbl
-                .get(proposal.proposer_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Pengusul epoch tidak terdaftar.".to_string())?;
-            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
-        };
-
-        let mut proposed_members = HashSet::with_capacity(proposal.envelopes.len());
-        for env in &proposal.envelopes {
-            if !proposed_members.insert(env.recipient_id) {
-                return Err("Duplikat recipient_id di dalam proposal epoch.".into());
-            }
-            if !ch.allows_user(env.recipient_id) {
-                return Err(
-                    "Proposal epoch mencoba membungkus kunci untuk user non-anggota DM.".into(),
-                );
-            }
-            if users_tbl
-                .get(env.recipient_id)
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
-                return Err("Penerima kunci epoch tidak terdaftar di server.".into());
-            }
-            if banned_tbl
-                .get(env.recipient_id)
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
+        for &uid in &proposed_members {
+            if banned_tbl.get(uid).map_err(|e| e.to_string())?.is_some() {
                 return Err(
                     "Proposal epoch tidak boleh menyertakan pengguna yang diblokir.".into(),
                 );
             }
         }
-        if !proposed_members.contains(&proposal.proposer_id) {
-            return Err("Pengusul wajib menyertakan dirinya sendiri di dalam epoch.".into());
-        }
-
-        let proposer_bundle: UserPublicBundle = {
-            let bundles = write_txn
-                .open_table(USER_BUNDLES_TABLE)
-                .map_err(|e| e.to_string())?;
-            let raw = bundles
-                .get(proposal.proposer_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Bundle kunci publik pengusul tidak terdaftar.".to_string())?;
-            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
-        };
-        verify_epoch_proposal_signature(&proposal, &proposer_bundle.keys)?;
 
         let mut active_tbl = write_txn
             .open_table(CHANNEL_ACTIVE_EPOCH_TABLE)
@@ -150,22 +176,34 @@ impl<'a> EpochsRepo<'a> {
                     "Epoch 1 wajib memiliki prev_epoch_hash nol.".into(),
                 ));
             }
-            // Prevent unprivileged `Warga` from racing genesis Epoch 1 with `[self]` and locking out Owner/members.
-            if ch.kind != ChannelKind::DirectMessage && !proposer_user.role.can_moderate_messages()
-            {
+            // Prevent locking out Owner (even by Hansip) or active members (by Warga) on genesis Epoch 1.
+            if ch.kind != ChannelKind::DirectMessage {
+                let is_mod = proposer_user.role.can_moderate_messages();
                 let mut required_count = 0usize;
                 for entry in users_tbl.iter().map_err(|e| e.to_string())? {
-                    let (uid_g, _) = entry.map_err(|e| e.to_string())?;
+                    let (uid_g, u_raw) = entry.map_err(|e| e.to_string())?;
                     let uid = uid_g.value();
                     if banned_tbl.get(uid).map_err(|e| e.to_string())?.is_some() {
                         continue;
                     }
-                    required_count += 1;
-                    if required_count <= MAX_MEMBERS_PER_EPOCH && !proposed_members.contains(&uid) {
+                    let u: StoredUser =
+                        postcard::from_bytes(u_raw.value()).map_err(|e| e.to_string())?;
+                    if u.role == Role::KetuaTongkrongan && !proposed_members.contains(&uid) {
                         return Err(
-                            "Warga tidak diizinkan mengecualikan anggota aktif saat membuat epoch awal channel."
+                            "Tidak diizinkan mengeluarkan Ketua Tongkrongan saat membuat epoch awal channel."
                                 .into(),
                         );
+                    }
+                    if !is_mod {
+                        required_count += 1;
+                        if required_count <= MAX_MEMBERS_PER_EPOCH
+                            && !proposed_members.contains(&uid)
+                        {
+                            return Err(
+                                "Warga tidak diizinkan mengecualikan anggota aktif saat membuat epoch awal channel."
+                                    .into(),
+                            );
+                        }
                     }
                 }
             }
@@ -239,6 +277,20 @@ impl<'a> EpochsRepo<'a> {
         drop(active_tbl);
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(EpochCasOutcome::Confirmed(signed))
+    }
+
+    pub fn latest_channel_epoch_id(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Option<EpochId>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let active_tbl = read_txn
+            .open_table(CHANNEL_ACTIVE_EPOCH_TABLE)
+            .map_err(|e| e.to_string())?;
+        Ok(active_tbl
+            .get(channel_id)
+            .map_err(|e| e.to_string())?
+            .map(|g| g.value()))
     }
 
     pub fn latest_channel_epoch(

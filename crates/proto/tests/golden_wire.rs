@@ -10,18 +10,18 @@ use cescord_proto::{
 };
 
 #[test]
-fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
+    assert_eq!(PROTOCOL_VERSION, 6);
 
-    // 1. Real binary golden byte-vector check for ClientHello (version=5, compact zero keys)
+    // 1. Real binary golden byte-vector check for ClientHello (version=6, compact zero keys)
     let min_hello = ClientHello {
-        version: 5,
+        version: 6,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 4],
     };
     let enc_min = encode_bounded(&min_hello, MAX_PREAUTH_FRAME_LEN).unwrap();
-    let mut expected_bytes = vec![5u8]; // postcard varint u16=5
+    let mut expected_bytes = vec![6u8]; // postcard varint u16=6
     expected_bytes.extend_from_slice(&[1u8; 32]);
     expected_bytes.extend_from_slice(&[2u8; 32]);
     expected_bytes.push(4u8); // vec len varint
@@ -32,14 +32,14 @@ fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
     );
 
     let hello = ClientHello {
-        version: 5,
+        version: 6,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 1184],
     };
     let enc_hello = encode_bounded(&hello, MAX_PREAUTH_FRAME_LEN).unwrap();
     let dec_hello = decode_client_hello(&enc_hello).unwrap();
-    assert_eq!(dec_hello.version, 5);
+    assert_eq!(dec_hello.version, 6);
     assert_eq!(dec_hello.mlkem768_ek.len(), 1184);
 
     // Trailing garbage rejection
@@ -58,7 +58,7 @@ fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
     );
 
     // Huge postcard Vec length varint inside payload is rejected before allocation runs wild
-    let mut malicious_vec_len = vec![5]; // postcard u16 varint for version = 5
+    let mut malicious_vec_len = vec![6]; // postcard u16 varint for version = 6
     malicious_vec_len.extend_from_slice(&[1u8; 64]); // client_random + x25519_pk
     malicious_vec_len.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x07]); // varint u32::MAX
     assert!(decode_client_hello(&malicious_vec_len).is_err());
@@ -128,15 +128,31 @@ fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
             sender_instance_id: 1,
             sender_seq: 0,
             ciphertext: vec![9u8; 32],
+            ed25519_sig: vec![1u8; 64],
+            mldsa65_sig: vec![2u8; 64],
         },
         blob_hashes: vec![[1u8; 32]; 10],
     };
     let enc_bad = encode_bounded(&bad_send, MAX_AUTH_FRAME_LEN).unwrap();
     assert!(decode_client_frame(&enc_bad).is_err());
 
-    // 4. Roundtrip ServerHello, AuthOk snapshot, PresenceDelta, & UdpVoiceWire + fixed KeepAlive vector
+    // Raw whitespace padding before .trim() must also be rejected cleanly
+    let bad_space_login = ControlClientFrame::Login {
+        username: format!("{}ab", " ".repeat(64)),
+        password: "valid_password".into(),
+        auth_proof: AuthProof {
+            ed25519_sig: vec![1; 64],
+            mldsa65_sig: vec![2; 64],
+        },
+    };
+    assert!(
+        decode_client_frame(&encode_bounded(&bad_space_login, MAX_AUTH_FRAME_LEN).unwrap())
+            .is_err()
+    );
+
+    // 4. Roundtrip ServerHello, AuthOk slim snapshot, PresenceDelta, & UdpVoiceWire + fixed KeepAlive vector
     let sh = ServerHello {
-        version: 5,
+        version: 6,
         server_random: [1; 32],
         x25519_pk: [2; 32],
         mlkem768_ct: vec![3; 1088],
@@ -146,7 +162,7 @@ fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
         mldsa65_sig: vec![7; 3309],
     };
     let enc_sh = encode_bounded(&sh, MAX_PREAUTH_FRAME_LEN).unwrap();
-    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 5);
+    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 6);
 
     let mut bad_sh = sh;
     bad_sh.ed25519_sig = vec![6; 65];
@@ -173,7 +189,7 @@ fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
             channels: vec![],
             users: vec![],
             peer_bundles: vec![],
-            channel_epochs: vec![],
+            active_channel_epochs: vec![(2, 1)],
             recent_messages: vec![],
         },
         udp_session_id: 42,
@@ -196,6 +212,7 @@ fn golden_wire_roundtrip_v5_frames_vectors_and_bounds() {
         sender_instance_id: 77,
         seq: 9,
         ciphertext: vec![0xAA; 48],
+        ed25519_sig: vec![0x11; 64],
     });
     let enc_vw = encode_bounded(&vw, MAX_UDP_PACKET_LEN).unwrap();
     assert!(matches!(

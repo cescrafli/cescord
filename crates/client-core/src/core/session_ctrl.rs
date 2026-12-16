@@ -5,7 +5,7 @@ use crate::core::chat_ctrl::{
 };
 use crate::core::e2ee_ctrl::{
     apply_signed_epoch, apply_signed_epoch_with_mode, drain_pending_epochs, ensure_channel_epoch,
-    ingest_bundles_into_directory, rotate_channels_excluding_user,
+    ingest_bundles_into_directory, process_pending_kick_rotations, rotate_channels_excluding_user,
 };
 use crate::core::state::{
     ActiveSession, AppController, AuthTab, BgOpResult, DecodedImageReady, SessionMode,
@@ -68,6 +68,7 @@ impl AppController {
             pending_pinned_peers: Vec::new(),
             pending_verified_safety: HashSet::new(),
             pending_epoch_hashes: HashMap::new(),
+            pending_epoch_prev_hashes: HashMap::new(),
             pending_conn: None,
             pending_auth: None,
             pending_connect_task: None,
@@ -83,7 +84,6 @@ impl AppController {
             return Err("Username dan password wajib diisi.".into());
         }
         if matches!(self.auth_tab, AuthTab::Register)
-            && !self.password_confirm_input.is_empty()
             && self.password_input != self.password_confirm_input
         {
             return Err("Konfirmasi password tidak cocok.".into());
@@ -143,31 +143,97 @@ impl AppController {
         let Some((saved, tok)) = self.saved_session.clone() else {
             return;
         };
-        if host_local_first && saved.server_addr.starts_with("127.0.0.1:") {
-            let reachable = std::net::TcpStream::connect_timeout(
-                &saved
-                    .server_addr
-                    .parse()
-                    .unwrap_or_else(|_| "127.0.0.1:4242".parse().unwrap()),
-                Duration::from_millis(250),
-            )
-            .is_ok();
-            if reachable {
-                self.server_addr_input = saved.server_addr;
-            } else if let Err(e) = self.ensure_local_server() {
-                self.banner_message = Some((format!("Gagal menyalakan server lokal: {e}"), true));
-                return;
-            }
-        } else {
-            self.server_addr_input = saved.server_addr;
+        let auth = AuthRequest::LoginWithToken {
+            username: saved.username.clone(),
+            token: *tok,
+        };
+        self.clear_password_buffers();
+        self.manual_disconnect = false;
+        self.next_reconnect_at = None;
+        if let Some(prev) = self.pending_connect_task.take() {
+            prev.abort();
         }
-        self.begin_connect(
-            AuthRequest::LoginWithToken {
-                username: saved.username,
-                token: *tok,
-            },
-            false,
-        );
+        self.banner_message = None;
+        self.tofu_conflict = None;
+        self.pending_conn = None;
+        self.pending_identity = None;
+        self.pending_pinned_peers.clear();
+        self.pending_verified_safety.clear();
+        self.pending_epoch_hashes.clear();
+        self.pending_epoch_prev_hashes.clear();
+        self.pending_auth = Some(auth.clone());
+        self.server_addr_input = saved.server_addr.clone();
+        self.session = SessionMode::Connecting(saved.server_addr.clone());
+
+        let need_local_host = host_local_first
+            && self.local_server.is_none()
+            && saved.server_addr.starts_with("127.0.0.1:");
+        let tx = self.event_tx.clone();
+        let store = self.trust_store.clone();
+        let data_root = self.data_root.clone();
+        let wakeup = Arc::clone(&self.wakeup);
+
+        let handle = self.rt.spawn(async move {
+            let mut target_addr = saved.server_addr.clone();
+            if need_local_host {
+                let reachable = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    tokio::net::TcpStream::connect(&target_addr),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+
+                if !reachable {
+                    let sdir = data_root.join("server");
+                    match tokio::task::spawn_blocking(move || {
+                        spawn_local_server(&sdir, "CesCord HQ")
+                    })
+                    .await
+                    {
+                        Ok(Ok(proc)) => {
+                            target_addr = proc.tcp_addr.clone();
+                            let _ = tx.send(ClientEvent::LocalServerStarted(Box::new(proc)));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx.send(ClientEvent::Disconnected(format!(
+                                "Gagal menyalakan server lokal: {e}"
+                            )));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ClientEvent::Disconnected(format!(
+                                "Gagal join worker server lokal: {e}"
+                            )));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let local_store = if let Some(s) = store {
+                Some(s)
+            } else {
+                let cdir = data_root.join("client");
+                tokio::task::spawn_blocking(move || crate::store::TofuTrustStore::open(&cdir).ok())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            };
+
+            match connect_client(&target_addr, auth, local_store, false, tx.clone()).await {
+                Ok(_conn) => {}
+                Err(err) => {
+                    let _ = tx.send(ClientEvent::Disconnected(err));
+                }
+            }
+            if let Ok(g) = wakeup.read()
+                && let Some(cb) = g.as_ref()
+            {
+                cb();
+            }
+        });
+        self.pending_connect_task = Some(handle);
     }
 
     pub fn begin_connect(&mut self, auth: AuthRequest, accept_changed_tofu: bool) {
@@ -189,6 +255,7 @@ impl AppController {
         self.pending_pinned_peers.clear();
         self.pending_verified_safety.clear();
         self.pending_epoch_hashes.clear();
+        self.pending_epoch_prev_hashes.clear();
         self.pending_auth = Some(auth.clone());
         self.session = SessionMode::Connecting(addr.clone());
 
@@ -197,20 +264,18 @@ impl AppController {
         let client_dir = self.data_root.join("client");
         let wakeup = Arc::clone(&self.wakeup);
         let handle = self.rt.spawn(async move {
-            let local_store = store.or_else(|| {
-                crate::store::TofuTrustStore::open(&client_dir)
-                    .ok()
-                    .map(Arc::new)
-            });
-            match connect_client(
-                &addr,
-                auth,
-                local_store.as_deref(),
-                accept_changed_tofu,
-                tx.clone(),
-            )
-            .await
-            {
+            let local_store = if let Some(s) = store {
+                Some(s)
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    crate::store::TofuTrustStore::open(&client_dir).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::new)
+            };
+            match connect_client(&addr, auth, local_store, accept_changed_tofu, tx.clone()).await {
                 Ok(_conn) => {}
                 Err(err) => {
                     let _ = tx.send(ClientEvent::Disconnected(err));
@@ -269,17 +334,28 @@ impl AppController {
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
+                ClientEvent::LocalServerStarted(proc) => {
+                    if let Some(fp) = proc.expected_fingerprint
+                        && let Some(ref store) = self.trust_store
+                    {
+                        let _ = store.pin(&proc.tcp_addr, &fp);
+                    }
+                    self.server_addr_input = proc.tcp_addr.clone();
+                    self.local_server = Some(*proc);
+                }
                 ClientEvent::SessionContext {
                     identity,
                     pinned_peers,
                     verified_safety_peers,
                     persisted_epoch_hashes,
+                    persisted_epoch_prev_hashes,
                     ..
                 } => {
                     self.pending_identity = Some(identity);
                     self.pending_pinned_peers = pinned_peers;
                     self.pending_verified_safety = verified_safety_peers;
                     self.pending_epoch_hashes = persisted_epoch_hashes;
+                    self.pending_epoch_prev_hashes = persisted_epoch_prev_hashes;
                 }
                 ClientEvent::Connected(conn) => {
                     if let SessionMode::Connected(ref mut sess) = self.session {
@@ -353,6 +429,7 @@ impl AppController {
             // Clear stale epoch proposals after 6 seconds so channels never wedge forever.
             sess.epoch_proposal_inflight
                 .retain(|_, ts| ts.elapsed() < Duration::from_secs(6));
+            process_pending_kick_rotations(sess);
             // Prune expired typing indicators cleanly.
             sess.typing_users
                 .retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(6));
@@ -366,31 +443,16 @@ impl AppController {
                         expected_blake3,
                     } => {
                         let tid = ticket.transfer_id;
-                        let channel_id = ticket.channel_id;
-                        let send_name = ticket.original_filename.clone();
-                        let send_mime = ticket.mime.clone();
-                        sess.pending_uploads.insert(tid, ticket);
                         let conn = sess.conn.clone();
-                        conn.send(ControlClientFrame::UploadAttachmentStart {
-                            channel_id,
-                            transfer_id: tid,
-                            filename: send_name,
-                            mime: send_mime,
-                            total_bytes: cipher_bytes.len() as u64,
-                            expected_blake3,
-                        });
-                        for chunk in cipher_bytes.chunks(cescord_proto::ATTACHMENT_CHUNK_SIZE) {
-                            conn.send(ControlClientFrame::UploadAttachmentChunk {
-                                transfer_id: tid,
-                                data: chunk.to_vec(),
-                            });
-                        }
+                        conn.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3);
+                        sess.pending_uploads.insert(tid, ticket);
                     }
                     BgOpResult::ImageDecoded(img) => images.push(img),
                     BgOpResult::AudioDevicesListed { inputs, outputs } => {
                         sess.audio_inputs_cache = inputs;
                         sess.audio_outputs_cache = outputs;
                         sess.audio_devices_loading = false;
+                        sess.audio_devices_probed = true;
                     }
                     BgOpResult::Error(e) => bg_errors.push(e),
                 }
@@ -427,18 +489,22 @@ impl AppController {
                     .and_then(|s| s.load_last_session().ok().flatten())
                     .map(|(sess, tok)| (sess, Zeroizing::new(tok)));
 
+                let server_scope = crate::store::fp_scope_key(&conn.server_fingerprint);
                 let mut peer_trust = PeerTrustDirectory::default();
                 let pins = std::mem::take(&mut self.pending_pinned_peers);
                 peer_trust.seed_pinned(pins);
                 let mut verified_safety_peers = std::mem::take(&mut self.pending_verified_safety);
                 let persisted_hashes: HashMap<(ChannelId, EpochId), [u8; 32]> =
                     std::mem::take(&mut self.pending_epoch_hashes);
+                let persisted_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]> =
+                    std::mem::take(&mut self.pending_epoch_prev_hashes);
                 ingest_bundles_into_directory(
                     &snapshot.peer_bundles,
                     &mut peer_trust,
                     &mut verified_safety_peers,
-                    &self.server_addr_input,
+                    &server_scope,
                     self.trust_store.as_deref(),
+                    Some(&conn.voice_crypto),
                 );
 
                 let selected_guild = snapshot.guilds.first().map(|g| g.id).unwrap_or(1);
@@ -460,23 +526,34 @@ impl AppController {
 
                 let status_draft = user.status_line.clone();
                 let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+                let keyring = match ChannelKeyring::new() {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.banner_message = Some((e, true));
+                        self.session = SessionMode::Disconnected;
+                        return;
+                    }
+                };
 
                 let mut sess = Box::new(ActiveSession {
                     conn,
                     rt_handle: self.rt.handle().clone(),
                     trust_store: self.trust_store.clone(),
                     server_addr: self.server_addr_input.clone(),
+                    server_scope,
                     server_name: snapshot.server_name,
                     me: user,
                     user_identity,
-                    keyring: ChannelKeyring::default(),
+                    keyring,
                     peer_trust,
                     verified_safety_peers,
                     epoch_hashes: persisted_hashes,
+                    epoch_prev_hashes: persisted_prev_hashes,
                     epoch_rosters: HashMap::new(),
                     pending_epochs: HashMap::new(),
                     equivocation_alerts: Vec::new(),
                     kicked_users: HashSet::new(),
+                    pending_kick_rotations: HashMap::new(),
                     epoch_proposal_inflight: HashMap::new(),
                     pending_outgoing: HashMap::new(),
                     pending_decrypt_raw: Vec::new(),
@@ -500,6 +577,7 @@ impl AppController {
                     audio_inputs_cache: Vec::new(),
                     audio_outputs_cache: Vec::new(),
                     audio_devices_loading: false,
+                    audio_devices_probed: false,
                     selected_input_device: None,
                     selected_output_device: None,
                     latency_ms: 0,
@@ -508,6 +586,7 @@ impl AppController {
                     next_transfer_id: 1,
                     pending_attachment: None,
                     requested_attachments: HashMap::new(),
+                    inflight_downloads: HashMap::new(),
                     file_downloads: HashMap::new(),
                     file_download_order: VecDeque::new(),
                     pending_save_dialog_hash: None,
@@ -520,13 +599,49 @@ impl AppController {
                     ui: UiViewState::new(status_draft),
                 });
 
-                for epoch in &snapshot.channel_epochs {
-                    apply_signed_epoch_with_mode(&mut sess, epoch, true);
+                // Buffer initial recent messages & request active + referenced epochs per channel.
+                for (cid, active_ep) in &snapshot.active_channel_epochs {
+                    let min_msg_ep = snapshot
+                        .recent_messages
+                        .iter()
+                        .filter(|m| m.channel_id == *cid)
+                        .filter_map(|m| match &m.payload {
+                            cescord_proto::MessageBody::E2ee(env) => Some(env.epoch),
+                            cescord_proto::MessageBody::SystemNotice(_) => None,
+                        })
+                        .min()
+                        .unwrap_or(*active_ep);
+                    let req_from = min_msg_ep.min(*active_ep).max(1);
+                    sess.conn.send(ControlClientFrame::RequestChannelEpochs {
+                        channel_id: *cid,
+                        from_epoch: req_from,
+                    });
                 }
                 for raw_msg in snapshot.recent_messages {
-                    insert_or_buffer_message(&mut sess, raw_msg, false);
+                    match &raw_msg.payload {
+                        cescord_proto::MessageBody::SystemNotice(_) => {
+                            insert_or_buffer_message(&mut sess, raw_msg, false);
+                        }
+                        cescord_proto::MessageBody::E2ee(env) => {
+                            if sess
+                                .keyring
+                                .get_key(raw_msg.channel_id, env.epoch)
+                                .is_some()
+                            {
+                                insert_or_buffer_message(&mut sess, raw_msg, false);
+                            } else if sess.pending_decrypt_raw.len() < 256 {
+                                sess.pending_decrypt_raw.push(raw_msg);
+                            }
+                        }
+                    }
                 }
-                ensure_channel_epoch(&mut sess, selected_channel, false);
+                if snapshot
+                    .active_channel_epochs
+                    .iter()
+                    .all(|(cid, _)| *cid != selected_channel)
+                {
+                    ensure_channel_epoch(&mut sess, selected_channel, false);
+                }
 
                 self.banner_message = None;
                 self.session = SessionMode::Connected(sess);
@@ -556,14 +671,25 @@ impl AppController {
             ControlServerFrame::PeerBundleUpdated(bundle) => {
                 if let SessionMode::Connected(ref mut sess) = self.session {
                     let store = sess.trust_store.clone();
+                    let scope = sess.server_scope.clone();
+                    let vc = Arc::clone(&sess.conn.voice_crypto);
                     ingest_bundles_into_directory(
                         &[bundle],
                         &mut sess.peer_trust,
                         &mut sess.verified_safety_peers,
-                        &sess.server_addr,
+                        &scope,
                         store.as_deref(),
+                        Some(&vc),
                     );
                     drain_pending_epochs(sess);
+                    let retry_chs: Vec<ChannelId> = sess
+                        .pending_decrypt_raw
+                        .iter()
+                        .map(|m| m.channel_id)
+                        .collect();
+                    for cid in retry_chs {
+                        retry_pending_decrypts(sess, cid);
+                    }
                 }
             }
             ControlServerFrame::GroupEpochConfirmed(epoch) => {
@@ -590,8 +716,10 @@ impl AppController {
             }
             ControlServerFrame::ChannelEpochs { channel_id, epochs } => {
                 if let SessionMode::Connected(ref mut sess) = self.session {
-                    for ep in epochs {
-                        apply_signed_epoch_with_mode(sess, &ep, true);
+                    let allow_initial_anchor =
+                        sess.epoch_hashes.keys().all(|(c, _)| *c != channel_id);
+                    for (idx, ep) in epochs.iter().enumerate() {
+                        apply_signed_epoch_with_mode(sess, ep, allow_initial_anchor && idx == 0);
                     }
                     retry_pending_decrypts(sess, channel_id);
                     flush_pending_messages(sess, channel_id);
@@ -684,8 +812,9 @@ impl AppController {
                     if !sess.channels.iter().any(|c| c.id == cid) {
                         sess.channels.push(channel);
                     }
-                    for ep in epochs {
-                        apply_signed_epoch_with_mode(sess, &ep, true);
+                    let allow_initial_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != cid);
+                    for (idx, ep) in epochs.iter().enumerate() {
+                        apply_signed_epoch_with_mode(sess, ep, allow_initial_anchor && idx == 0);
                     }
                     sess.messages.remove(&cid);
                     for m in messages {
@@ -780,8 +909,9 @@ impl AppController {
                 messages,
             } => {
                 if let SessionMode::Connected(ref mut sess) = self.session {
+                    // OlderMessages MUST strictly chain (never allow unanchored `from_snapshot = true`).
                     for ep in epochs {
-                        apply_signed_epoch_with_mode(sess, &ep, true);
+                        apply_signed_epoch(sess, &ep);
                     }
                     let mut decoded_batch = Vec::new();
                     for raw in messages {
@@ -802,14 +932,34 @@ impl AppController {
                     handle_attachment_uploaded(sess, transfer_id, meta);
                 }
             }
-            ControlServerFrame::AttachmentData {
-                hash,
-                filename,
-                mime,
-                bytes,
-            } => {
-                if let SessionMode::Connected(ref mut sess) = self.session {
-                    handle_attachment_data(sess, hash, filename, mime, bytes, save_dialogs);
+            ControlServerFrame::AttachmentDownloadStart { hash, total_bytes } => {
+                if let SessionMode::Connected(ref mut sess) = self.session
+                    && total_bytes > 0
+                    && (total_bytes as usize) <= cescord_proto::MAX_ATTACHMENT_BYTES + 64
+                {
+                    let cap =
+                        (total_bytes as usize).min(cescord_proto::ATTACHMENT_DOWNLOAD_CHUNK_SIZE);
+                    sess.inflight_downloads
+                        .insert(hash, (total_bytes as usize, Vec::with_capacity(cap)));
+                }
+            }
+            ControlServerFrame::AttachmentDownloadChunk { hash, data } => {
+                if let SessionMode::Connected(ref mut sess) = self.session
+                    && let Some((expected, buf)) = sess.inflight_downloads.get_mut(&hash)
+                {
+                    if buf.len().saturating_add(data.len()) <= *expected {
+                        buf.extend_from_slice(&data);
+                    } else {
+                        sess.inflight_downloads.remove(&hash);
+                    }
+                }
+            }
+            ControlServerFrame::AttachmentDownloadEnd { hash } => {
+                if let SessionMode::Connected(ref mut sess) = self.session
+                    && let Some((expected, bytes)) = sess.inflight_downloads.remove(&hash)
+                    && bytes.len() == expected
+                {
+                    handle_attachment_data(sess, hash, bytes, save_dialogs);
                 }
             }
         }

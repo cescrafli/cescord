@@ -56,7 +56,17 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 #[cfg(windows)]
 fn default_seeds() -> Vec<Vec<u8>> {
-    vec![
+    use cescord_crypto::e2ee_text::seal_chat_payload;
+    use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UdpVoiceSender, seal_voice_e2ee};
+    use cescord_crypto::group_keys::create_epoch_proposal;
+    use cescord_crypto::identity::{HybridServerIdentity, HybridUserIdentity};
+    use cescord_crypto::transport::{client_begin_handshake, server_respond_handshake};
+    use cescord_proto::{
+        ControlClientFrame, ControlServerFrame, MAX_UDP_PACKET_LEN, PlainChatContent, SoundEffect,
+        UdpVoiceWire, VoicePayloadKind, codec::encode_bounded,
+    };
+
+    let mut seeds = vec![
         Vec::new(),
         vec![0x00],
         vec![0xFF],
@@ -68,17 +78,92 @@ fn default_seeds() -> Vec<Vec<u8>> {
         16_385u32.to_le_bytes().to_vec(),
         (9 * 1024 * 1024u32).to_le_bytes().to_vec(),
         u32::MAX.to_le_bytes().to_vec(),
-        // Sample rates (invalid 0, invalid 1 OOM trigger, valid 24k/48k, u32::MAX) + ADPCM bytes
-        vec![
-            0, 0, 0, 1, 0, 0, 0, 0xC0, 0x5D, 0, 0, 0xAA, 0x55, 0x12, 0x34,
-        ],
-        vec![
-            0xFF, 0x7F, 88, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0xBB, 0, 0, 0x7F, 0x80,
-        ],
-        b"@user@domain.com \\*escaped\\* **bold** ~~strike~~ `code` ```rust\nfn x(){}\n```"
+        vec![0, 0, 0, 1, 0, 0, 0, 0xC0, 0x5D, 0, 0, 0xAA, 0x55, 0x12, 0x34],
+        vec![0xFF, 0x7F, 88, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0xBB, 0, 0, 0x7F, 0x80],
+        b"@user@domain.com \\*escaped\\* **bold** **nested \\*\\* bold** `code` ```rust\nfn x(){}\n```"
             .to_vec(),
         "🦆🦀✨ **teks** @hansip #warung".as_bytes().to_vec(),
-    ]
+    ];
+
+    // Seed valid postcard v6 wire frames, handshakes, and signed E2EE payloads so mutators
+    // immediately reach deep cryptographic & validator logic instead of stopping at outer length checks.
+    if let Ok((_hs_st, client_hello)) = client_begin_handshake() {
+        if let Ok(b) = postcard::to_allocvec(&client_hello) {
+            let mut framed = (b.len() as u32).to_le_bytes().to_vec();
+            framed.extend_from_slice(&b);
+            seeds.push(b);
+            seeds.push(framed);
+        }
+        if let Ok(srv_id) = HybridServerIdentity::generate()
+            && let Ok((server_hello, keys)) = server_respond_handshake(&srv_id, &client_hello)
+        {
+            if let Ok(b) = postcard::to_allocvec(&server_hello) {
+                seeds.push(b);
+            }
+            let mut udp_c2s = UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S);
+            if let Ok(ka) = encode_bounded(
+                &UdpVoiceWire::KeepAlive { channel_id: 2 },
+                MAX_UDP_PACKET_LEN,
+            ) && let Ok(pkt) = udp_c2s.seal_packet(1, &ka)
+            {
+                seeds.push(pkt);
+            }
+        }
+    }
+
+    if let Ok(user_id) = HybridUserIdentity::generate() {
+        let pk = user_id.public_keys();
+        if let Ok((ep_key, prop)) =
+            create_epoch_proposal(&user_id, 1, 2, 0, [0u8; 32], 1, &[(1, pk)])
+        {
+            if let Ok(b) = postcard::to_allocvec(&prop) {
+                seeds.push(b);
+            }
+            let plain = PlainChatContent {
+                body: "valid v6 seed".into(),
+                reply_to: None,
+                attachment: None,
+            };
+            if let Ok(env) = seal_chat_payload(&ep_key, &user_id, 1, 42, 0, &plain) {
+                if let Ok(b) = postcard::to_allocvec(&env) {
+                    seeds.push(b);
+                }
+                if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::SendMessage {
+                    channel_id: 2,
+                    envelope: env,
+                    blob_hashes: Vec::new(),
+                }) {
+                    seeds.push(b);
+                }
+            }
+            if let Ok(vpkt) = seal_voice_e2ee(
+                &ep_key,
+                &user_id,
+                1,
+                42,
+                0,
+                &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
+            ) {
+                if let Ok(b) = postcard::to_allocvec(&vpkt) {
+                    seeds.push(b);
+                }
+                if let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(vpkt)) {
+                    seeds.push(b);
+                }
+            }
+            if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::ProposeGroupEpoch(prop)) {
+                seeds.push(b);
+            }
+        }
+    }
+    if let Ok(b) = postcard::to_allocvec(&ControlServerFrame::AttachmentDownloadChunk {
+        hash: [0x11u8; 32],
+        data: vec![0xAAu8; 128],
+    }) {
+        seeds.push(b);
+    }
+
+    seeds
 }
 
 #[cfg(windows)]

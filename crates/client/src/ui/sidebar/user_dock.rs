@@ -212,6 +212,7 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             );
                             if deaf.clicked() {
                                 let next_deaf = !sess.me.deafened;
+                                sess.me.deafened = next_deaf;
                                 if let Some(ref voice) = sess.voice {
                                     voice.set_deafened(next_deaf);
                                 }
@@ -240,6 +241,7 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             );
                             if mute.clicked() {
                                 let next_mute = !sess.me.muted;
+                                sess.me.muted = next_mute;
                                 if let Some(ref voice) = sess.voice {
                                     voice.set_muted(next_mute);
                                 }

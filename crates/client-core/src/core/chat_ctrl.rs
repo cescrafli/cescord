@@ -4,13 +4,13 @@ use crate::core::state::{
     QueuedE2eeWrite, ViewMode,
 };
 use cescord_crypto::e2ee_text::{
-    decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_live,
-    open_chat_payload_stateless, seal_chat_payload,
+    decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_stateless,
+    seal_chat_payload,
 };
 use cescord_proto::{
     ChannelId, ControlClientFrame, EncryptedAttachmentRef, EncryptedChatMessage,
     EncryptedChatPayload, MAX_ATTACHMENT_BYTES, MessageBody, MessageId, PlainChatContent,
-    ReactionCount,
+    PublicIdentityKeys, ReactionCount, UserId,
 };
 use image::ImageReader;
 use std::io::Cursor;
@@ -219,12 +219,22 @@ pub fn upload_file_for_session(sess: &mut ActiveSession, path: &Path) {
         });
 }
 
+fn verified_sender_keys(sess: &ActiveSession, sender_id: UserId) -> Option<PublicIdentityKeys> {
+    if sender_id == sess.me.id {
+        Some(sess.user_identity.public_keys())
+    } else {
+        sess.peer_trust.get_verified_keys(sender_id).ok().cloned()
+    }
+}
+
 fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: QueuedE2eeWrite) {
     let Some(epoch_key) = sess.keyring.active_key(ch_id).cloned() else {
         sess.pending_outgoing.entry(ch_id).or_default().push(item);
         return;
     };
-    let seq = sess.keyring.next_text_seq(ch_id, epoch_key.epoch);
+    let Ok(seq) = sess.keyring.next_text_seq(ch_id, epoch_key.epoch) else {
+        return;
+    };
     let inst_id = sess.keyring.sender_instance_id();
     let my_id = sess.me.id;
     match item {
@@ -234,7 +244,14 @@ fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: Queued
                 .as_ref()
                 .map(|att| vec![att.meta.hash])
                 .unwrap_or_default();
-            if let Ok(envelope) = seal_chat_payload(&epoch_key, my_id, inst_id, seq, &content) {
+            if let Ok(envelope) = seal_chat_payload(
+                &epoch_key,
+                &sess.user_identity,
+                my_id,
+                inst_id,
+                seq,
+                &content,
+            ) {
                 sess.conn.send(ControlClientFrame::SendMessage {
                     channel_id: ch_id,
                     envelope,
@@ -246,7 +263,14 @@ fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: Queued
             message_id,
             content,
         } => {
-            if let Ok(envelope) = seal_chat_payload(&epoch_key, my_id, inst_id, seq, &content) {
+            if let Ok(envelope) = seal_chat_payload(
+                &epoch_key,
+                &sess.user_identity,
+                my_id,
+                inst_id,
+                seq,
+                &content,
+            ) {
                 sess.conn.send(ControlClientFrame::EditMessage {
                     channel_id: ch_id,
                     message_id,
@@ -350,13 +374,32 @@ pub fn decrypt_edit_into_message(
     }
 
     let decrypted = if let Some(key) = sess.keyring.get_key(channel_id, envelope.epoch).cloned() {
-        let guard = sess.keyring.live_text_replay_mut(
+        let Some(sender_keys) = verified_sender_keys(sess, sender_id) else {
+            return;
+        };
+        if !sess.keyring.check_text_replay(
             channel_id,
             envelope.epoch,
             sender_id,
             envelope.sender_instance_id,
-        );
-        open_chat_payload_live(&key, sender_id, &envelope, guard).map(Some)
+            envelope.sender_seq,
+        ) {
+            Err("DITOLAK: Replay/duplikat sequence edit pesan E2EE.".to_string())
+        } else {
+            match open_chat_payload_stateless(&key, &sender_keys, sender_id, &envelope) {
+                Ok(plain) => {
+                    sess.keyring.commit_text_replay(
+                        channel_id,
+                        envelope.epoch,
+                        sender_id,
+                        envelope.sender_instance_id,
+                        envelope.sender_seq,
+                    );
+                    Ok(Some(plain))
+                }
+                Err(e) => Err(e),
+            }
+        }
     } else {
         Ok(None)
     };
@@ -431,8 +474,6 @@ pub fn handle_attachment_uploaded(
 pub fn handle_attachment_data(
     sess: &mut ActiveSession,
     hash: [u8; 32],
-    _server_filename: String,
-    _server_mime: String,
     bytes: Vec<u8>,
     save_dialogs: &mut Vec<(String, Vec<u8>)>,
 ) {
@@ -555,14 +596,42 @@ fn decrypt_live_msg(
             let Some(key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() else {
                 return Err(Box::new(raw.clone()));
             };
-            let guard = sess.keyring.live_text_replay_mut(
+            let Some(sender_keys) = verified_sender_keys(sess, raw.sender_id) else {
+                if sess.peer_trust.has_conflict(raw.sender_id) {
+                    return Ok(build_decrypted_msg(
+                        raw,
+                        String::new(),
+                        None,
+                        None,
+                        Some("DITOLAK: Konflik kunci identitas TOFU pengirim pesan!".into()),
+                    ));
+                }
+                return Err(Box::new(raw.clone()));
+            };
+            if !sess.keyring.check_text_replay(
                 raw.channel_id,
                 env.epoch,
                 raw.sender_id,
                 env.sender_instance_id,
-            );
-            match open_chat_payload_live(&key, raw.sender_id, env, guard) {
+                env.sender_seq,
+            ) {
+                return Ok(build_decrypted_msg(
+                    raw,
+                    String::new(),
+                    None,
+                    None,
+                    Some("DITOLAK: Replay / sequence pesan duplikat.".into()),
+                ));
+            }
+            match open_chat_payload_stateless(&key, &sender_keys, raw.sender_id, env) {
                 Ok(plain) => {
+                    sess.keyring.commit_text_replay(
+                        raw.channel_id,
+                        env.epoch,
+                        raw.sender_id,
+                        env.sender_instance_id,
+                        env.sender_seq,
+                    );
                     let valid_att =
                         validated_attachment(plain.attachment, raw.channel_id, raw.sender_id);
                     if let Some(ref att) = valid_att {
@@ -600,7 +669,19 @@ pub fn decrypt_snapshot_msg(
         }
         MessageBody::E2ee(env) => {
             if let Some(key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() {
-                match open_chat_payload_stateless(&key, raw.sender_id, env) {
+                let Some(sender_keys) = verified_sender_keys(sess, raw.sender_id) else {
+                    return build_decrypted_msg(
+                        &raw,
+                        String::new(),
+                        None,
+                        None,
+                        Some(
+                            "Kunci identitas pengirim tidak terverifikasi atau konflik TOFU."
+                                .into(),
+                        ),
+                    );
+                };
+                match open_chat_payload_stateless(&key, &sender_keys, raw.sender_id, env) {
                     Ok(plain) => {
                         let valid_att =
                             validated_attachment(plain.attachment, raw.channel_id, raw.sender_id);

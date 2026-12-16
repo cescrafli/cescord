@@ -102,6 +102,32 @@ impl SharedAudioState {
     }
 }
 
+pub struct WinMmTimerGuard(bool);
+
+impl WinMmTimerGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            // SAFETY: Balanced WinMM `timeBeginPeriod(1)` / `timeEndPeriod(1)` call pair on active voice session.
+            let ok = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) == 0 };
+            Self(ok)
+        }
+        #[cfg(not(windows))]
+        Self(false)
+    }
+}
+
+impl Drop for WinMmTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.0 {
+            unsafe {
+                windows_sys::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub struct VoiceEngine {
     shared: Arc<SharedAudioState>,
     out_rate: u32,
@@ -109,6 +135,7 @@ pub struct VoiceEngine {
     _output_stream: Option<Stream>,
     capture_thread: Option<JoinHandle<()>>,
     mixer_thread: Option<JoinHandle<()>>,
+    _timer_guard: WinMmTimerGuard,
     mixer_tx: std_mpsc::SyncSender<DecodedVoiceEvent>,
     pub status_message: String,
 }
@@ -167,6 +194,7 @@ impl VoiceEngine {
             }
         };
 
+        let _timer_guard = WinMmTimerGuard::acquire();
         let (mixer_tx, mixer_rx) = std_mpsc::sync_channel(256);
         let mixer_thread = spawn_mixer_worker(Arc::clone(&shared), out_rate, mixer_rx).ok();
 
@@ -183,6 +211,7 @@ impl VoiceEngine {
             _output_stream: output_stream,
             capture_thread,
             mixer_thread,
+            _timer_guard,
             mixer_tx,
             status_message,
         }

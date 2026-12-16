@@ -186,6 +186,7 @@ fn handle_global_shortcuts(sess: &mut ActiveSession, ctx: &egui::Context) {
     }
     if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::M)) {
         let next = !sess.me.muted;
+        sess.me.muted = next;
         if let Some(ref voice) = sess.voice {
             voice.set_muted(next);
         }
@@ -196,6 +197,7 @@ fn handle_global_shortcuts(sess: &mut ActiveSession, ctx: &egui::Context) {
     }
     if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D)) {
         let next = !sess.me.deafened;
+        sess.me.deafened = next;
         if let Some(ref voice) = sess.voice {
             voice.set_deafened(next);
         }

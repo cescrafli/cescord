@@ -1,11 +1,12 @@
 use crate::storage::schema::{
     BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, MESSAGES_TABLE,
-    MSG_BLOBS_TABLE, alloc_id, encode_row, now_unix_ms,
+    MSG_BLOBS_TABLE, StoredUser, USERS_TABLE, alloc_id, encode_row, now_unix_ms,
 };
+use cescord_proto::codec::validate_chat_payload;
 use cescord_proto::{
     ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EncryptedChatPayload,
-    MAX_BLOBS_PER_MESSAGE, MAX_CIPHERTEXT_MSG_LEN, MessageBody, MessageId, ReactionCount,
-    ReactionKind, UserId, UserProfile,
+    MAX_BLOBS_PER_MESSAGE, MessageBody, MessageId, ReactionCount, ReactionKind, Role, UserId,
+    UserProfile,
 };
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -21,9 +22,7 @@ impl<'a> MessagesRepo<'a> {
         envelope: EncryptedChatPayload,
         blob_hashes: Vec<[u8; 32]>,
     ) -> Result<(ChannelInfo, EncryptedChatMessage), String> {
-        if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
-            return Err("Ukuran ciphertext pesan tidak valid.".into());
-        }
+        validate_chat_payload(&envelope)?;
         if envelope.epoch == 0 {
             return Err("Pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
         }
@@ -120,9 +119,7 @@ impl<'a> MessagesRepo<'a> {
         actor: &UserProfile,
         envelope: EncryptedChatPayload,
     ) -> Result<(ChannelInfo, u64), String> {
-        if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
-            return Err("Ukuran ciphertext edit tidak valid.".into());
-        }
+        validate_chat_payload(&envelope)?;
         if envelope.epoch == 0 {
             return Err("Edit pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
         }
@@ -259,9 +256,23 @@ impl<'a> MessagesRepo<'a> {
             let msg: EncryptedChatMessage =
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
-            if msg.sender_id != actor.id && !actor.role.can_moderate_messages() {
+            let is_authorized = msg.sender_id == actor.id
+                || actor.role == Role::KetuaTongkrongan
+                || (actor.role == Role::Hansip
+                    && msg.sender_id != 0
+                    && write_txn
+                        .open_table(USERS_TABLE)
+                        .map_err(|e| e.to_string())?
+                        .get(msg.sender_id)
+                        .map_err(|e| e.to_string())?
+                        .is_none_or(|u_raw| {
+                            postcard::from_bytes::<StoredUser>(u_raw.value())
+                                .is_ok_and(|u| u.role == Role::Warga)
+                        }));
+            if !is_authorized {
                 return Err(
-                    "Hanya pengirim atau Moderator/Owner yang boleh menghapus pesan ini.".into(),
+                    "Tidak diizinkan menghapus SystemNotice atau pesan jabatan setara/lebih tinggi."
+                        .into(),
                 );
             }
             msgs.remove((channel_id, message_id))

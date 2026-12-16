@@ -193,7 +193,7 @@ pub fn client_finish_handshake(
     let ed_sig = ed25519_dalek::Signature::from_slice(&server_hello.ed25519_sig)
         .map_err(|_| "Format tanda tangan Ed25519 tidak valid.".to_string())?;
     ed_vk
-        .verify(&transcript, &ed_sig)
+        .verify_strict(&transcript, &ed_sig)
         .map_err(|_| "Verifikasi tanda tangan klasik Ed25519 GAGAL.".to_string())?;
 
     let pq_sig_arr =
@@ -446,23 +446,26 @@ impl DirectionalStreamState {
         Ok(ct)
     }
 
-    pub fn open_bytes(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn open_bytes(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
         if self.seq >= REKEY_INTERVAL_FRAMES {
             self.ratchet();
         }
         let seq = self.seq;
         let nonce = make_nonce(self.epoch, seq);
         let aad = make_aad(b"CCORDTCP", self.epoch, seq);
-        let plain = self
-            .cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "Autentikasi frame AEAD TCP gagal (tampering/out-of-sync).".to_string())?;
+        let plain = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| {
+                    "Autentikasi frame AEAD TCP gagal (tampering/out-of-sync).".to_string()
+                })?,
+        );
         self.seq += 1;
         Ok(plain)
     }
@@ -552,7 +555,7 @@ impl<R: AsyncRead + Unpin> EncryptedTcpReader<R> {
         self.state.ratchet();
     }
 
-    pub async fn recv_raw(&mut self) -> Result<Vec<u8>, String> {
+    pub async fn recv_raw(&mut self) -> Result<Zeroizing<Vec<u8>>, String> {
         let mut len_buf = [0u8; 4];
         self.inner
             .read_exact(&mut len_buf)

@@ -1,4 +1,8 @@
 [graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "x86_64-pc-windows-gnu" },
+]
 all-features = true
 
 [advisories]

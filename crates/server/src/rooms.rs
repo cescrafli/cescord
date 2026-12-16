@@ -9,7 +9,7 @@ use cescord_proto::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Instant;
 use tokio::sync::{Notify, RwLock, Semaphore, mpsc};
@@ -58,9 +58,139 @@ impl ClientEvictSignal {
     }
 }
 
+pub const MAX_CONN_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+pub struct QueuedFrame {
+    pub frame: ControlServerFrame,
+    pub reserved_bytes: usize,
+}
+
+#[derive(Clone)]
+pub struct OutboundTx {
+    tx: mpsc::Sender<QueuedFrame>,
+    queued_bytes: Arc<AtomicUsize>,
+    evict: Arc<ClientEvictSignal>,
+}
+
+fn estimate_server_frame_bytes(frame: &ControlServerFrame) -> usize {
+    match frame {
+        ControlServerFrame::AttachmentDownloadChunk { data, .. } => data.len() + 64,
+        ControlServerFrame::AuthOk { snapshot, .. } => {
+            2048 + snapshot.recent_messages.len() * 512 + snapshot.peer_bundles.len() * 3200
+        }
+        ControlServerFrame::GroupEpochConfirmed(s)
+        | ControlServerFrame::EpochCollision {
+            active_epoch: s, ..
+        } => 256 + s.proposal.envelopes.len() * 1280,
+        ControlServerFrame::ChannelEpochs { epochs, .. } => {
+            128 + epochs
+                .iter()
+                .map(|s| 256 + s.proposal.envelopes.len() * 1280)
+                .sum::<usize>()
+        }
+        ControlServerFrame::DmOpened {
+            epochs, messages, ..
+        } => {
+            256 + epochs
+                .iter()
+                .map(|s| 256 + s.proposal.envelopes.len() * 1280)
+                .sum::<usize>()
+                + messages.len() * 512
+        }
+        ControlServerFrame::OlderMessages {
+            epochs, messages, ..
+        } => {
+            128 + epochs
+                .iter()
+                .map(|s| 256 + s.proposal.envelopes.len() * 1280)
+                .sum::<usize>()
+                + messages.len() * 512
+        }
+        _ => 512,
+    }
+}
+
+impl OutboundTx {
+    pub fn new(
+        tx: mpsc::Sender<QueuedFrame>,
+        queued_bytes: Arc<AtomicUsize>,
+        evict: Arc<ClientEvictSignal>,
+    ) -> Self {
+        Self {
+            tx,
+            queued_bytes,
+            evict,
+        }
+    }
+
+    pub fn try_send(
+        &self,
+        frame: ControlServerFrame,
+    ) -> Result<(), Box<mpsc::error::TrySendError<ControlServerFrame>>> {
+        let reserve = estimate_server_frame_bytes(&frame);
+        let mut cur = self.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(reserve);
+            if next > MAX_CONN_OUTBOUND_BYTES {
+                return Err(Box::new(mpsc::error::TrySendError::Full(frame)));
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        match self.tx.try_send(QueuedFrame {
+            frame,
+            reserved_bytes: reserve,
+        }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(q)) => {
+                self.queued_bytes
+                    .fetch_sub(q.reserved_bytes, Ordering::AcqRel);
+                Err(Box::new(mpsc::error::TrySendError::Full(q.frame)))
+            }
+            Err(mpsc::error::TrySendError::Closed(q)) => {
+                self.queued_bytes
+                    .fetch_sub(q.reserved_bytes, Ordering::AcqRel);
+                Err(Box::new(mpsc::error::TrySendError::Closed(q.frame)))
+            }
+        }
+    }
+
+    pub async fn send(&self, mut frame: ControlServerFrame) -> Result<(), String> {
+        for _ in 0..80 {
+            if self.evict.is_evicted() {
+                return Err("Koneksi telah dihentikan.".into());
+            }
+            match self.try_send(frame) {
+                Ok(()) => return Ok(()),
+                Err(err) => match *err {
+                    mpsc::error::TrySendError::Closed(_) => {
+                        return Err("Saluran kirim klien ditutup.".into());
+                    }
+                    mpsc::error::TrySendError::Full(f) => {
+                        frame = f;
+                        tokio::select! {
+                            _ = self.evict.notified() => return Err("Koneksi dieviksi.".into()),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                        }
+                    }
+                },
+            }
+        }
+        self.evict.trigger();
+        Err("Antrean kirim klien melampaui batas 4 MiB (slow consumer).".into())
+    }
+}
+
 pub struct ConnectedClient {
     pub profile: UserProfile,
-    pub tx: mpsc::Sender<ControlServerFrame>,
+    pub tx: OutboundTx,
     pub evict: Arc<ClientEvictSignal>,
     pub slow_strikes: AtomicU8,
 }
@@ -132,12 +262,57 @@ pub struct SharedState {
     pub limits: ServerLimits,
     pub connection_semaphore: Arc<Semaphore>,
     pub argon2_semaphore: Arc<Semaphore>,
+    pub handshake_semaphore: Arc<Semaphore>,
     pub audit: SecurityAuditLog,
     pub clients: RwLock<HashMap<u64, ConnectedClient>>,
     pub udp_peers: RwLock<HashMap<u64, Arc<UdpPeerState>>>,
+    pub udp_rooms: RwLock<HashMap<ChannelId, Vec<u64>>>,
 }
 
 impl SharedState {
+    pub async fn set_peer_voice_channel(
+        &self,
+        sess_id: u64,
+        peer: &Arc<UdpPeerState>,
+        next_ch: Option<ChannelId>,
+    ) {
+        let prev_ch = peer.voice_channel();
+        if prev_ch == next_ch {
+            return;
+        }
+        peer.set_voice_channel(next_ch);
+        let mut rooms = self.udp_rooms.write().await;
+        if let Some(old_cid) = prev_ch
+            && let Some(list) = rooms.get_mut(&old_cid)
+        {
+            list.retain(|&id| id != sess_id);
+            if list.is_empty() {
+                rooms.remove(&old_cid);
+            }
+        }
+        if let Some(new_cid) = next_ch {
+            let list = rooms.entry(new_cid).or_default();
+            if !list.contains(&sess_id) {
+                list.push(sess_id);
+            }
+        }
+    }
+
+    pub async fn remove_udp_peer(&self, sess_id: u64) {
+        let removed = self.udp_peers.write().await.remove(&sess_id);
+        if let Some(peer) = removed
+            && let Some(cid) = peer.voice_channel()
+        {
+            peer.set_voice_channel(None);
+            let mut rooms = self.udp_rooms.write().await;
+            if let Some(list) = rooms.get_mut(&cid) {
+                list.retain(|&id| id != sess_id);
+                if list.is_empty() {
+                    rooms.remove(&cid);
+                }
+            }
+        }
+    }
     pub async fn active_client_count(&self) -> usize {
         self.clients.read().await.len()
     }
@@ -228,25 +403,27 @@ impl SharedState {
                     Ok(()) => {
                         c.slow_strikes.store(0, Ordering::Relaxed);
                     }
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let mut cur = c.slow_strikes.load(Ordering::Relaxed);
-                        let next = loop {
-                            let n = cur.saturating_add(1);
-                            match c.slow_strikes.compare_exchange_weak(
-                                cur,
-                                n,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            ) {
-                                Ok(_) => break n,
-                                Err(actual) => cur = actual,
+                    Err(err) => match *err {
+                        mpsc::error::TrySendError::Full(_) => {
+                            let mut cur = c.slow_strikes.load(Ordering::Relaxed);
+                            let next = loop {
+                                let n = cur.saturating_add(1);
+                                match c.slow_strikes.compare_exchange_weak(
+                                    cur,
+                                    n,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                ) {
+                                    Ok(_) => break n,
+                                    Err(actual) => cur = actual,
+                                }
+                            };
+                            if next >= self.limits.slow_consumer_drop_strikes {
+                                evicted_ids.push((cid, c.profile.id, Arc::clone(&c.evict)));
                             }
-                        };
-                        if next >= self.limits.slow_consumer_drop_strikes {
-                            evicted_ids.push((cid, c.profile.id, Arc::clone(&c.evict)));
                         }
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        mpsc::error::TrySendError::Closed(_) => {}
+                    },
                 }
             }
         }
@@ -295,6 +472,10 @@ impl SharedState {
             }
         }
         {
+            let mut rooms = self.udp_rooms.write().await;
+            rooms.remove(&channel_id);
+        }
+        {
             let peers = self.udp_peers.read().await;
             for p in peers.values() {
                 if p.voice_channel() == Some(channel_id) {
@@ -330,7 +511,7 @@ impl SharedState {
             format!("UID {target_user_id} kicked & banned by {actor_name}: {reason}"),
         );
         let kicked_msg = format!("Anda dikeluarkan & diblokir oleh {actor_name}: {reason}");
-        let victim_handles: Vec<(mpsc::Sender<ControlServerFrame>, Arc<ClientEvictSignal>)> = {
+        let victim_handles: Vec<(OutboundTx, Arc<ClientEvictSignal>)> = {
             let mut clients = self.clients.write().await;
             let keys: Vec<u64> = clients
                 .iter()
@@ -346,9 +527,34 @@ impl SharedState {
             handles
         };
 
-        {
+        let removed_sessions: Vec<(u64, Option<ChannelId>)> = {
             let mut peers = self.udp_peers.write().await;
-            peers.retain(|_, p| p.user_id != target_user_id);
+            let sids: Vec<u64> = peers
+                .iter()
+                .filter(|(_, p)| p.user_id == target_user_id)
+                .map(|(&sid, _)| sid)
+                .collect();
+            sids.into_iter()
+                .filter_map(|sid| {
+                    let p = peers.remove(&sid)?;
+                    let cid = p.voice_channel();
+                    p.set_voice_channel(None);
+                    Some((sid, cid))
+                })
+                .collect()
+        };
+        if !removed_sessions.is_empty() {
+            let mut rooms = self.udp_rooms.write().await;
+            for (sid, cid_opt) in removed_sessions {
+                if let Some(cid) = cid_opt
+                    && let Some(list) = rooms.get_mut(&cid)
+                {
+                    list.retain(|&id| id != sid);
+                    if list.is_empty() {
+                        rooms.remove(&cid);
+                    }
+                }
+            }
         }
 
         // Never `.await` on victim channel: a stalled victim socket must never block a moderator.

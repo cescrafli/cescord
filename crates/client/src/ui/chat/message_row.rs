@@ -379,66 +379,47 @@ pub fn render_message_row(
     }
 }
 
-#[repr(C)]
-struct NativeTm {
-    tm_sec: i32,
-    tm_min: i32,
-    tm_hour: i32,
-    tm_mday: i32,
-    tm_mon: i32,
-    tm_year: i32,
-    tm_wday: i32,
-    tm_yday: i32,
-    tm_isdst: i32,
-    #[cfg(unix)]
-    _tm_gmtoff: isize,
-    #[cfg(unix)]
-    _tm_zone: usize,
-}
-
 #[cfg(windows)]
-unsafe extern "C" {
-    fn _localtime64_s(tm: *mut NativeTm, time: *const i64) -> i32;
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn localtime_r(time: *const i64, tm: *mut NativeTm) -> *mut NativeTm;
-}
-
 fn local_calendar(unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
-    let secs = (unix_ms / 1000) as i64;
-    let mut tm = NativeTm {
-        tm_sec: 0,
-        tm_min: 0,
-        tm_hour: 0,
-        tm_mday: 0,
-        tm_mon: 0,
-        tm_year: 0,
-        tm_wday: 0,
-        tm_yday: 0,
-        tm_isdst: 0,
-        #[cfg(unix)]
-        _tm_gmtoff: 0,
-        #[cfg(unix)]
-        _tm_zone: 0,
-    };
-    #[cfg(windows)]
-    // SAFETY: Standard MSVC CRT call filling stack-allocated `NativeTm`.
-    let ok = unsafe { _localtime64_s(&mut tm, &secs) == 0 };
-    #[cfg(unix)]
-    // SAFETY: Standard POSIX `localtime_r` call filling stack-allocated `NativeTm`.
-    let ok = unsafe { !localtime_r(&secs, &mut tm).is_null() };
-    #[cfg(not(any(windows, unix)))]
-    let ok = false;
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
+    // Convert Unix epoch milliseconds to Win32 100ns FILETIME ticks (since 1601-01-01).
+    let ft_ticks = unix_ms
+        .saturating_add(11_644_473_600_000)
+        .saturating_mul(10_000);
+    let ft = FILETIME {
+        dwLowDateTime: ft_ticks as u32,
+        dwHighDateTime: (ft_ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    let mut local_st = utc_st;
+    // SAFETY: Standard Win32 kernel32 calendar APIs writing into initialized stack `SYSTEMTIME` structs.
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc_st) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) != 0
+    };
     ok.then_some((
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
+        local_st.wYear as i32,
+        local_st.wMonth as i32,
+        local_st.wDay as i32,
+        local_st.wHour as i32,
+        local_st.wMinute as i32,
     ))
+}
+
+#[cfg(not(windows))]
+fn local_calendar(_unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
+    None
 }
 
 fn format_local_hhmm(unix_ms: u64) -> String {

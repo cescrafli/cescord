@@ -11,6 +11,7 @@ pub struct ServerLimits {
     pub orphan_blob_ttl_ms: u64,
     pub preauth_timeout_secs: u64,
     pub idle_timeout_secs: u64,
+    pub max_handshake_concurrent: usize,
 }
 
 impl Default for ServerLimits {
@@ -24,6 +25,7 @@ impl Default for ServerLimits {
             orphan_blob_ttl_ms: 3_600_000,
             preauth_timeout_secs: 8,
             idle_timeout_secs: 90,
+            max_handshake_concurrent: 16,
         };
         limits.apply_env_overrides();
         limits
@@ -55,6 +57,9 @@ impl ServerLimits {
         }
         if let Some(v) = read_env_parsed::<u64>("CESCORD_IDLE_TIMEOUT_SECS") {
             self.idle_timeout_secs = v.max(15);
+        }
+        if let Some(v) = read_env_parsed::<usize>("CESCORD_MAX_HANDSHAKES") {
+            self.max_handshake_concurrent = v.max(1);
         }
     }
 }

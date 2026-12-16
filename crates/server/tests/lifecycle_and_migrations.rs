@@ -158,16 +158,44 @@ fn seed_legacy_db(path: &std::path::Path, version: Option<u32>, with_legacy_epoc
     w.commit().unwrap();
 }
 
+#[derive(Serialize)]
+struct LegacyV5ChatPayloadSer {
+    epoch: u64,
+    sender_instance_id: u64,
+    sender_seq: u64,
+    ciphertext: Vec<u8>,
+}
+
+#[derive(Serialize)]
+enum LegacyV5MessageBodySer {
+    SystemNotice(String),
+    E2ee(LegacyV5ChatPayloadSer),
+}
+
+#[derive(Serialize)]
+struct LegacyV5MessageSer {
+    id: u64,
+    channel_id: u64,
+    sender_id: u64,
+    sender_name: String,
+    sender_color: [u8; 3],
+    timestamp_unix_ms: u64,
+    edited_at_ms: Option<u64>,
+    pinned: bool,
+    payload: LegacyV5MessageBodySer,
+    reactions: Vec<ReactionCount>,
+}
+
 #[test]
-fn v2_and_v3_databases_migrate_to_v5_atomically() {
+fn v2_v3_and_v5_databases_plus_plaintext_key_migrate_to_v6_atomically() {
     let dir_v2 = TempDir::new("mig_v2");
     let v2_path = dir_v2.0.join("cescord_server_v2.redb");
     seed_legacy_db(&v2_path, None, false);
 
     let (storage_v2, _) = ServerStorage::open(&dir_v2.0, "MigratedV2".into(), 60_000)
-        .expect("v2 -> v5 migration must succeed");
-    assert!(dir_v2.0.join("cescord_server_v5.redb").exists());
-    assert!(!dir_v2.0.join("cescord_server_v5.redb.migrating").exists());
+        .expect("v2 -> v6 migration must succeed");
+    assert!(dir_v2.0.join("cescord_server_v6.redb").exists());
+    assert!(!dir_v2.0.join("cescord_server_v6.redb.migrating").exists());
 
     let msgs = storage_v2.messages().load_messages(2, None, 50).unwrap();
     assert_eq!(
@@ -186,17 +214,91 @@ fn v2_and_v3_databases_migrate_to_v5_atomically() {
     seed_legacy_db(&v3_path, Some(3), true);
 
     let (storage_v3, _) = ServerStorage::open(&dir_v3.0, "MigratedV3".into(), 60_000)
-        .expect("v3 -> v5 migration must succeed");
-    assert!(dir_v3.0.join("cescord_server_v5.redb").exists());
+        .expect("v3 -> v6 migration must succeed");
+    assert!(dir_v3.0.join("cescord_server_v6.redb").exists());
     let epochs = storage_v3.epochs().load_channel_epochs(2, 0).unwrap();
     assert!(
         epochs.is_empty(),
-        "v3 unchained epochs must reset cleanly for v5 hash-chain"
+        "v3 unchained epochs must reset cleanly for v6 hash-chain"
     );
+
+    // Verify v5 -> v6 migration preserves SystemNotice, clears legacy v5 unsigned E2EE messages,
+    // and auto-upgrades legacy 64-byte plaintext `server_identity.key` into DPAPI `CCSRVDP6`.
+    let dir_v5 = TempDir::new("mig_v5");
+    let legacy_id = cescord_crypto::identity::HybridServerIdentity::generate().unwrap();
+    let expected_fp = legacy_id.fingerprint();
+    fs::write(
+        dir_v5.0.join("server_identity.key"),
+        *legacy_id.to_seed_bytes(),
+    )
+    .unwrap();
+    let v5_path = dir_v5.0.join("cescord_server_v5.redb");
+    seed_legacy_db(&v5_path, Some(5), false);
+    {
+        let db5 = Database::open(&v5_path).unwrap();
+        let w = db5.begin_write().unwrap();
+        let mut msgs_tbl = w.open_table(MESSAGES_TABLE).unwrap();
+        let notice = LegacyV5MessageSer {
+            id: 1,
+            channel_id: 2,
+            sender_id: 0,
+            sender_name: "System".into(),
+            sender_color: [255, 200, 0],
+            timestamp_unix_ms: 1000,
+            edited_at_ms: None,
+            pinned: false,
+            payload: LegacyV5MessageBodySer::SystemNotice("Keep v5 notice".into()),
+            reactions: vec![],
+        };
+        let unsigned_v5 = LegacyV5MessageSer {
+            id: 2,
+            channel_id: 2,
+            sender_id: 1,
+            sender_name: "Alice".into(),
+            sender_color: [200, 100, 100],
+            timestamp_unix_ms: 1001,
+            edited_at_ms: None,
+            pinned: false,
+            payload: LegacyV5MessageBodySer::E2ee(LegacyV5ChatPayloadSer {
+                epoch: 1,
+                sender_instance_id: 7,
+                sender_seq: 1,
+                ciphertext: vec![1, 2, 3, 4],
+            }),
+            reactions: vec![],
+        };
+        msgs_tbl
+            .insert((2, 1), postcard::to_allocvec(&notice).unwrap().as_slice())
+            .unwrap();
+        msgs_tbl
+            .insert(
+                (2, 2),
+                postcard::to_allocvec(&unsigned_v5).unwrap().as_slice(),
+            )
+            .unwrap();
+        drop(msgs_tbl);
+        w.commit().unwrap();
+    }
+
+    let (storage_v6, upgraded_id) =
+        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v6 migration");
+    assert_eq!(upgraded_id.fingerprint(), expected_fp);
+    let key_bytes = fs::read(dir_v5.0.join("server_identity.key")).unwrap();
+    assert!(
+        key_bytes.starts_with(b"CCSRVDP6"),
+        "legacy 64B server_identity.key must upgrade atomically to DPAPI CCSRVDP6 format"
+    );
+    let v6_msgs = storage_v6.messages().load_messages(2, None, 50).unwrap();
+    assert_eq!(v6_msgs.len(), 1);
+    assert!(matches!(
+        &v6_msgs[0].payload,
+        MessageBody::SystemNotice(txt) if txt == "Keep v5 notice"
+    ));
 
     drop(storage_v2);
     drop(storage_v3);
-    let check_db = Database::open(dir_v3.0.join("cescord_server_v5.redb")).unwrap();
+    drop(storage_v6);
+    let check_db = Database::open(dir_v5.0.join("cescord_server_v6.redb")).unwrap();
     let r = check_db.begin_read().unwrap();
     let meta = r.open_table(META_TABLE).unwrap();
     let ver_bytes = meta.get("schema_version").unwrap().unwrap();
@@ -290,26 +392,20 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         reply_to: None,
         attachment: None,
     };
-    let env = seal_chat_payload(&epoch_key, alice_prof.id, 0xABCD, 1, &plain).unwrap();
+    let env = seal_chat_payload(&epoch_key, &alice, alice_prof.id, 0xABCD, 1, &plain).unwrap();
 
     let (_, msg) = storage
         .messages()
         .add_encrypted_message(2, &alice_prof, env, vec![hash_a])
         .unwrap();
 
-    // Snapshot pagination: channel 2 has 20 epochs in DB, but snapshot carries only active/referenced <= 8.
+    // Slim v6 snapshot: carries only active epoch IDs per channel without serialized epoch blobs.
     let snap = storage
         .build_snapshot_for_user(alice_prof.id, vec![alice_prof.clone()])
         .unwrap();
-    let ch2_snap_epochs: Vec<_> = snap
-        .channel_epochs
-        .iter()
-        .filter(|e| e.proposal.channel_id == 2)
-        .collect();
     assert!(
-        ch2_snap_epochs.len() <= 8,
-        "snapshot must paginate channel epochs (got {})",
-        ch2_snap_epochs.len()
+        snap.active_channel_epochs.contains(&(2, 20)),
+        "slim snapshot must advertise active epoch 20 for channel 2"
     );
     assert!(
         postcard::to_allocvec(&snap).unwrap().len() < MAX_SERVER_FRAME_LEN,

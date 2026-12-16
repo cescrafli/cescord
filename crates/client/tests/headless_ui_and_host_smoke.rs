@@ -411,13 +411,27 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         render_frames(&mut alice_app, &ctx, 1);
         if let SessionMode::Connected(ref sa) = alice_app.controller().session
             && !sa.audio_devices_loading
+            && sa.audio_devices_probed
         {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Simulate 0-soundcard VM (`inputs = []`, `outputs = []`) and verify UI never loops endlessly.
     if let SessionMode::Connected(ref mut sa) = alice_app.controller_mut().session {
         assert!(!sa.audio_devices_loading);
+        assert!(sa.audio_devices_probed);
+        let _ = sa
+            .bg_tx
+            .send(cescord_client_core::core::BgOpResult::AudioDevicesListed {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            });
+    }
+    render_frames(&mut alice_app, &ctx, 4);
+    if let SessionMode::Connected(ref mut sa) = alice_app.controller_mut().session {
+        assert!(!sa.audio_devices_loading);
+        assert!(sa.audio_devices_probed);
         sa.ui.settings_tab = Some(SettingsTab::QuantumSecurity);
     }
     render_frames(&mut alice_app, &ctx, 2);

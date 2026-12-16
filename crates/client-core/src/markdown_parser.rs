@@ -83,6 +83,20 @@ pub fn parse_markdown_spans(input: &str) -> Vec<MdSpan> {
     out
 }
 
+fn find_unescaped_str(haystack: &str, needle: &str) -> Option<usize> {
+    let mut iter = haystack.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '\\' {
+            let _ = iter.next();
+            continue;
+        }
+        if haystack[idx..].starts_with(needle) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn find_unescaped(haystack: &str, needle: char) -> Option<usize> {
     let mut iter = haystack.char_indices();
     while let Some((idx, ch)) = iter.next() {
@@ -149,7 +163,7 @@ fn parse_inline(out: &mut Vec<MdSpan>, text: &str, in_quote: bool) {
 
         // Bold: **...**
         if text[i..].starts_with("**")
-            && let Some(end_rel) = text[i + 2..].find("**")
+            && let Some(end_rel) = find_unescaped_str(&text[i + 2..], "**")
         {
             let inner = &text[i + 2..i + 2 + end_rel];
             if !inner.is_empty() {
@@ -236,6 +250,11 @@ mod tests {
 
         let esc_spans = parse_markdown_spans(r"\*bukan miring\*");
         assert!(esc_spans.iter().all(|s| s.kind == MdSpanKind::Plain));
+
+        let esc_bold = parse_markdown_spans(r"**teks \*\* tetap tebal**");
+        assert_eq!(esc_bold.len(), 1);
+        assert_eq!(esc_bold[0].kind, MdSpanKind::Bold);
+        assert_eq!(esc_bold[0].text, "teks ** tetap tebal");
     }
 
     #[test]

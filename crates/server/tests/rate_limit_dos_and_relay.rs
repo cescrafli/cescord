@@ -266,13 +266,75 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
     let carol_denied = loop {
         match rx_c.recv::<ControlServerFrame>().await.unwrap() {
             ControlServerFrame::ActionError(err) => break err,
-            ControlServerFrame::AttachmentData { .. } => {
+            ControlServerFrame::AttachmentDownloadStart { .. }
+            | ControlServerFrame::AttachmentDownloadChunk { .. } => {
                 panic!("Carol non-member must NEVER download Alice/Bob DM attachment!");
             }
             _ => continue,
         }
     };
     assert!(!carol_denied.is_empty());
+
+    // Member Alice streams full 8 MiB encrypted attachment over 64 KiB chunks.
+    let full_plain_8m = vec![0x5Au8; 8 * 1024 * 1024];
+    let (ct_8m, _, _) = encrypt_attachment_bytes(&full_plain_8m, dm_id, 2).unwrap();
+    let hash_8m = *blake3::hash(&ct_8m).as_bytes();
+    tx_a.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: dm_id,
+        transfer_id: 100,
+        filename: "big_8mib.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: ct_8m.len() as u64,
+        expected_blake3: hash_8m,
+    })
+    .await
+    .unwrap();
+    loop {
+        if let ControlServerFrame::AttachmentUploadReady { transfer_id: 100 } =
+            rx_a.recv::<ControlServerFrame>().await.unwrap()
+        {
+            break;
+        }
+    }
+    for chunk in ct_8m.chunks(cescord_proto::ATTACHMENT_CHUNK_SIZE) {
+        tx_a.send(&ControlClientFrame::UploadAttachmentChunk {
+            transfer_id: 100,
+            data: chunk.to_vec(),
+        })
+        .await
+        .unwrap();
+    }
+    loop {
+        if let ControlServerFrame::AttachmentUploaded {
+            transfer_id: 100, ..
+        } = rx_a.recv::<ControlServerFrame>().await.unwrap()
+        {
+            break;
+        }
+    }
+    tx_b.send(&ControlClientFrame::DownloadAttachment { hash: hash_8m })
+        .await
+        .unwrap();
+    let mut got_dl = Vec::new();
+    let mut started = false;
+    loop {
+        match rx_b.recv::<ControlServerFrame>().await.unwrap() {
+            ControlServerFrame::AttachmentDownloadStart { hash, total_bytes }
+                if hash == hash_8m =>
+            {
+                assert_eq!(total_bytes as usize, ct_8m.len());
+                started = true;
+            }
+            ControlServerFrame::AttachmentDownloadChunk { hash, mut data } if hash == hash_8m => {
+                assert!(started);
+                assert!(data.len() <= cescord_proto::ATTACHMENT_DOWNLOAD_CHUNK_SIZE);
+                got_dl.append(&mut data);
+            }
+            ControlServerFrame::AttachmentDownloadEnd { hash } if hash == hash_8m => break,
+            _ => continue,
+        }
+    }
+    assert_eq!(got_dl, ct_8m);
 
     // 3. UDP Voice Relay + Directional C2S/S2C Anti-Reflection:
     tx_a.send(&ControlClientFrame::JoinVoice { channel_id: 5 })
@@ -333,6 +395,7 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
             sender_instance_id: 0x1234,
             seq: 7,
             ciphertext: vec![1, 2, 3, 4],
+            ed25519_sig: vec![0xAAu8; cescord_proto::ED25519_SIG_LEN],
         }),
         MAX_UDP_PACKET_LEN,
     )
@@ -446,8 +509,31 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
         other => panic!("banned user must be denied password re-login, got {other:?}"),
     }
 
-    // Hansip unbans `bandel_duck` -> password login succeeds again!
+    // Wrong identity key with valid password returns same generic error (no password oracle).
+    let wrong_id = HybridUserIdentity::generate().unwrap();
+    match try_password_login(addr, &wrong_id, "owner_duck").await {
+        ControlServerFrame::AuthError(msg) => {
+            assert_eq!(msg, "Username, password, atau bukti identitas salah.");
+        }
+        other => panic!("wrong key must return generic auth error, got {other:?}"),
+    }
+
+    // Hansip attempting UnbanUser MUST be denied (Owner-only).
     tx_mod
+        .send(&ControlClientFrame::UnbanUser {
+            user_id: bad_user.id,
+        })
+        .await
+        .unwrap();
+    loop {
+        if let ControlServerFrame::ActionError(err) = rx_mod.recv().await.unwrap() {
+            assert!(err.contains("Ketua Tongkrongan"));
+            break;
+        }
+    }
+
+    // Owner unbans `bandel_duck` -> password login succeeds again!
+    tx_owner
         .send(&ControlClientFrame::UnbanUser {
             user_id: bad_user.id,
         })

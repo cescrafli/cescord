@@ -1,13 +1,14 @@
 use crate::control::{ClientHello, ControlClientFrame, ControlServerFrame, ServerHello};
 use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys};
 use crate::limits::{
-    ATTACHMENT_CHUNK_SIZE, ED25519_SIG_LEN, MAX_ADPCM_FRAME_BYTES, MAX_ATTACHMENT_BYTES,
-    MAX_AUDIO_SAMPLE_RATE, MAX_AUTH_FRAME_LEN, MAX_BLOBS_PER_MESSAGE, MAX_CIPHERTEXT_MSG_LEN,
-    MAX_DISPLAY_NAME_LEN, MAX_MEMBERS_PER_EPOCH, MAX_NAME_LEN, MAX_PASSWORD_LEN, MAX_PQC_KEY_LEN,
-    MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN, MAX_REASON_LEN, MAX_SERVER_FRAME_LEN,
-    MAX_STATUS_LINE_LEN, MAX_TOPIC_LEN, MAX_UDP_PACKET_LEN, MAX_USERNAME_LEN, MAX_WRAPPED_KEY_LEN,
-    MIN_AUDIO_SAMPLE_RATE,
+    ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ED25519_SIG_LEN, MAX_ADPCM_FRAME_BYTES,
+    MAX_ATTACHMENT_BYTES, MAX_AUDIO_SAMPLE_RATE, MAX_AUTH_FRAME_LEN, MAX_BLOBS_PER_MESSAGE,
+    MAX_CIPHERTEXT_MSG_LEN, MAX_DISPLAY_NAME_LEN, MAX_MEMBERS_PER_EPOCH, MAX_NAME_LEN,
+    MAX_PASSWORD_LEN, MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN, MAX_REASON_LEN,
+    MAX_SERVER_FRAME_LEN, MAX_STATUS_LINE_LEN, MAX_TOPIC_LEN, MAX_UDP_PACKET_LEN, MAX_USERNAME_LEN,
+    MAX_WRAPPED_KEY_LEN, MIN_AUDIO_SAMPLE_RATE,
 };
+use crate::text::{EncryptedChatPayload, MessageBody};
 use crate::voice::{UdpVoiceWire, VoicePayloadKind};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -139,6 +140,18 @@ fn check_char_bound(s: &str, max_chars: usize, field: &str) -> Result<(), String
     Ok(())
 }
 
+pub fn validate_chat_payload(env: &EncryptedChatPayload) -> Result<(), String> {
+    if env.ciphertext.is_empty()
+        || env.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN
+        || env.ed25519_sig.len() != ED25519_SIG_LEN
+        || env.mldsa65_sig.is_empty()
+        || env.mldsa65_sig.len() > MAX_PQC_SIG_LEN
+    {
+        return Err("Ciphertext atau tanda tangan pengirim pesan tidak valid.".into());
+    }
+    Ok(())
+}
+
 pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
     let frame: ControlClientFrame = decode_bounded(bytes, MAX_AUTH_FRAME_LEN)?;
     match &frame {
@@ -150,8 +163,8 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             auth_proof,
             ..
         } => {
-            check_char_bound(username.trim(), MAX_USERNAME_LEN, "username")?;
-            check_char_bound(display_name.trim(), MAX_DISPLAY_NAME_LEN, "display_name")?;
+            check_char_bound(username, MAX_USERNAME_LEN, "username")?;
+            check_char_bound(display_name, MAX_DISPLAY_NAME_LEN, "display_name")?;
             if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
                 return Err("Panjang password tidak valid (1..=128 byte).".into());
             }
@@ -163,7 +176,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             password,
             auth_proof,
         } => {
-            check_char_bound(username.trim(), MAX_USERNAME_LEN, "username")?;
+            check_char_bound(username, MAX_USERNAME_LEN, "username")?;
             if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
                 return Err("Panjang password tidak valid (1..=128 byte).".into());
             }
@@ -177,22 +190,17 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             blob_hashes,
             ..
         } => {
-            if envelope.ciphertext.is_empty()
-                || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN
-                || blob_hashes.len() > MAX_BLOBS_PER_MESSAGE
-            {
-                return Err("Payload atau daftar blob pesan tidak valid.".into());
+            validate_chat_payload(envelope)?;
+            if blob_hashes.len() > MAX_BLOBS_PER_MESSAGE {
+                return Err("Daftar blob pesan melebihi batas.".into());
             }
         }
         ControlClientFrame::EditMessage { envelope, .. } => {
-            if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN
-            {
-                return Err("Ukuran ciphertext pesan tidak valid.".into());
-            }
+            validate_chat_payload(envelope)?;
         }
         ControlClientFrame::CreateGuild { name, motto } => {
-            check_char_bound(name.trim(), MAX_NAME_LEN, "guild.name")?;
-            check_char_bound(motto.trim(), MAX_TOPIC_LEN, "guild.motto")?;
+            check_char_bound(name, MAX_NAME_LEN, "guild.name")?;
+            check_char_bound(motto, MAX_TOPIC_LEN, "guild.motto")?;
         }
         ControlClientFrame::CreateChannel {
             category,
@@ -200,9 +208,9 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             topic,
             ..
         } => {
-            check_char_bound(category.trim(), MAX_NAME_LEN, "channel.category")?;
-            check_char_bound(name.trim(), MAX_NAME_LEN, "channel.name")?;
-            check_char_bound(topic.trim(), MAX_TOPIC_LEN, "channel.topic")?;
+            check_char_bound(category, MAX_NAME_LEN, "channel.category")?;
+            check_char_bound(name, MAX_NAME_LEN, "channel.name")?;
+            check_char_bound(topic, MAX_TOPIC_LEN, "channel.topic")?;
         }
         ControlClientFrame::KickUser { reason, .. } => {
             check_char_bound(reason, MAX_REASON_LEN, "kick.reason")?;
@@ -240,11 +248,13 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
     let frame: ControlServerFrame = decode_bounded(bytes, MAX_SERVER_FRAME_LEN)?;
     match &frame {
         ControlServerFrame::AuthOk { snapshot, .. } => {
-            for ep in &snapshot.channel_epochs {
-                validate_epoch_proposal(&ep.proposal)?;
-            }
             for b in &snapshot.peer_bundles {
                 validate_public_keys(&b.keys)?;
+            }
+            for m in &snapshot.recent_messages {
+                if let MessageBody::E2ee(ref env) = m.payload {
+                    validate_chat_payload(env)?;
+                }
             }
         }
         ControlServerFrame::PeerBundleUpdated(b) => validate_public_keys(&b.keys)?,
@@ -252,30 +262,43 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
         | ControlServerFrame::EpochCollision {
             active_epoch: ep, ..
         } => validate_epoch_proposal(&ep.proposal)?,
-        ControlServerFrame::ChannelEpochs { epochs, .. }
-        | ControlServerFrame::DmOpened { epochs, .. }
-        | ControlServerFrame::OlderMessages { epochs, .. } => {
+        ControlServerFrame::ChannelEpochs { epochs, .. } => {
             for ep in epochs {
                 validate_epoch_proposal(&ep.proposal)?;
             }
         }
-        ControlServerFrame::MessageAdded(msg) => {
-            if let crate::text::MessageBody::E2ee(ref env) = msg.payload
-                && (env.ciphertext.is_empty() || env.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN)
-            {
-                return Err("Ciphertext pesan server melebihi batas.".into());
+        ControlServerFrame::DmOpened {
+            epochs, messages, ..
+        }
+        | ControlServerFrame::OlderMessages {
+            epochs, messages, ..
+        } => {
+            for ep in epochs {
+                validate_epoch_proposal(&ep.proposal)?;
+            }
+            for m in messages {
+                if let MessageBody::E2ee(ref env) = m.payload {
+                    validate_chat_payload(env)?;
+                }
             }
         }
-        ControlServerFrame::MessageEdited { envelope, .. }
-            if envelope.ciphertext.is_empty()
-                || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN =>
-        {
-            return Err("Ciphertext edit server melebihi batas.".into());
+        ControlServerFrame::MessageAdded(msg) => {
+            if let MessageBody::E2ee(ref env) = msg.payload {
+                validate_chat_payload(env)?;
+            }
         }
-        ControlServerFrame::AttachmentData { bytes, .. }
-            if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES + 64 =>
+        ControlServerFrame::MessageEdited { envelope, .. } => {
+            validate_chat_payload(envelope)?;
+        }
+        ControlServerFrame::AttachmentDownloadStart { total_bytes, .. }
+            if *total_bytes == 0 || *total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 =>
         {
-            return Err("Payload lampiran server melebihi batas 8 MiB.".into());
+            return Err("Ukuran unduhan lampiran server melebihi batas 8 MiB.".into());
+        }
+        ControlServerFrame::AttachmentDownloadChunk { data, .. }
+            if data.is_empty() || data.len() > ATTACHMENT_DOWNLOAD_CHUNK_SIZE =>
+        {
+            return Err("Ukuran chunk unduhan lampiran tidak valid.".into());
         }
         _ => {}
     }
@@ -285,9 +308,11 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
 pub fn decode_voice_wire(bytes: &[u8]) -> Result<UdpVoiceWire, String> {
     let wire: UdpVoiceWire = decode_bounded(bytes, MAX_UDP_PACKET_LEN)?;
     if let UdpVoiceWire::E2eeFrame(ref pkt) = wire
-        && (pkt.ciphertext.is_empty() || pkt.ciphertext.len() > MAX_UDP_PACKET_LEN)
+        && (pkt.ciphertext.is_empty()
+            || pkt.ciphertext.len() > MAX_UDP_PACKET_LEN
+            || pkt.ed25519_sig.len() != ED25519_SIG_LEN)
     {
-        return Err("Ukuran payload suara E2EE tidak valid.".into());
+        return Err("Ukuran atau tanda tangan paket suara E2EE tidak valid.".into());
     }
     Ok(wire)
 }

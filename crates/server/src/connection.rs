@@ -1,6 +1,9 @@
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::{HandshakeRateLimiter, TokenBucket};
-use crate::rooms::{ClientEvictSignal, ConnectedClient, SharedState, UdpPeerState, role_rank};
+use crate::rooms::{
+    ClientEvictSignal, ConnectedClient, OutboundTx, QueuedFrame, SharedState, UdpPeerState,
+    role_rank,
+};
 use crate::text_plane::{PendingUpload, handle_text_plane_frame};
 use cescord_crypto::auth::random_bytes;
 use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
@@ -14,7 +17,7 @@ use cescord_proto::{
     Role,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -77,8 +80,16 @@ pub async fn run_tcp_accept_loop(
     }
 }
 
+struct ByteReleaseGuard<'a>(&'a AtomicUsize, usize);
+
+impl Drop for ByteReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+
 async fn fail_auth_and_flush(
-    out_tx: mpsc::Sender<ControlServerFrame>,
+    out_tx: OutboundTx,
     writer_task: tokio::task::JoinHandle<()>,
     msg: String,
 ) -> Result<(), String> {
@@ -100,16 +111,32 @@ async fn handle_tcp_client(
     let (mut raw_read, mut raw_write) = stream.into_split();
     let preauth_dur = Duration::from_secs(state.limits.preauth_timeout_secs);
 
-    let client_hello = tokio::time::timeout(preauth_dur, read_client_hello(&mut raw_read))
-        .await
-        .map_err(|_| "Timeout handshake Hybrid PQC.".to_string())??;
+    let client_hello = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() {
+                return Ok(());
+            }
+            return Ok(());
+        }
+        res = tokio::time::timeout(preauth_dur, read_client_hello(&mut raw_read)) => {
+            res.map_err(|_| "Timeout handshake Hybrid PQC.".to_string())??
+        }
+    };
 
+    let hs_permit = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(()),
+        res = tokio::time::timeout(preauth_dur, Arc::clone(&state.handshake_semaphore).acquire_owned()) => {
+            res.map_err(|_| "Antrean handshake server sibuk.".to_string())?
+                .map_err(|_| "Server sedang shutdown.".to_string())?
+        }
+    };
     let st_hs = Arc::clone(&state);
     let (server_hello, keys) = tokio::task::spawn_blocking(move || {
         server_respond_handshake(&st_hs.identity, &client_hello)
     })
     .await
     .map_err(|e| format!("Handshake worker error: {e}"))??;
+    drop(hs_permit);
 
     let transcript_hash = keys.transcript_hash;
     tokio::time::timeout(
@@ -134,13 +161,19 @@ async fn handle_tcp_client(
         MAX_SERVER_FRAME_LEN,
     );
 
-    let (out_tx, mut out_rx) = mpsc::channel::<ControlServerFrame>(256);
+    let evict = ClientEvictSignal::new();
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let (raw_out_tx, mut out_rx) = mpsc::channel::<QueuedFrame>(256);
+    let out_tx = OutboundTx::new(raw_out_tx, Arc::clone(&queued_bytes), Arc::clone(&evict));
+    let writer_queued = Arc::clone(&queued_bytes);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            let is_rekey = matches!(frame, ControlServerFrame::RekeyAck);
-            let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
+        while let Some(item) = out_rx.recv().await {
+            let _release = ByteReleaseGuard(&writer_queued, item.reserved_bytes);
+            let is_rekey = matches!(item.frame, ControlServerFrame::RekeyAck);
+            let is_kicked = matches!(item.frame, ControlServerFrame::Kicked(_));
             let write_failed =
-                match tokio::time::timeout(Duration::from_secs(10), tcp_tx.send(&frame)).await {
+                match tokio::time::timeout(Duration::from_secs(10), tcp_tx.send(&item.frame)).await
+                {
                     Ok(Ok(())) => false,
                     Ok(Err(_)) | Err(_) => true,
                 };
@@ -278,7 +311,6 @@ async fn handle_tcp_client(
     };
 
     let udp_session_id = u64::from_le_bytes(random_bytes::<8>()?);
-    let evict = ClientEvictSignal::new();
     let udp_peer = UdpPeerState::new(
         user_profile.id,
         UdpVoiceReceiver::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S),
@@ -539,10 +571,10 @@ async fn handle_tcp_client(
                     .await;
             }
             ControlClientFrame::UnbanUser { user_id } => {
-                if !user_profile.role.can_moderate_messages() {
+                if user_profile.role != Role::KetuaTongkrongan {
                     let _ = out_tx
                         .send(ControlServerFrame::ActionError(
-                            "Hanya Moderator/Owner yang boleh membuka blokir pengguna.".into(),
+                            "Hanya Ketua Tongkrongan yang boleh membuka blokir pengguna.".into(),
                         ))
                         .await;
                     continue;
@@ -668,7 +700,9 @@ async fn handle_tcp_client(
                 if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
                     c.profile.voice_channel = Some(channel_id);
                 }
-                udp_peer.set_voice_channel(Some(channel_id));
+                state
+                    .set_peer_voice_channel(udp_session_id, &udp_peer, Some(channel_id))
+                    .await;
                 state.broadcast_presence_delta(user_profile.id).await;
             }
             ControlClientFrame::LeaveVoice => {
@@ -676,7 +710,9 @@ async fn handle_tcp_client(
                 if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
                     c.profile.voice_channel = None;
                 }
-                udp_peer.set_voice_channel(None);
+                state
+                    .set_peer_voice_channel(udp_session_id, &udp_peer, None)
+                    .await;
                 state.broadcast_presence_delta(user_profile.id).await;
             }
             ControlClientFrame::SetVoiceFlags { muted, deafened } => {
@@ -703,7 +739,7 @@ async fn handle_tcp_client(
     }
 
     state.clients.write().await.remove(&conn_id);
-    state.udp_peers.write().await.remove(&udp_session_id);
+    state.remove_udp_peer(udp_session_id).await;
     state.broadcast_presence_delta(user_profile.id).await;
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;

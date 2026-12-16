@@ -209,6 +209,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         "non-DM user cannot propose DM epoch"
     );
 
+    // Non-member Carol cannot propose DM epoch.
     let (_, alice_leaks_to_carol) = create_epoch_proposal(
         &alice,
         alice_p.id,
@@ -228,5 +229,36 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
             .propose_epoch_cas(alice_leaks_to_carol)
             .is_err(),
         "DM proposal wrapping keys for non-member Carol must be rejected"
+    );
+
+    // Hansip cannot exclude KetuaTongkrongan when rushing Genesis Epoch 1 on a guild channel.
+    let mut mod_storage_setup = TempDir::new("hansip_genesis");
+    let (s2, _) = ServerStorage::open(&mod_storage_setup.0, "GenesisGuard".into(), 60_000).unwrap();
+    let _owner = reg_test_user(&s2, "owner", &alice);
+    let hansip = reg_test_user(&s2, "hansip", &bob);
+    s2.users()
+        .set_user_role(hansip.id, cescord_proto::Role::Hansip)
+        .unwrap();
+    let (_, hansip_lockout) = create_epoch_proposal(
+        &bob,
+        hansip.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[(hansip.id, bob.public_keys())],
+    )
+    .unwrap();
+    assert!(
+        s2.epochs().propose_epoch_cas(hansip_lockout).is_err(),
+        "Hansip must not exclude KetuaTongkrongan on Genesis Epoch 1"
+    );
+    drop(s2);
+    let _ = &mut mod_storage_setup;
+
+    // Hansip cannot delete Owner messages or SystemNotice (`sender_id == 0`).
+    assert!(
+        storage.messages().delete_message(1, 1, &bob_p).is_err(),
+        "Non-owner cannot delete SystemNotice"
     );
 }

@@ -1,6 +1,6 @@
 use crate::store::keystore::{protect_secret_in, unprotect_secret_in};
 use crate::store::migrations::{
-    CLIENT_SESSION_TABLE, EPOCH_HASHES_TABLE, TRUSTED_PEERS_TABLE, TRUSTED_SERVERS_TABLE,
+    CLIENT_SESSION_TABLE, EPOCH_CHAIN_V6_TABLE, TRUSTED_PEERS_TABLE, TRUSTED_SERVERS_TABLE,
     USER_VAULT_TABLE, VERIFIED_SAFETY_TABLE, ensure_client_migrated,
 };
 use cescord_crypto::auth::{
@@ -41,9 +41,10 @@ pub fn fp_scope_key(server_fp: &[u8; 32]) -> String {
 impl TofuTrustStore {
     pub fn open(client_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(client_dir).map_err(|e| format!("Gagal buat dir client: {e}"))?;
-        let v5_path = client_dir.join("client_trust_v5.redb");
-        if !v5_path.exists() {
+        let v6_path = client_dir.join("client_trust_v6.redb");
+        if !v6_path.exists() {
             let legacy_source = [
+                client_dir.join("client_trust_v5.redb"),
                 client_dir.join("client_trust_v4.redb"),
                 client_dir.join("client_trust_v3.redb"),
                 client_dir.join("trusted_servers_v2.redb"),
@@ -51,17 +52,17 @@ impl TofuTrustStore {
             .into_iter()
             .find(|p| p.exists());
             if let Some(src) = legacy_source {
-                let staging = client_dir.join("client_trust_v5.redb.migrating");
+                let staging = client_dir.join("client_trust_v6.redb.migrating");
                 let _ = fs::remove_file(&staging);
                 fs::copy(&src, &staging)
-                    .map_err(|e| format!("Gagal salin store client lama ke v5: {e}"))?;
+                    .map_err(|e| format!("Gagal salin store client lama ke v6: {e}"))?;
                 let mig_res = (|| -> Result<(), String> {
                     let db = Database::create(&staging)
-                        .map_err(|e| format!("Gagal buka staging TOFU v5: {e}"))?;
+                        .map_err(|e| format!("Gagal buka staging TOFU v6: {e}"))?;
                     ensure_client_migrated(&db)?;
                     drop(db);
-                    fs::rename(&staging, &v5_path)
-                        .map_err(|e| format!("Gagal finalisasi TOFU v5: {e}"))?;
+                    fs::rename(&staging, &v6_path)
+                        .map_err(|e| format!("Gagal finalisasi TOFU v6: {e}"))?;
                     Ok(())
                 })();
                 if let Err(err) = mig_res {
@@ -70,7 +71,7 @@ impl TofuTrustStore {
                 }
             }
         }
-        let db = Database::create(&v5_path).map_err(|e| format!("Gagal buka TOFU store: {e}"))?;
+        let db = Database::create(&v6_path).map_err(|e| format!("Gagal buka TOFU store: {e}"))?;
         ensure_client_migrated(&db)?;
         Ok(Self {
             db,
@@ -199,44 +200,62 @@ impl TofuTrustStore {
         Ok(verified)
     }
 
-    /// Persists confirmed epoch hash chain checkpoints across restarts so server restart equivocation is detected.
-    pub fn save_epoch_hash(
+    /// Persists confirmed bidirectional `(prev_epoch_hash || this_hash)` epoch links per `fp:<hex>` scope.
+    pub fn save_epoch_chain(
         &self,
         server_scope: &str,
         channel_id: ChannelId,
         epoch_id: EpochId,
-        proposal_hash: &[u8; 32],
+        prev_hash: &[u8; 32],
+        this_hash: &[u8; 32],
     ) -> Result<(), String> {
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(prev_hash);
+        combined[32..].copy_from_slice(this_hash);
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut tbl = write_txn
-                .open_table(EPOCH_HASHES_TABLE)
+                .open_table(EPOCH_CHAIN_V6_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert((server_scope, channel_id, epoch_id), proposal_hash)
+            tbl.insert((server_scope, channel_id, epoch_id), &combined)
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn load_epoch_hashes(
+    #[allow(clippy::type_complexity)]
+    pub fn load_epoch_chains(
         &self,
         server_scope: &str,
-    ) -> Result<HashMap<(ChannelId, EpochId), [u8; 32]>, String> {
+    ) -> Result<
+        (
+            HashMap<(ChannelId, EpochId), [u8; 32]>,
+            HashMap<(ChannelId, EpochId), [u8; 32]>,
+        ),
+        String,
+    > {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let tbl = read_txn
-            .open_table(EPOCH_HASHES_TABLE)
+            .open_table(EPOCH_CHAIN_V6_TABLE)
             .map_err(|e| e.to_string())?;
         let range = tbl
             .range((server_scope, 0, 0)..=(server_scope, u64::MAX, u64::MAX))
             .map_err(|e| e.to_string())?;
-        let mut map = HashMap::new();
+        let mut hashes = HashMap::new();
+        let mut prev_hashes = HashMap::new();
         for entry in range {
             let (k, v) = entry.map_err(|e| e.to_string())?;
             let (_, cid, ep) = k.value();
-            map.insert((cid, ep), *v.value());
+            let raw = v.value();
+            let mut prev = [0u8; 32];
+            let mut cur = [0u8; 32];
+            prev.copy_from_slice(&raw[..32]);
+            cur.copy_from_slice(&raw[32..]);
+            prev_hashes.insert((cid, ep), prev);
+            hashes.insert((cid, ep), cur);
         }
-        Ok(map)
+        Ok((hashes, prev_hashes))
     }
 
     /// Saves a password-encrypted `HybridUserIdentity` vault under both address and server fingerprint scope

@@ -9,12 +9,14 @@ const MAX_TEXTURE_CACHE: usize = 48;
 const MAX_MARKDOWN_CACHE: usize = 512;
 const MAX_HEIGHT_CACHE: usize = 2048;
 
+pub type RowHeightKey = (MessageId, Option<u64>, u32, bool, bool, u8, bool);
+
 #[derive(Default)]
 pub struct UiCaches {
     images: HashMap<[u8; 32], egui::TextureHandle>,
     image_order: VecDeque<[u8; 32]>,
     markdown_jobs: HashMap<u64, Arc<LayoutJob>>,
-    pub row_heights: HashMap<(MessageId, Option<u64>, u32, bool), f32>,
+    pub row_heights: HashMap<RowHeightKey, f32>,
 }
 
 impl UiCaches {
@@ -64,18 +66,10 @@ impl UiCaches {
         ((available_width.max(100.0)) / 16.0).round() as u32
     }
 
-    pub fn record_row_height(
-        &mut self,
-        id: MessageId,
-        edited_at: Option<u64>,
-        width_bucket: u32,
-        has_img: bool,
-        height: f32,
-    ) {
+    pub fn record_row_height(&mut self, key: RowHeightKey, height: f32) {
         if self.row_heights.len() >= MAX_HEIGHT_CACHE {
             self.row_heights.clear();
         }
-        self.row_heights
-            .insert((id, edited_at, width_bucket, has_img), height);
+        self.row_heights.insert(key, height);
     }
 }

@@ -6,7 +6,7 @@ use cescord_proto::{AttachmentMeta, ChannelId, ChannelInfo, MAX_ATTACHMENT_BYTES
 use redb::{Database, ReadableDatabase, ReadableTable};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -124,59 +124,95 @@ impl<'a> BlobsRepo<'a> {
         Ok((rec, bytes))
     }
 
+    fn check_blob_acl_for_user(
+        &self,
+        hash: &[u8; 32],
+        user_id: UserId,
+    ) -> Result<StoredBlobRecord, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let tbl = read_txn
+            .open_table(ATTACHMENTS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let raw = tbl
+            .get(hash)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Lampiran tidak ditemukan.".to_string())?;
+        let rec: StoredBlobRecord = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+
+        let bch = read_txn
+            .open_table(BLOB_CHANNELS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let channels = read_txn
+            .open_table(CHANNELS_TABLE)
+            .map_err(|e| e.to_string())?;
+
+        let mut candidate_cids = Vec::new();
+        for entry in bch
+            .range((hash, 0)..=(hash, u64::MAX))
+            .map_err(|e| e.to_string())?
+        {
+            let (k, _) = entry.map_err(|e| e.to_string())?;
+            candidate_cids.push(k.value().1);
+        }
+        if candidate_cids.is_empty() {
+            candidate_cids.push(rec.channel_id);
+        }
+
+        let mut permitted = false;
+        for cid in candidate_cids {
+            if let Some(ch_raw) = channels.get(cid).map_err(|e| e.to_string())?
+                && let Ok(ch) = postcard::from_bytes::<ChannelInfo>(ch_raw.value())
+                && ch.allows_user(user_id)
+            {
+                permitted = true;
+                break;
+            }
+        }
+        if !permitted {
+            return Err("Tidak diizinkan mengunduh lampiran dari channel ini.".into());
+        }
+        Ok(rec)
+    }
+
+    /// Checks multi-channel ACLs, verifies BLAKE3 digest in 64 KiB streaming reads,
+    /// and returns an open rewound file handle without buffering 8 MiB in heap.
+    pub fn open_verified_blob_for_user(
+        &self,
+        hash: &[u8; 32],
+        user_id: UserId,
+    ) -> Result<(AttachmentMeta, fs::File), String> {
+        let rec = self.check_blob_acl_for_user(hash, user_id)?;
+        let disk_path = self
+            .attachments_dir
+            .join(format!("{}.bin", hex_blake3(hash)));
+        let mut f =
+            fs::File::open(&disk_path).map_err(|e| format!("Gagal buka blob lampiran: {e}"))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("Gagal baca blob lampiran: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if *hasher.finalize().as_bytes() != *hash {
+            return Err("Integritas blob lampiran di disk rusak.".into());
+        }
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Gagal rewind blob lampiran: {e}"))?;
+        Ok((rec.meta, f))
+    }
+
     /// Checks multi-channel ACLs BEFORE reading up to 8 MiB from disk.
     pub fn load_blob_for_user(
         &self,
         hash: &[u8; 32],
         user_id: UserId,
     ) -> Result<(AttachmentMeta, Vec<u8>), String> {
-        let rec = {
-            let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-            let tbl = read_txn
-                .open_table(ATTACHMENTS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let raw = tbl
-                .get(hash)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Lampiran tidak ditemukan.".to_string())?;
-            let rec: StoredBlobRecord =
-                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
-
-            let bch = read_txn
-                .open_table(BLOB_CHANNELS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let channels = read_txn
-                .open_table(CHANNELS_TABLE)
-                .map_err(|e| e.to_string())?;
-
-            let mut candidate_cids = Vec::new();
-            for entry in bch
-                .range((hash, 0)..=(hash, u64::MAX))
-                .map_err(|e| e.to_string())?
-            {
-                let (k, _) = entry.map_err(|e| e.to_string())?;
-                candidate_cids.push(k.value().1);
-            }
-            if candidate_cids.is_empty() {
-                candidate_cids.push(rec.channel_id);
-            }
-
-            let mut permitted = false;
-            for cid in candidate_cids {
-                if let Some(ch_raw) = channels.get(cid).map_err(|e| e.to_string())?
-                    && let Ok(ch) = postcard::from_bytes::<ChannelInfo>(ch_raw.value())
-                    && ch.allows_user(user_id)
-                {
-                    permitted = true;
-                    break;
-                }
-            }
-            if !permitted {
-                return Err("Tidak diizinkan mengunduh lampiran dari channel ini.".into());
-            }
-            rec
-        };
-
+        let rec = self.check_blob_acl_for_user(hash, user_id)?;
         let bytes = self.read_and_verify_disk_blob(hash)?;
         Ok((rec.meta, bytes))
     }

@@ -2,12 +2,11 @@ use crate::storage::schema::{
     ATTACHMENTS_TABLE, BANNED_USERS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE,
     CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE,
     MESSAGES_TABLE, META_TABLE, MSG_BLOBS_TABLE, SCHEMA_VERSION_CURRENT, SESSIONS_TABLE,
-    StoredBlobRecord, USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, encode_row, now_unix_ms,
+    USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, encode_row, now_unix_ms,
 };
 use cescord_proto::{
-    AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage,
-    EncryptedChatPayload, EpochId, GuildInfo, MessageBody, MessageId, ReactionCount, ReactionKind,
-    UserId,
+    AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EpochId, GuildInfo,
+    MessageBody, MessageId, ReactionCount, ReactionKind, UserId,
 };
 use redb::{Database, ReadableTable, ReadableTableMetadata, WriteTransaction};
 use serde::Deserialize;
@@ -28,6 +27,7 @@ struct LegacyV2Message {
     reactions: Vec<ReactionCount>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct LegacyV4ChatPayload {
     epoch: EpochId,
@@ -35,12 +35,14 @@ struct LegacyV4ChatPayload {
     ciphertext: Vec<u8>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 enum LegacyV4MessageBody {
     SystemNotice(String),
     E2ee(LegacyV4ChatPayload),
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct LegacyV4Message {
     id: MessageId,
@@ -55,7 +57,38 @@ struct LegacyV4Message {
     reactions: Vec<ReactionCount>,
 }
 
-/// Runs transactional `redb` schema setup and automatic `v2/v3/v4 -> v5` migrations, then seeds defaults.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct LegacyV5ChatPayload {
+    epoch: EpochId,
+    sender_instance_id: u64,
+    sender_seq: u64,
+    ciphertext: Vec<u8>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+enum LegacyV5MessageBody {
+    SystemNotice(String),
+    E2ee(LegacyV5ChatPayload),
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct LegacyV5Message {
+    id: MessageId,
+    channel_id: ChannelId,
+    sender_id: UserId,
+    sender_name: String,
+    sender_color: [u8; 3],
+    timestamp_unix_ms: u64,
+    edited_at_ms: Option<u64>,
+    pinned: bool,
+    payload: LegacyV5MessageBody,
+    reactions: Vec<ReactionCount>,
+}
+
+/// Runs transactional `redb` schema setup and automatic `v2..=v5 -> v6` migrations, then seeds defaults.
 pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(), String> {
     let write_txn = db.begin_write().map_err(|e| e.to_string())?;
     let mut needs_seed = false;
@@ -143,10 +176,10 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
                 .map_err(|e| e.to_string())?;
                 needs_seed = true;
             }
-            None | Some(2) | Some(3) | Some(4) => {
+            None | Some(2) | Some(3) | Some(4) | Some(5) => {
                 let from_ver = stored_version.unwrap_or(2);
                 drop(meta);
-                migrate_to_v5(&write_txn, from_ver)?;
+                migrate_to_v6(&write_txn, from_ver)?;
                 let mut meta2 = write_txn
                     .open_table(META_TABLE)
                     .map_err(|e| e.to_string())?;
@@ -174,55 +207,134 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
     Ok(())
 }
 
-fn migrate_to_v5(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), String> {
-    if from_ver <= 2 {
-        let mut msgs = write_txn
-            .open_table(MESSAGES_TABLE)
-            .map_err(|e| e.to_string())?;
-        let rows: Vec<((u64, u64), Vec<u8>)> = msgs
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|res| res.ok().map(|(k, v)| (k.value(), v.value().to_vec())))
-            .collect();
-        for (key, raw) in rows {
-            if let Ok(old) = postcard::from_bytes::<LegacyV2Message>(&raw)
-                && old.sender_id == 0
-            {
-                let upgraded = EncryptedChatMessage {
-                    id: old.id,
-                    channel_id: old.channel_id,
-                    sender_id: 0,
-                    sender_name: old.sender_name,
-                    sender_color: old.sender_color,
-                    timestamp_unix_ms: old.timestamp_unix_ms,
-                    edited_at_ms: old.edited_at_ms,
-                    pinned: old.pinned,
-                    payload: MessageBody::SystemNotice(old.body),
-                    reactions: old.reactions,
-                };
-                let bytes = encode_row(&upgraded)?;
-                msgs.insert(key, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-            } else {
-                msgs.remove(key).map_err(|e| e.to_string())?;
-            }
+fn clear_table<K: redb::Key + 'static>(
+    write_txn: &WriteTransaction,
+    def: redb::TableDefinition<K, &[u8]>,
+) -> Result<(), String>
+where
+    for<'a> K::SelfType<'a>: Ord,
+{
+    let mut tbl = write_txn.open_table(def).map_err(|e| e.to_string())?;
+    let keys: Vec<Vec<u8>> = tbl
+        .iter()
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| {
+            r.ok()
+                .map(|(k, _)| K::as_bytes(&k.value()).as_ref().to_vec())
+        })
+        .collect();
+    for raw_k in keys {
+        let k = K::from_bytes(&raw_k);
+        let _ = tbl.remove(k);
+    }
+    Ok(())
+}
+
+fn migrate_to_v6(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), String> {
+    // Preserve accounts, roles, bans, sessions, guilds, channels, and SystemNotice rows across v2..=v5 -> v6.
+    // Pre-v6 E2EE messages/epochs lack v6 per-message sender signatures & KDFs and are reset cleanly.
+    let mut msgs = write_txn
+        .open_table(MESSAGES_TABLE)
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<((u64, u64), Vec<u8>)> = msgs
+        .iter()
+        .map_err(|e| e.to_string())?
+        .filter_map(|res| res.ok().map(|(k, v)| (k.value(), v.value().to_vec())))
+        .collect();
+
+    for (key, raw) in rows {
+        let kept_notice = if from_ver <= 2 {
+            postcard::from_bytes::<LegacyV2Message>(&raw)
+                .ok()
+                .filter(|m| m.sender_id == 0)
+                .map(|m| {
+                    (
+                        m.id,
+                        m.channel_id,
+                        m.sender_id,
+                        m.sender_name,
+                        m.sender_color,
+                        m.timestamp_unix_ms,
+                        m.edited_at_ms,
+                        m.pinned,
+                        m.body,
+                        m.reactions,
+                    )
+                })
+        } else if from_ver <= 4 {
+            postcard::from_bytes::<LegacyV4Message>(&raw)
+                .ok()
+                .and_then(|m| match m.payload {
+                    LegacyV4MessageBody::SystemNotice(txt) => Some((
+                        m.id,
+                        m.channel_id,
+                        m.sender_id,
+                        m.sender_name,
+                        m.sender_color,
+                        m.timestamp_unix_ms,
+                        m.edited_at_ms,
+                        m.pinned,
+                        txt,
+                        m.reactions,
+                    )),
+                    LegacyV4MessageBody::E2ee(_) => None,
+                })
+        } else {
+            postcard::from_bytes::<LegacyV5Message>(&raw)
+                .ok()
+                .and_then(|m| match m.payload {
+                    LegacyV5MessageBody::SystemNotice(txt) => Some((
+                        m.id,
+                        m.channel_id,
+                        m.sender_id,
+                        m.sender_name,
+                        m.sender_color,
+                        m.timestamp_unix_ms,
+                        m.edited_at_ms,
+                        m.pinned,
+                        txt,
+                        m.reactions,
+                    )),
+                    LegacyV5MessageBody::E2ee(_) => None,
+                })
+        };
+
+        if let Some((
+            id,
+            channel_id,
+            sender_id,
+            sender_name,
+            sender_color,
+            timestamp_unix_ms,
+            edited_at_ms,
+            pinned,
+            text,
+            reactions,
+        )) = kept_notice
+        {
+            let upgraded = EncryptedChatMessage {
+                id,
+                channel_id,
+                sender_id,
+                sender_name,
+                sender_color,
+                timestamp_unix_ms,
+                edited_at_ms,
+                pinned,
+                payload: MessageBody::SystemNotice(text),
+                reactions,
+            };
+            let bytes = encode_row(&upgraded)?;
+            msgs.insert(key, bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+        } else {
+            msgs.remove(key).map_err(|e| e.to_string())?;
         }
     }
+    drop(msgs);
 
-    if from_ver == 3 {
-        // Legacy v3 GroupEpochProposal lacked `prev_epoch_hash`; reset unchained epochs
-        // and purge undecryptable v3 ciphertexts while keeping SystemNotice rows intact.
-        let mut ep_tbl = write_txn
-            .open_table(CHANNEL_EPOCHS_TABLE)
-            .map_err(|e| e.to_string())?;
-        let ep_keys: Vec<(u64, u64)> = ep_tbl
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok().map(|(k, _)| k.value()))
-            .collect();
-        for k in ep_keys {
-            ep_tbl.remove(k).map_err(|e| e.to_string())?;
-        }
+    clear_table(write_txn, CHANNEL_EPOCHS_TABLE)?;
+    {
         let mut active_tbl = write_txn
             .open_table(CHANNEL_ACTIVE_EPOCH_TABLE)
             .map_err(|e| e.to_string())?;
@@ -234,128 +346,36 @@ fn migrate_to_v5(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
         for k in a_keys {
             active_tbl.remove(k).map_err(|e| e.to_string())?;
         }
-
-        let mut msgs = write_txn
-            .open_table(MESSAGES_TABLE)
-            .map_err(|e| e.to_string())?;
-        let rows: Vec<((u64, u64), Vec<u8>)> = msgs
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|res| res.ok().map(|(k, v)| (k.value(), v.value().to_vec())))
-            .collect();
-        for (key, raw) in rows {
-            if let Ok(m) = postcard::from_bytes::<LegacyV4Message>(&raw)
-                && let LegacyV4MessageBody::SystemNotice(text) = m.payload
-            {
-                let upgraded = EncryptedChatMessage {
-                    id: m.id,
-                    channel_id: m.channel_id,
-                    sender_id: m.sender_id,
-                    sender_name: m.sender_name,
-                    sender_color: m.sender_color,
-                    timestamp_unix_ms: m.timestamp_unix_ms,
-                    edited_at_ms: m.edited_at_ms,
-                    pinned: m.pinned,
-                    payload: MessageBody::SystemNotice(text),
-                    reactions: m.reactions,
-                };
-                let bytes = encode_row(&upgraded)?;
-                msgs.insert(key, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-            } else {
-                msgs.remove(key).map_err(|e| e.to_string())?;
-            }
-        }
     }
-
-    if from_ver == 4 {
-        let mut msgs = write_txn
-            .open_table(MESSAGES_TABLE)
-            .map_err(|e| e.to_string())?;
-        let rows: Vec<((u64, u64), Vec<u8>)> = msgs
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|res| res.ok().map(|(k, v)| (k.value(), v.value().to_vec())))
-            .collect();
-        for (key, raw) in rows {
-            if let Ok(m) = postcard::from_bytes::<LegacyV4Message>(&raw) {
-                let payload = match m.payload {
-                    LegacyV4MessageBody::SystemNotice(s) => MessageBody::SystemNotice(s),
-                    LegacyV4MessageBody::E2ee(p) => MessageBody::E2ee(EncryptedChatPayload {
-                        epoch: p.epoch,
-                        sender_instance_id: 0,
-                        sender_seq: p.sender_seq,
-                        ciphertext: p.ciphertext,
-                    }),
-                };
-                let upgraded = EncryptedChatMessage {
-                    id: m.id,
-                    channel_id: m.channel_id,
-                    sender_id: m.sender_id,
-                    sender_name: m.sender_name,
-                    sender_color: m.sender_color,
-                    timestamp_unix_ms: m.timestamp_unix_ms,
-                    edited_at_ms: m.edited_at_ms,
-                    pinned: m.pinned,
-                    payload,
-                    reactions: m.reactions,
-                };
-                let bytes = encode_row(&upgraded)?;
-                msgs.insert(key, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-
-    // Backfill secondary blob ACL & reference index tables for v2..=v4 upgrades.
-    let att_rows: Vec<([u8; 32], StoredBlobRecord)> = {
-        let att_tbl = write_txn
-            .open_table(ATTACHMENTS_TABLE)
-            .map_err(|e| e.to_string())?;
-        att_tbl
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| {
-                let (k, v) = e.ok()?;
-                let rec: StoredBlobRecord = postcard::from_bytes(v.value()).ok()?;
-                Some((*k.value(), rec))
-            })
-            .collect()
-    };
+    clear_table(write_txn, MSG_BLOBS_TABLE)?;
+    clear_table(write_txn, ATTACHMENTS_TABLE)?;
     {
         let mut bch = write_txn
             .open_table(BLOB_CHANNELS_TABLE)
             .map_err(|e| e.to_string())?;
-        for (hash, rec) in att_rows {
-            bch.insert((&hash, rec.channel_id), rec.created_unix_ms)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    type MsgBlobRow = ((u64, u64), Vec<[u8; 32]>);
-    let msg_blob_rows: Vec<MsgBlobRow> = {
-        let mb_tbl = write_txn
-            .open_table(MSG_BLOBS_TABLE)
-            .map_err(|e| e.to_string())?;
-        mb_tbl
+        let bch_keys: Vec<([u8; 32], u64)> = bch
             .iter()
             .map_err(|e| e.to_string())?
-            .filter_map(|e| {
-                let (k, v) = e.ok()?;
-                let hashes: Vec<[u8; 32]> = postcard::from_bytes(v.value()).ok()?;
-                Some((k.value(), hashes))
-            })
-            .collect()
-    };
+            .filter_map(|r| r.ok().map(|(k, _)| (*k.value().0, k.value().1)))
+            .collect();
+        for (h, cid) in bch_keys {
+            let _ = bch.remove((&h, cid));
+        }
+    }
     {
         let mut brefs = write_txn
             .open_table(BLOB_REFS_TABLE)
             .map_err(|e| e.to_string())?;
-        for ((cid, mid), hashes) in msg_blob_rows {
-            for h in hashes {
-                brefs
-                    .insert((&h, cid, mid), ())
-                    .map_err(|e| e.to_string())?;
-            }
+        let ref_keys: Vec<([u8; 32], u64, u64)> = brefs
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| {
+                r.ok()
+                    .map(|(k, _)| (*k.value().0, k.value().1, k.value().2))
+            })
+            .collect();
+        for (h, cid, mid) in ref_keys {
+            let _ = brefs.remove((&h, cid, mid));
         }
     }
 
@@ -436,7 +456,7 @@ fn seed_default_workspace(write_txn: &WriteTransaction) -> Result<(), String> {
         edited_at_ms: None,
         pinned: true,
         payload: MessageBody::SystemNotice(
-            "**Selamat datang di CesCord (True E2EE v5)!** Setiap pesan, file terikat channel, dan suara dienkripsi **end-to-end** dengan `ChannelEpochKey` berantai hash anti-equivocation (`X25519 + ML-KEM-768` & `Ed25519 + ML-DSA-65`)."
+            "**Selamat datang di CesCord (True E2EE v6)!** Setiap pesan, file terikat channel, dan suara dienkripsi **end-to-end** sekaligus ditandatangani per pengirim di atas `ChannelEpochKey` berantai hash anti-equivocation (`X25519 + ML-KEM-768` & `Ed25519 + ML-DSA-65`)."
                 .into(),
         ),
         reactions: vec![ReactionCount {

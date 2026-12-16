@@ -51,12 +51,11 @@ impl SpscRing {
             let head = self.head.0.load(Ordering::Relaxed);
             let tail = self.tail.0.load(Ordering::Acquire);
             let target = self.clear_target.load(Ordering::Acquire);
-            let new_head = if target.wrapping_sub(head) <= tail.wrapping_sub(head) {
-                target
-            } else {
-                tail
-            };
-            self.head.0.store(new_head, Ordering::Release);
+            let unread = tail.wrapping_sub(head);
+            let after_target = tail.wrapping_sub(target);
+            if after_target < unread {
+                self.head.0.store(target, Ordering::Release);
+            }
         }
     }
 
@@ -153,5 +152,23 @@ mod tests {
         ring.push_one(1.23);
         assert_eq!(ring.pop_one(), Some(1.23));
         assert_eq!(ring.pop_one(), None);
+
+        // If consumer already drained past `clear_target` before noticing `clear_requested`,
+        // samples pushed AFTER `request_clear()` must NEVER be discarded by wrapping arithmetic.
+        let r2 = SpscRing::with_capacity(64);
+        assert!(r2.push_one(0.11));
+        assert!(r2.push_one(0.22));
+        // Emulate request_clear snapshot at tail == 2, then producer pushes 0.33 and 0.44
+        r2.request_clear();
+        assert!(r2.push_one(0.33));
+        assert!(r2.push_one(0.44));
+        // Clear removes only pre-clear [0.11, 0.22]; 0.33 & 0.44 stay intact.
+        assert_eq!(r2.pop_one(), Some(0.33));
+        assert_eq!(r2.pop_one(), Some(0.44));
+        // Now simulate delayed flag check after reading past snapshot:
+        assert!(r2.push_one(0.55));
+        r2.request_clear();
+        assert!(r2.push_one(0.66));
+        assert_eq!(r2.pop_one(), Some(0.66));
     }
 }

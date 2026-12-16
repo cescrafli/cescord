@@ -3,6 +3,9 @@ name = "cescord-client"
 version.workspace = true
 edition.workspace = true
 
+[features]
+smoke-test = []
+
 [[bin]]
 name = "cescord"
 path = "src/main.rs"

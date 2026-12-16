@@ -111,19 +111,25 @@ pub async fn run_udp_relay(
 
                 targets.clear();
                 {
-                    let peers = state.udp_peers.read().await;
-                    for (&other_sess, other_peer) in peers.iter() {
-                        if other_sess == sess_id
-                            || other_peer.deafened.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            continue;
-                        }
-                        if other_peer.voice_channel() != Some(sender_channel) {
-                            continue;
-                        }
-                        let dest = other_peer.peer_addr.read().ok().and_then(|g| *g);
-                        if let Some(d) = dest {
-                            targets.push((other_sess, d, Arc::clone(other_peer)));
+                    let rooms = state.udp_rooms.read().await;
+                    if let Some(member_sessions) = rooms.get(&sender_channel) {
+                        let peers = state.udp_peers.read().await;
+                        for &other_sess in member_sessions {
+                            if other_sess == sess_id {
+                                continue;
+                            }
+                            let Some(other_peer) = peers.get(&other_sess) else {
+                                continue;
+                            };
+                            if other_peer.deafened.load(std::sync::atomic::Ordering::Relaxed)
+                                || other_peer.voice_channel() != Some(sender_channel)
+                            {
+                                continue;
+                            }
+                            let dest = other_peer.peer_addr.read().ok().and_then(|g| *g);
+                            if let Some(d) = dest {
+                                targets.push((other_sess, d, Arc::clone(other_peer)));
+                            }
                         }
                     }
                 }

@@ -10,8 +10,9 @@ use cescord_crypto::e2ee_voice::{
     UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee, seal_voice_e2ee,
 };
 use cescord_crypto::group_keys::{
-    ChannelEpochKey, ChannelKeyring, ReplayWindow, create_epoch_proposal, group_proposal_hash,
-    open_epoch_proposal, verify_epoch_proposal_signature,
+    ChannelEpochKey, ChannelKeyring, ReplayMap, ReplayWindow, check_replay_map, commit_replay_map,
+    create_epoch_proposal, group_proposal_hash, open_epoch_proposal,
+    verify_epoch_proposal_signature,
 };
 use cescord_crypto::identity::{
     HybridServerIdentity, HybridUserIdentity, compute_safety_number, user_bundle_fingerprint,
@@ -189,16 +190,27 @@ fn bit_flip_overflow_and_duplicate_recipient_in_e2ee_envelopes_fail() {
             file_nonce: fnonce,
         }),
     };
-    let payload = seal_chat_payload(&clean_key, 1, 1001, 0, &plain).unwrap();
+    let payload = seal_chat_payload(&clean_key, &alice, 1, 1001, 0, &plain).unwrap();
+    // 128-byte bucket padding invariant: wire ciphertext len = 128 * k + 16 AEAD tag
+    assert_eq!((payload.ciphertext.len() - 16) % 128, 0);
+
     for i in 0..payload.ciphertext.len() {
         let mut flipped = payload.clone();
         flipped.ciphertext[i] ^= 0x01;
-        assert!(open_chat_payload_stateless(&bob_key, 1, &flipped).is_err());
+        assert!(open_chat_payload_stateless(&bob_key, &alice_pk, 1, &flipped).is_err());
     }
-    assert!(open_chat_payload_stateless(&bob_key, 2, &payload).is_err());
+    assert!(open_chat_payload_stateless(&bob_key, &alice_pk, 2, &payload).is_err());
+
+    // Malicious group member Bob holds valid `bob_key`, tries to impersonate Alice (`sender_id = 1`)!
+    let forged_by_bob = seal_chat_payload(&bob_key, &bob, 1, 5555, 0, &plain).unwrap();
+    assert!(
+        open_chat_payload_stateless(&clean_key, &alice_pk, 1, &forged_by_bob).is_err(),
+        "group member Bob MUST NOT be able to impersonate Alice"
+    );
 
     let vpkt = seal_voice_e2ee(
         &clean_key,
+        &alice,
         1,
         2002,
         0,
@@ -209,12 +221,25 @@ fn bit_flip_overflow_and_duplicate_recipient_in_e2ee_envelopes_fail() {
         let mut flipped = vpkt.clone();
         flipped.ciphertext[i] ^= 0x02;
         let mut guard = ReplayWindow::default();
-        assert!(open_voice_e2ee(&bob_key, &flipped, &mut guard).is_err());
+        assert!(open_voice_e2ee(&bob_key, &alice_pk.ed25519_vk, &flipped, &mut guard).is_err());
     }
+    let forged_voice = seal_voice_e2ee(
+        &bob_key,
+        &bob,
+        1,
+        9999,
+        0,
+        &VoicePayloadKind::Soundboard(SoundEffect::LaserKuantum),
+    )
+    .unwrap();
+    let mut guard = ReplayWindow::default();
+    assert!(open_voice_e2ee(&clean_key, &alice_pk.ed25519_vk, &forged_voice, &mut guard).is_err());
 }
 
 #[test]
 fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_reflection() {
+    let alice = HybridUserIdentity::generate().unwrap();
+    let alice_pk = alice.public_keys();
     let key = ChannelEpochKey::from_raw(5, 1, [0x42u8; 32]);
     let mut bob_ring = ChannelKeyring::default();
 
@@ -224,6 +249,7 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
 
     let m1 = seal_chat_payload(
         &key,
+        &alice,
         1,
         inst1,
         0,
@@ -236,6 +262,7 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
     .unwrap();
     let m2 = seal_chat_payload(
         &key,
+        &alice,
         1,
         inst2,
         0,
@@ -249,16 +276,32 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
     // Same plaintext & same seq=0, MUST produce distinct ciphertexts (zero nonce+key reuse)!
     assert_ne!(m1.ciphertext, m2.ciphertext);
 
-    let g1 = bob_ring.live_text_replay_mut(5, 1, 1, m1.sender_instance_id);
+    assert!(bob_ring.check_text_replay(5, 1, 1, m1.sender_instance_id, m1.sender_seq));
     assert_eq!(
-        open_chat_payload_live(&key, 1, &m1, g1).unwrap().body,
+        open_chat_payload_stateless(&key, &alice_pk, 1, &m1)
+            .unwrap()
+            .body,
         "sesi pertama"
     );
-    let g2 = bob_ring.live_text_replay_mut(5, 1, 1, m2.sender_instance_id);
+    bob_ring.commit_text_replay(5, 1, 1, m1.sender_instance_id, m1.sender_seq);
+    assert!(!bob_ring.check_text_replay(5, 1, 1, m1.sender_instance_id, m1.sender_seq));
+
+    assert!(bob_ring.check_text_replay(5, 1, 1, m2.sender_instance_id, m2.sender_seq));
     assert_eq!(
-        open_chat_payload_live(&key, 1, &m2, g2).unwrap().body,
+        open_chat_payload_stateless(&key, &alice_pk, 1, &m2)
+            .unwrap()
+            .body,
         "sesi pertama"
     );
+    bob_ring.commit_text_replay(5, 1, 1, m2.sender_instance_id, m2.sender_seq);
+
+    // Bounded instance map check: commit 6 instances -> capped at MAX_INSTANCES_PER_SENDER_EPOCH (4)
+    let mut rmap = ReplayMap::default();
+    for inst in 1..=6u64 {
+        assert!(check_replay_map(&rmap, 5, 1, 1, inst, inst));
+        commit_replay_map(&mut rmap, 5, 1, 1, inst, inst);
+    }
+    assert_eq!(rmap.len(), 4);
 
     // Bidirectional UDP separation & reflection defense
     let srv = HybridServerIdentity::generate().unwrap();
@@ -295,15 +338,18 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
     let mut stx = DirectionalStreamState::new(ck.c2s_tcp_cipher, ck.rekey_chain_key, "c2s");
     let mut srx = DirectionalStreamState::new(sk.c2s_tcp_cipher, sk.rekey_chain_key, "c2s");
     let ct = stx.seal_bytes(b"ping").unwrap();
-    assert_eq!(srx.open_bytes(&ct).unwrap(), b"ping");
+    assert_eq!(&*srx.open_bytes(&ct).unwrap(), b"ping");
 }
 
 #[test]
 fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
+    let alice = HybridUserIdentity::generate().unwrap();
+    let alice_pk = alice.public_keys();
     let key = ChannelEpochKey::from_raw(5, 1, [0x42u8; 32]);
     let mut text_guard = ReplayWindow::default();
     let msg0 = seal_chat_payload(
         &key,
+        &alice,
         1,
         10,
         0,
@@ -314,12 +360,13 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
         },
     )
     .unwrap();
-    assert!(open_chat_payload_live(&key, 1, &msg0, &mut text_guard).is_ok());
-    assert!(open_chat_payload_live(&key, 1, &msg0, &mut text_guard).is_err());
+    assert!(open_chat_payload_live(&key, &alice_pk, 1, &msg0, &mut text_guard).is_ok());
+    assert!(open_chat_payload_live(&key, &alice_pk, 1, &msg0, &mut text_guard).is_err());
 
     let mut voice_guard = ReplayWindow::default();
     let mut forged = seal_voice_e2ee(
         &key,
+        &alice,
         1,
         20,
         9999,
@@ -327,18 +374,19 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
     )
     .unwrap();
     forged.ciphertext[0] ^= 0xAA;
-    assert!(open_voice_e2ee(&key, &forged, &mut voice_guard).is_err());
+    assert!(open_voice_e2ee(&key, &alice_pk.ed25519_vk, &forged, &mut voice_guard).is_err());
 
     let legit0 = seal_voice_e2ee(
         &key,
+        &alice,
         1,
         20,
         0,
         &VoicePayloadKind::Soundboard(SoundEffect::Boing),
     )
     .unwrap();
-    assert!(open_voice_e2ee(&key, &legit0, &mut voice_guard).is_ok());
-    assert!(open_voice_e2ee(&key, &legit0, &mut voice_guard).is_err());
+    assert!(open_voice_e2ee(&key, &alice_pk.ed25519_vk, &legit0, &mut voice_guard).is_ok());
+    assert!(open_voice_e2ee(&key, &alice_pk.ed25519_vk, &legit0, &mut voice_guard).is_err());
 }
 
 #[test]
@@ -364,6 +412,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
 
     let msg_ep1 = seal_chat_payload(
         &k1_alice,
+        &alice,
         1,
         101,
         0,
@@ -375,7 +424,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     assert_eq!(
-        open_chat_payload_stateless(&k1_eve, 1, &msg_ep1)
+        open_chat_payload_stateless(&k1_eve, &alice_pk, 1, &msg_ep1)
             .unwrap()
             .body,
         "sebelum eve di-kick"
@@ -402,6 +451,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
 
     let msg_ep2 = seal_chat_payload(
         &k2_alice,
+        &alice,
         1,
         101,
         0,
@@ -413,15 +463,16 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     assert_eq!(
-        open_chat_payload_stateless(&k2_bob, 1, &msg_ep2)
+        open_chat_payload_stateless(&k2_bob, &alice_pk, 1, &msg_ep2)
             .unwrap()
             .body,
         "rahasia pasca kick eve"
     );
-    assert!(open_chat_payload_stateless(&k1_eve, 1, &msg_ep2).is_err());
+    assert!(open_chat_payload_stateless(&k1_eve, &alice_pk, 1, &msg_ep2).is_err());
 
     let voice_ep2 = seal_voice_e2ee(
         &k2_alice,
+        &alice,
         1,
         101,
         0,
@@ -429,8 +480,8 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     let mut wg = ReplayWindow::default();
-    assert!(open_voice_e2ee(&k1_eve, &voice_ep2, &mut wg).is_err());
-    assert!(open_voice_e2ee(&k2_bob, &voice_ep2, &mut wg).is_ok());
+    assert!(open_voice_e2ee(&k1_eve, &alice_pk.ed25519_vk, &voice_ep2, &mut wg).is_err());
+    assert!(open_voice_e2ee(&k2_bob, &alice_pk.ed25519_vk, &voice_ep2, &mut wg).is_ok());
 }
 
 #[test]
@@ -510,11 +561,11 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
             let _ = open_epoch_proposal(&user_id, 1, &prop, &pub_keys);
         }
         if let Ok(chat_env) = postcard::from_bytes::<EncryptedChatPayload>(&data) {
-            let _ = open_chat_payload_stateless(&epoch_key, 1, &chat_env);
+            let _ = open_chat_payload_stateless(&epoch_key, &pub_keys, 1, &chat_env);
         }
         if let Ok(voice_pkt) = postcard::from_bytes::<VoiceE2eePacket>(&data) {
             let mut rw = ReplayWindow::default();
-            let _ = open_voice_e2ee(&epoch_key, &voice_pkt, &mut rw);
+            let _ = open_voice_e2ee(&epoch_key, &pub_keys.ed25519_vk, &voice_pkt, &mut rw);
         }
         if let Ok(vault) = postcard::from_bytes::<EncryptedIdentityVault>(&data) {
             let _ = open_vault_with_raw_key(&vault, &[0x22u8; 32]);

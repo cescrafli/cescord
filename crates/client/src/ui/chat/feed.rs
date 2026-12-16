@@ -98,11 +98,17 @@ pub fn render_message_feed(
                     .is_some_and(|a| caches.get_image(&a.meta.hash).is_some());
                 let is_editing_this = sess.ui.editing_message == Some((ch_id, msg.id));
 
+                let row_key = (
+                    msg.id,
+                    msg.edited_at_ms,
+                    width_bucket,
+                    has_img,
+                    is_grouped,
+                    msg.reactions.len().min(255) as u8,
+                    msg.locked_notice.is_some(),
+                );
                 let rel_y = ui.cursor().top() - content_top;
-                let cached_h = caches
-                    .row_heights
-                    .get(&(msg.id, msg.edited_at_ms, width_bucket, has_img))
-                    .copied();
+                let cached_h = caches.row_heights.get(&row_key).copied();
                 let is_offscreen = !is_editing_this
                     && cached_h.is_some_and(|h| {
                         rel_y + h < viewport.min.y - VIEWPORT_MARGIN_PX
@@ -136,13 +142,7 @@ pub fn render_message_feed(
                     .rect
                     .height()
                     .max(20.0);
-                caches.record_row_height(
-                    msg.id,
-                    msg.edited_at_ms,
-                    width_bucket,
-                    has_img,
-                    row_height,
-                );
+                caches.record_row_height(row_key, row_height);
             }
             ui.add_space(12.0);
         });

@@ -1,14 +1,15 @@
 use blake3::Hasher;
 use cescord_proto::PublicIdentityKeys;
 use ed25519_dalek::{
-    Signature as EdSignature, Signer as _, SigningKey as EdSigningKey, Verifier as _,
+    Signature as EdSignature, Signer as _, SigningKey as EdSigningKey,
     VerifyingKey as EdVerifyingKey,
 };
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Keypair as _, MlDsa65, Signature as PqSignature,
-    SigningKey as PqSigningKey, VerifyingKey as PqVerifyingKey,
+    SigningKey as PqSigningKey, VerifyingKey as PqVerifyingKey, signature::Verifier as _,
 };
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed, kem::KeyExport};
+use std::sync::Arc;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -81,6 +82,7 @@ pub fn compute_safety_number(fp_a: &[u8; 32], fp_b: &[u8; 32]) -> String {
 }
 
 /// Long-term hybrid server identity combining Classical Ed25519 + NIST FIPS 204 ML-DSA-65.
+/// Expanded `ML-DSA-65` signing matrices are cached once at initialization so handshakes avoid seed expansion DoS.
 #[derive(ZeroizeOnDrop)]
 pub struct HybridServerIdentity {
     ed_seed: [u8; 32],
@@ -91,20 +93,20 @@ pub struct HybridServerIdentity {
     cached_pq_vk: Vec<u8>,
     #[zeroize(skip)]
     cached_fp: [u8; 32],
+    #[zeroize(skip)]
+    cached_ed_sk: EdSigningKey,
+    #[zeroize(skip)]
+    cached_pq_sk: Box<PqSigningKey<MlDsa65>>,
 }
 
 impl HybridServerIdentity {
     fn from_seeds(ed_seed: [u8; 32], pq_seed: [u8; 32]) -> Self {
-        let cached_ed_vk = EdSigningKey::from_bytes(&ed_seed)
-            .verifying_key()
-            .to_bytes();
+        let cached_ed_sk = EdSigningKey::from_bytes(&ed_seed);
+        let cached_ed_vk = cached_ed_sk.verifying_key().to_bytes();
         let pq_s =
             ml_dsa::Seed::try_from(pq_seed.as_slice()).expect("32-byte ML-DSA seed always fits");
-        let cached_pq_vk = PqSigningKey::<MlDsa65>::from_seed(&pq_s)
-            .verifying_key()
-            .encode()
-            .as_slice()
-            .to_vec();
+        let pq_sk = PqSigningKey::<MlDsa65>::from_seed(&pq_s);
+        let cached_pq_vk = pq_sk.verifying_key().encode().as_slice().to_vec();
         let cached_fp = composite_identity_fingerprint(&cached_ed_vk, &cached_pq_vk);
         Self {
             ed_seed,
@@ -112,6 +114,8 @@ impl HybridServerIdentity {
             cached_ed_vk,
             cached_pq_vk,
             cached_fp,
+            cached_ed_sk,
+            cached_pq_sk: Box::new(pq_sk),
         }
     }
 
@@ -140,14 +144,12 @@ impl HybridServerIdentity {
         out
     }
 
-    pub fn ed25519_signing_key(&self) -> EdSigningKey {
-        EdSigningKey::from_bytes(&self.ed_seed)
+    pub fn ed25519_signing_key(&self) -> &EdSigningKey {
+        &self.cached_ed_sk
     }
 
-    pub fn mldsa65_signing_key(&self) -> PqSigningKey<MlDsa65> {
-        let seed = ml_dsa::Seed::try_from(self.pq_seed.as_slice())
-            .expect("32-byte ML-DSA seed always fits");
-        PqSigningKey::<MlDsa65>::from_seed(&seed)
+    pub fn mldsa65_signing_key(&self) -> &PqSigningKey<MlDsa65> {
+        &self.cached_pq_sk
     }
 
     pub fn cached_ed25519_vk(&self) -> [u8; 32] {
@@ -174,6 +176,12 @@ pub struct HybridUserIdentity {
     cached_pub: CachedPubKeys,
     #[zeroize(skip)]
     cached_fp: [u8; 32],
+    #[zeroize(skip)]
+    cached_ed_sk: Arc<EdSigningKey>,
+    #[zeroize(skip)]
+    cached_pq_sk: Arc<PqSigningKey<MlDsa65>>,
+    #[zeroize(skip)]
+    cached_mlkem_dk: Arc<DecapsulationKey<MlKem768>>,
 }
 
 #[derive(Clone)]
@@ -194,22 +202,15 @@ impl HybridUserIdentity {
         x25519_seed: [u8; 32],
         mlkem_seed: [u8; 64],
     ) -> Self {
-        let ed_vk = EdSigningKey::from_bytes(&ed_seed)
-            .verifying_key()
-            .to_bytes();
+        let ed_sk = EdSigningKey::from_bytes(&ed_seed);
+        let ed_vk = ed_sk.verifying_key().to_bytes();
         let pq_s = ml_dsa::Seed::try_from(pq_seed.as_slice()).expect("32-byte seed fits");
-        let pq_vk = PqSigningKey::<MlDsa65>::from_seed(&pq_s)
-            .verifying_key()
-            .encode()
-            .as_slice()
-            .to_vec();
+        let pq_sk = PqSigningKey::<MlDsa65>::from_seed(&pq_s);
+        let pq_vk = pq_sk.verifying_key().encode().as_slice().to_vec();
         let x25519_pk = X25519PublicKey::from(&X25519StaticSecret::from(x25519_seed)).to_bytes();
         let mlkem_s = MlKemSeed::try_from(mlkem_seed.as_slice()).expect("64-byte seed fits");
-        let mlkem768_ek = DecapsulationKey::<MlKem768>::from_seed(mlkem_s)
-            .encapsulation_key()
-            .to_bytes()
-            .as_slice()
-            .to_vec();
+        let mlkem_dk = DecapsulationKey::<MlKem768>::from_seed(mlkem_s);
+        let mlkem768_ek = mlkem_dk.encapsulation_key().to_bytes().as_slice().to_vec();
 
         let pub_keys = PublicIdentityKeys {
             ed25519_vk: ed_vk,
@@ -225,6 +226,9 @@ impl HybridUserIdentity {
             mlkem_seed,
             cached_pub: CachedPubKeys(pub_keys),
             cached_fp,
+            cached_ed_sk: Arc::new(ed_sk),
+            cached_pq_sk: Arc::new(pq_sk),
+            cached_mlkem_dk: Arc::new(mlkem_dk),
         }
     }
 
@@ -265,10 +269,8 @@ impl HybridUserIdentity {
         X25519StaticSecret::from(self.x25519_seed)
     }
 
-    pub fn mlkem_decapsulation_key(&self) -> DecapsulationKey<MlKem768> {
-        let seed = MlKemSeed::try_from(self.mlkem_seed.as_slice())
-            .expect("64-byte ML-KEM seed always fits");
-        DecapsulationKey::<MlKem768>::from_seed(seed)
+    pub fn mlkem_decapsulation_key(&self) -> &DecapsulationKey<MlKem768> {
+        &self.cached_mlkem_dk
     }
 
     pub fn public_keys(&self) -> PublicIdentityKeys {
@@ -279,15 +281,14 @@ impl HybridUserIdentity {
         self.cached_fp
     }
 
-    /// Dual-signs a message using Classical Ed25519 AND Post-Quantum ML-DSA-65.
+    pub fn sign_ed25519(&self, message: &[u8]) -> Vec<u8> {
+        self.cached_ed_sk.sign(message).to_bytes().to_vec()
+    }
+
+    /// Dual-signs a message using Classical Ed25519 AND Post-Quantum ML-DSA-65 without re-expanding seeds.
     pub fn sign_hybrid(&self, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let ed_sk = EdSigningKey::from_bytes(&self.ed_seed);
-        let ed_sig = ed_sk.sign(message).to_bytes().to_vec();
-
-        let pq_seed = ml_dsa::Seed::try_from(self.pq_seed.as_slice()).unwrap();
-        let pq_sk = PqSigningKey::<MlDsa65>::from_seed(&pq_seed);
-        let pq_sig = pq_sk.sign(message).encode().as_slice().to_vec();
-
+        let ed_sig = self.cached_ed_sk.sign(message).to_bytes().to_vec();
+        let pq_sig = self.cached_pq_sk.sign(message).encode().as_slice().to_vec();
         (ed_sig, pq_sig)
     }
 }
@@ -310,20 +311,29 @@ pub fn validate_public_identity_keys(keys: &PublicIdentityKeys) -> Result<(), St
     Ok(())
 }
 
-/// Strictly verifies BOTH Classical Ed25519 and Post-Quantum ML-DSA-65 signatures.
+/// Strictly verifies a non-malleable Ed25519 signature (`verify_strict`) for latency-sensitive paths.
+pub fn verify_user_ed25519_signature(
+    ed25519_vk: &[u8; 32],
+    message: &[u8],
+    ed25519_sig: &[u8],
+) -> Result<(), String> {
+    let ed_vk = EdVerifyingKey::from_bytes(ed25519_vk)
+        .map_err(|_| "Kunci publik Ed25519 tidak valid.".to_string())?;
+    let ed_sig = EdSignature::from_slice(ed25519_sig)
+        .map_err(|_| "Format tanda tangan Ed25519 tidak valid.".to_string())?;
+    ed_vk
+        .verify_strict(message, &ed_sig)
+        .map_err(|_| "Verifikasi tanda tangan klasik Ed25519 GAGAL.".to_string())
+}
+
+/// Strictly verifies BOTH Classical Ed25519 (`verify_strict`) and Post-Quantum ML-DSA-65 signatures.
 pub fn verify_user_hybrid_signature(
     keys: &PublicIdentityKeys,
     message: &[u8],
     ed25519_sig: &[u8],
     mldsa65_sig: &[u8],
 ) -> Result<(), String> {
-    let ed_vk = EdVerifyingKey::from_bytes(&keys.ed25519_vk)
-        .map_err(|_| "Kunci publik Ed25519 tidak valid.".to_string())?;
-    let ed_sig = EdSignature::from_slice(ed25519_sig)
-        .map_err(|_| "Format tanda tangan Ed25519 tidak valid.".to_string())?;
-    ed_vk
-        .verify(message, &ed_sig)
-        .map_err(|_| "Verifikasi tanda tangan klasik Ed25519 GAGAL.".to_string())?;
+    verify_user_ed25519_signature(&keys.ed25519_vk, message, ed25519_sig)?;
 
     let pq_vk_arr = EncodedVerifyingKey::<MlDsa65>::try_from(keys.mldsa65_vk.as_slice())
         .map_err(|_| "Panjang kunci publik ML-DSA-65 tidak valid.".to_string())?;
@@ -334,7 +344,5 @@ pub fn verify_user_hybrid_signature(
         .ok_or_else(|| "Format tanda tangan ML-DSA-65 rusak.".to_string())?;
     pq_vk
         .verify(message, &pq_sig)
-        .map_err(|_| "Verifikasi tanda tangan Post-Quantum ML-DSA-65 GAGAL.".to_string())?;
-
-    Ok(())
+        .map_err(|_| "Verifikasi tanda tangan Post-Quantum ML-DSA-65 GAGAL.".to_string())
 }

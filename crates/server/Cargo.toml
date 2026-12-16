@@ -17,3 +17,4 @@ postcard.workspace = true
 redb.workspace = true
 blake3.workspace = true
 zeroize.workspace = true
+windows-sys.workspace = true

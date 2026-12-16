@@ -62,6 +62,7 @@ pub struct SharedAudioState {
     pub remote_sb_ring: SpscRing,
     pub peer_slots: Vec<PeerAudioSlot>,
     local_sb_guard: Mutex<()>,
+    pub last_stream_error: Mutex<Option<String>>,
 }
 
 impl SharedAudioState {
@@ -94,6 +95,7 @@ impl SharedAudioState {
             remote_sb_ring: SpscRing::with_capacity(cap * 2),
             peer_slots,
             local_sb_guard: Mutex::new(()),
+            last_stream_error: Mutex::new(None),
         }
     }
 
@@ -241,6 +243,32 @@ impl VoiceEngine {
             || self.shared.playback_error.load(Ordering::Acquire)
     }
 
+    pub fn last_stream_error(&self) -> Option<String> {
+        self.shared
+            .last_stream_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+}
+
+pub(crate) fn record_stream_error(
+    shared: &SharedAudioState,
+    kind: &str,
+    flag: &AtomicBool,
+    err: cpal::Error,
+) {
+    // Transient OS discontinuity/underrun notifications are recoverable; keep streams alive.
+    if err.kind() == cpal::ErrorKind::Xrun {
+        return;
+    }
+    if let Ok(mut g) = shared.last_stream_error.lock() {
+        *g = Some(format!("{kind} WASAPI error: {err}"));
+    }
+    flag.store(true, Ordering::Release);
+}
+
+impl VoiceEngine {
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
         if muted {

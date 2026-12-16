@@ -216,7 +216,10 @@ impl eframe::App for CesCordSmokeApp {
                                 v.status_message
                             ));
                         } else if v.has_stream_error() {
-                            err_msg = Some("Error callback WASAPI terdeteksi.".into());
+                            err_msg = Some(format!(
+                                "Error callback WASAPI terdeteksi: {:?}",
+                                v.last_stream_error()
+                            ));
                         }
                     } else {
                         err_msg = Some("VoiceEngine gagal dimulai.".into());
@@ -288,7 +291,10 @@ impl eframe::App for CesCordSmokeApp {
                     if v.has_stream_error() {
                         self.finish(
                             &ctx,
-                            Err("Callback error WASAPI saat streaming aktif.".into()),
+                            Err(format!(
+                                "Callback error WASAPI saat streaming aktif: {:?}",
+                                v.last_stream_error()
+                            )),
                         );
                         return;
                     }

@@ -195,7 +195,14 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
                 return Err("Daftar blob pesan melebihi batas.".into());
             }
         }
-        ControlClientFrame::EditMessage { envelope, .. } => {
+        ControlClientFrame::EditMessage {
+            message_id,
+            envelope,
+            ..
+        } => {
+            if *message_id == 0 {
+                return Err("Target message_id edit tidak valid.".into());
+            }
             validate_chat_payload(envelope)?;
         }
         ControlClientFrame::CreateGuild { name, motto } => {
@@ -282,8 +289,18 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
                 validate_chat_payload(env)?;
             }
         }
-        ControlServerFrame::MessageEdited { envelope, .. } => {
+        ControlServerFrame::MessageEdited {
+            message_id,
+            envelope,
+            ..
+        } => {
+            if *message_id == 0 {
+                return Err("Target message_id edit tidak valid.".into());
+            }
             validate_chat_payload(envelope)?;
+        }
+        ControlServerFrame::AttachmentDownloadFailed { reason, .. } => {
+            check_char_bound(reason, MAX_REASON_LEN, "attachment.download_failed")?;
         }
         ControlServerFrame::AttachmentDownloadStart { total_bytes, .. }
             if *total_bytes == 0 || *total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 =>

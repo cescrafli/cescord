@@ -106,7 +106,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 #[cfg(windows)]
 fn default_seeds() -> Vec<Vec<u8>> {
-    use cescord_crypto::e2ee_text::seal_chat_payload;
+    use cescord_crypto::e2ee_text::{ChatOpContext, seal_chat_payload};
     use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceSender, seal_voice_e2ee};
     use cescord_crypto::transport::{
         DirectionalStreamState, client_begin_handshake, server_respond_handshake,
@@ -182,11 +182,12 @@ fn default_seeds() -> Vec<Vec<u8>> {
         seeds.push(b);
     }
     let plain = PlainChatContent {
-        body: "valid v6 seed".into(),
+        body: "valid v7 seed".into(),
         reply_to: None,
+        reply_preview: Some("Alice: cek".into()),
         attachment: None,
     };
-    if let Ok(env) = seal_chat_payload(ep_key, user_id, 1, 42, 0, &plain) {
+    if let Ok(env) = seal_chat_payload(ep_key, user_id, 1, 42, 0, ChatOpContext::New, &plain) {
         if let Ok(b) = postcard::to_allocvec(&env) {
             seeds.push(b);
         }
@@ -197,6 +198,32 @@ fn default_seeds() -> Vec<Vec<u8>> {
         }) {
             seeds.push(b);
         }
+    }
+    if let Ok(edit_env) = seal_chat_payload(
+        ep_key,
+        user_id,
+        1,
+        42,
+        1,
+        ChatOpContext::Edit { message_id: 10 },
+        &plain,
+    ) {
+        if let Ok(b) = postcard::to_allocvec(&edit_env) {
+            seeds.push(b);
+        }
+        if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::EditMessage {
+            channel_id: 1,
+            message_id: 10,
+            envelope: edit_env,
+        }) {
+            seeds.push(b);
+        }
+    }
+    if let Ok(b) = postcard::to_allocvec(&ControlServerFrame::AttachmentDownloadFailed {
+        hash: [0x22u8; 32],
+        reason: "Batas unduhan".into(),
+    }) {
+        seeds.push(b);
     }
     if let Ok(vpkt) = seal_voice_e2ee(
         ep_key,
@@ -423,7 +450,9 @@ where
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
-    use cescord_crypto::e2ee_text::{decrypt_attachment_bytes, open_chat_payload_stateless};
+    use cescord_crypto::e2ee_text::{
+        ChatOpContext, decrypt_attachment_bytes, open_chat_payload_stateless,
+    };
     use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UdpVoiceReceiver, open_voice_e2ee_stateless};
     use cescord_crypto::transport::DirectionalStreamState;
     use cescord_proto::codec::decode_bounded;
@@ -440,12 +469,33 @@ mod tests {
         let chat_ok = seeds.iter().any(|s| {
             decode_bounded::<EncryptedChatPayload>(s, MAX_SERVER_FRAME_LEN)
                 .ok()
-                .and_then(|p| open_chat_payload_stateless(ep_key, pk, 1, &p).ok())
+                .and_then(|p| {
+                    open_chat_payload_stateless(ep_key, pk, 1, ChatOpContext::New, &p).ok()
+                })
                 .is_some()
         });
         assert!(
             chat_ok,
-            "fuzz_crypto_e2ee seed corpus must pierce ML-DSA-65 + AEAD into Ok(PlainChatContent)"
+            "fuzz_crypto_e2ee New seed corpus must pierce ML-DSA-65 + AEAD into Ok(PlainChatContent)"
+        );
+        let edit_ok = seeds.iter().any(|s| {
+            decode_bounded::<EncryptedChatPayload>(s, MAX_SERVER_FRAME_LEN)
+                .ok()
+                .and_then(|p| {
+                    open_chat_payload_stateless(
+                        ep_key,
+                        pk,
+                        1,
+                        ChatOpContext::Edit { message_id: 10 },
+                        &p,
+                    )
+                    .ok()
+                })
+                .is_some()
+        });
+        assert!(
+            edit_ok,
+            "fuzz_crypto_e2ee Edit seed corpus must pierce ML-DSA-65 + AEAD into Ok(PlainChatContent)"
         );
 
         let voice_ok = seeds.iter().any(|s| {

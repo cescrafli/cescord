@@ -1,7 +1,7 @@
 #![cfg_attr(not(windows), no_main)]
 
 use cescord_crypto::e2ee_text::{
-    decrypt_attachment_bytes, open_chat_payload_live, open_chat_payload_stateless,
+    ChatOpContext, decrypt_attachment_bytes, open_chat_payload_live, open_chat_payload_stateless,
 };
 use cescord_crypto::e2ee_voice::open_voice_e2ee;
 use cescord_crypto::group_keys::{
@@ -23,9 +23,16 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(payload) = decode_bounded::<EncryptedChatPayload>(data, MAX_SERVER_FRAME_LEN) {
-        let _ = open_chat_payload_stateless(epoch_key, pk, 1, &payload);
+        let _ = open_chat_payload_stateless(epoch_key, pk, 1, ChatOpContext::New, &payload);
+        let _ = open_chat_payload_stateless(
+            epoch_key,
+            pk,
+            1,
+            ChatOpContext::Edit { message_id: 10 },
+            &payload,
+        );
         let mut replay = ReplayWindow::default();
-        let _ = open_chat_payload_live(epoch_key, pk, 1, &payload, &mut replay);
+        let _ = open_chat_payload_live(epoch_key, pk, 1, ChatOpContext::New, &payload, &mut replay);
     }
 
     if let Ok(voice_pkt) = decode_bounded::<VoiceE2eePacket>(data, MAX_UDP_PACKET_LEN) {

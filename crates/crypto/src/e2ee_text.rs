@@ -5,7 +5,8 @@ use blake3::Hasher;
 use cescord_proto::codec::{decode_bounded, encode_bounded};
 use cescord_proto::{
     CHAT_PADDING_BLOCK_BYTES, ChannelId, EncryptedChatPayload, EpochId, MAX_CIPHERTEXT_MSG_LEN,
-    MAX_PLAINTEXT_BODY_LEN, PlainChatContent, PublicIdentityKeys, UserId,
+    MAX_PLAINTEXT_BODY_LEN, MAX_REPLY_PREVIEW_LEN, MessageId, PlainChatContent, PublicIdentityKeys,
+    UserId,
 };
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
@@ -13,8 +14,46 @@ use chacha20poly1305::{
 };
 use zeroize::Zeroizing;
 
-const DOMAIN_GROUP_TEXT_KEY: &str = "CesCord-v6-GroupTextSenderKey";
-const DOMAIN_CHAT_SENDER_SIG: &str = "CesCord-v6-ChatSenderSig";
+const DOMAIN_GROUP_TEXT_KEY: &str = "CesCord-v7-GroupTextSenderKey";
+const DOMAIN_CHAT_SENDER_SIG: &str = "CesCord-v7-ChatSenderSig";
+
+/// Explicit cryptographic context separating newly created messages from in-place edits
+/// so a malicious server cannot replay a valid `SendMessage` payload onto `EditMessage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatOpContext {
+    New,
+    Edit { message_id: MessageId },
+}
+
+impl ChatOpContext {
+    fn op_parts(self) -> Result<(u8, MessageId), String> {
+        match self {
+            Self::New => Ok((0u8, 0u64)),
+            Self::Edit { message_id } => {
+                if message_id == 0 {
+                    return Err("Edit pesan E2EE wajib menarget message_id >= 1.".into());
+                }
+                Ok((1u8, message_id))
+            }
+        }
+    }
+}
+
+fn validate_plain_chat_content(content: &PlainChatContent) -> Result<(), String> {
+    if content.body.chars().count() > MAX_PLAINTEXT_BODY_LEN {
+        return Err(format!(
+            "Panjang pesan teks melebihi batas {MAX_PLAINTEXT_BODY_LEN} karakter."
+        ));
+    }
+    if let Some(ref preview) = content.reply_preview
+        && preview.chars().count() > MAX_REPLY_PREVIEW_LEN
+    {
+        return Err(format!(
+            "Panjang ringkasan balasan melebihi batas {MAX_REPLY_PREVIEW_LEN} karakter."
+        ));
+    }
+    Ok(())
+}
 
 fn text_nonce(epoch: EpochId, seq: u64) -> Nonce {
     let mut b = [0u8; 12];
@@ -24,23 +63,30 @@ fn text_nonce(epoch: EpochId, seq: u64) -> Nonce {
 }
 
 fn text_aad(
+    op_tag: u8,
+    target_message_id: MessageId,
     channel_id: ChannelId,
     epoch: EpochId,
     sender_id: UserId,
     sender_instance_id: u64,
     seq: u64,
-) -> [u8; 48] {
-    let mut aad = [0u8; 48];
-    aad[..8].copy_from_slice(b"CCORDT6!");
-    aad[8..16].copy_from_slice(&channel_id.to_le_bytes());
-    aad[16..24].copy_from_slice(&epoch.to_le_bytes());
-    aad[24..32].copy_from_slice(&sender_id.to_le_bytes());
-    aad[32..40].copy_from_slice(&sender_instance_id.to_le_bytes());
-    aad[40..48].copy_from_slice(&seq.to_le_bytes());
+) -> [u8; 57] {
+    let mut aad = [0u8; 57];
+    aad[..8].copy_from_slice(b"CCORDT7!");
+    aad[8] = op_tag;
+    aad[9..17].copy_from_slice(&target_message_id.to_le_bytes());
+    aad[17..25].copy_from_slice(&channel_id.to_le_bytes());
+    aad[25..33].copy_from_slice(&epoch.to_le_bytes());
+    aad[33..41].copy_from_slice(&sender_id.to_le_bytes());
+    aad[41..49].copy_from_slice(&sender_instance_id.to_le_bytes());
+    aad[49..57].copy_from_slice(&seq.to_le_bytes());
     aad
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chat_sig_digest(
+    op_tag: u8,
+    target_message_id: MessageId,
     channel_id: ChannelId,
     epoch: EpochId,
     sender_id: UserId,
@@ -49,6 +95,8 @@ fn chat_sig_digest(
     ciphertext: &[u8],
 ) -> [u8; 32] {
     let mut h = Hasher::new_derive_key(DOMAIN_CHAT_SENDER_SIG);
+    h.update(&[op_tag]);
+    h.update(&target_message_id.to_le_bytes());
     h.update(&channel_id.to_le_bytes());
     h.update(&epoch.to_le_bytes());
     h.update(&sender_id.to_le_bytes());
@@ -86,20 +134,18 @@ fn unpad_bucket(padded: &[u8]) -> Result<&[u8], String> {
 }
 
 /// End-to-End encrypts plaintext chat content with 128-byte bucket padding,
-/// AEAD (`CCORDT6!`), and hybrid sender signature (`Ed25519 + ML-DSA-65`).
+/// operation-bound AEAD (`CCORDT7!`), and hybrid sender signature (`Ed25519 + ML-DSA-65`).
 pub fn seal_chat_payload(
     epoch_key: &ChannelEpochKey,
     sender_identity: &HybridUserIdentity,
     sender_id: UserId,
     sender_instance_id: u64,
     sender_seq: u64,
+    ctx: ChatOpContext,
     content: &PlainChatContent,
 ) -> Result<EncryptedChatPayload, String> {
-    if content.body.chars().count() > MAX_PLAINTEXT_BODY_LEN {
-        return Err(format!(
-            "Panjang pesan teks melebihi batas {MAX_PLAINTEXT_BODY_LEN} karakter."
-        ));
-    }
+    let (op_tag, target_message_id) = ctx.op_parts()?;
+    validate_plain_chat_content(content)?;
     let sender_key =
         epoch_key.derive_sender_key(DOMAIN_GROUP_TEXT_KEY, sender_id, sender_instance_id);
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
@@ -107,6 +153,8 @@ pub fn seal_chat_payload(
     let padded = pad_to_bucket(&raw)?;
     let nonce = text_nonce(epoch_key.epoch, sender_seq);
     let aad = text_aad(
+        op_tag,
+        target_message_id,
         epoch_key.channel_id,
         epoch_key.epoch,
         sender_id,
@@ -123,6 +171,8 @@ pub fn seal_chat_payload(
         )
         .map_err(|_| "Enkripsi pesan E2EE ChaCha20-Poly1305 gagal.".to_string())?;
     let sig_digest = chat_sig_digest(
+        op_tag,
+        target_message_id,
         epoch_key.channel_id,
         epoch_key.epoch,
         sender_id,
@@ -141,17 +191,22 @@ pub fn seal_chat_payload(
     })
 }
 
-/// Verifies the sender's hybrid signature, decrypts AEAD (`CCORDT6!`), and unpads stored/historical messages.
+/// Verifies the sender's hybrid signature, decrypts operation-bound AEAD (`CCORDT7!`),
+/// and unpads stored/historical messages.
 pub fn open_chat_payload_stateless(
     epoch_key: &ChannelEpochKey,
     sender_keys: &PublicIdentityKeys,
     sender_id: UserId,
+    ctx: ChatOpContext,
     payload: &EncryptedChatPayload,
 ) -> Result<PlainChatContent, String> {
     if payload.epoch != epoch_key.epoch {
         return Err("Epoch pesan tidak cocok dengan kunci.".into());
     }
+    let (op_tag, target_message_id) = ctx.op_parts()?;
     let sig_digest = chat_sig_digest(
+        op_tag,
+        target_message_id,
         epoch_key.channel_id,
         payload.epoch,
         sender_id,
@@ -171,6 +226,8 @@ pub fn open_chat_payload_stateless(
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
     let nonce = text_nonce(payload.epoch, payload.sender_seq);
     let aad = text_aad(
+        op_tag,
+        target_message_id,
         epoch_key.channel_id,
         payload.epoch,
         sender_id,
@@ -192,9 +249,7 @@ pub fn open_chat_payload_stateless(
     );
     let raw = unpad_bucket(&padded)?;
     let content: PlainChatContent = decode_bounded(raw, MAX_CIPHERTEXT_MSG_LEN)?;
-    if content.body.chars().count() > MAX_PLAINTEXT_BODY_LEN {
-        return Err("Isi pesan E2EE melebihi batas karakter yang diizinkan.".into());
-    }
+    validate_plain_chat_content(&content)?;
     Ok(content)
 }
 
@@ -203,13 +258,14 @@ pub fn open_chat_payload_live(
     epoch_key: &ChannelEpochKey,
     sender_keys: &PublicIdentityKeys,
     sender_id: UserId,
+    ctx: ChatOpContext,
     payload: &EncryptedChatPayload,
     replay_guard: &mut ReplayWindow,
 ) -> Result<PlainChatContent, String> {
     if !replay_guard.check_candidate(payload.sender_seq) {
         return Err("Replay pesan teks E2EE ditolak (seq duplikat/kedaluwarsa).".into());
     }
-    let plain = open_chat_payload_stateless(epoch_key, sender_keys, sender_id, payload)?;
+    let plain = open_chat_payload_stateless(epoch_key, sender_keys, sender_id, ctx, payload)?;
     replay_guard.commit(payload.sender_seq);
     Ok(plain)
 }

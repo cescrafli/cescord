@@ -17,11 +17,13 @@ pub struct EncryptedAttachmentRef {
 pub struct PlainChatContent {
     pub body: String,
     pub reply_to: Option<MessageId>,
+    pub reply_preview: Option<String>,
     pub attachment: Option<EncryptedAttachmentRef>,
 }
 
-/// Server-blind AEAD payload bound to `(channel_id, epoch, sender_id, sender_instance_id, sender_seq)`
-/// and dual-signed by the sender (`Ed25519 + ML-DSA-65`) to block group-member or server impersonation.
+/// Server-blind AEAD payload bound to operation context (`New` vs `Edit(message_id)`),
+/// `(channel_id, epoch, sender_id, sender_instance_id, sender_seq)`, and dual-signed
+/// by the sender (`Ed25519 + ML-DSA-65`) to block group-member or server impersonation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedChatPayload {
     pub epoch: EpochId,

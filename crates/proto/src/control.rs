@@ -243,6 +243,10 @@ pub enum ControlServerFrame {
     AttachmentDownloadEnd {
         hash: [u8; 32],
     },
+    AttachmentDownloadFailed {
+        hash: [u8; 32],
+        reason: String,
+    },
     Kicked(String),
     RekeyAck,
     Pong(u64),

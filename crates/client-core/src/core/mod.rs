@@ -2,20 +2,23 @@ pub mod chat_ctrl;
 pub mod connect_ctrl;
 pub mod dispatch;
 pub mod e2ee_ctrl;
+pub mod frame_handlers;
+pub mod history_ctrl;
 pub mod state;
 pub mod transfer_ctrl;
 pub mod voice_ctrl;
 
-pub use chat_ctrl::{
-    save_edited_message, seal_and_send_upload_op, send_active_message, switch_text_or_dm_channel,
-    upload_file_for_session,
-};
+pub use chat_ctrl::{save_edited_message, send_active_message, switch_text_or_dm_channel};
 pub use e2ee_ctrl::{
     accept_peer_tofu_conflict, ensure_channel_epoch, peer_safety_number, verify_peer_safety_number,
 };
 pub use state::{
     ActiveSession, AppController, AuthTab, BgOpResult, DecodedImageReady, DecryptedChatMessage,
-    QueuedE2eeWrite, SessionMode, SettingsTab, TofuConflict, UiViewState, ViewMode,
+    DecryptedHistoryItem, PendingKickRotation, QueuedE2eeWrite, SessionMode, SettingsTab,
+    TofuConflict, UiViewState, ViewMode,
+};
+pub use transfer_ctrl::{
+    read_bounded_attachment_file, seal_and_send_upload_op, upload_file_for_session,
 };
 pub use voice_ctrl::{
     apply_voice_devices, join_voice_channel, leave_voice_channel, set_mic_test_enabled,

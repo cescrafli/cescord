@@ -224,6 +224,14 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
             _ => continue,
         }
     };
+    // Newly created DM notifies passive peer Bob once.
+    loop {
+        if let ControlServerFrame::DmOpened { channel, .. } = rx_b.recv().await.unwrap()
+            && channel.id == dm_id
+        {
+            break;
+        }
+    }
 
     let (ct, _, _) = encrypt_attachment_bytes(b"secret dm file", dm_id, 1).unwrap();
     let blob_hash = *blake3::hash(&ct).as_bytes();
@@ -259,13 +267,15 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
         }
     }
 
-    // Carol tries downloading the DM blob -> must fail with ActionError!
+    // Carol tries downloading the DM blob -> must fail with AttachmentDownloadFailed!
     tx_c.send(&ControlClientFrame::DownloadAttachment { hash: blob_hash })
         .await
         .unwrap();
     let carol_denied = loop {
         match rx_c.recv::<ControlServerFrame>().await.unwrap() {
-            ControlServerFrame::ActionError(err) => break err,
+            ControlServerFrame::AttachmentDownloadFailed { hash, reason } if hash == blob_hash => {
+                break reason;
+            }
             ControlServerFrame::AttachmentDownloadStart { .. }
             | ControlServerFrame::AttachmentDownloadChunk { .. } => {
                 panic!("Carol non-member must NEVER download Alice/Bob DM attachment!");
@@ -274,6 +284,34 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
         }
     };
     assert!(!carol_denied.is_empty());
+
+    // Reopening existing Alice<->Bob DM MUST notify Alice only and never disturb Bob passively.
+    tx_a.send(&ControlClientFrame::OpenDm {
+        peer_user_id: bob.id,
+    })
+    .await
+    .unwrap();
+    loop {
+        if let ControlServerFrame::DmOpened { channel, .. } = rx_a.recv().await.unwrap()
+            && channel.id == dm_id
+        {
+            break;
+        }
+    }
+    let passive_dm = tokio::time::timeout(Duration::from_millis(180), async {
+        loop {
+            match rx_b.recv::<ControlServerFrame>().await {
+                Ok(ControlServerFrame::DmOpened { .. }) => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await;
+    assert!(
+        !matches!(passive_dm, Ok(true)),
+        "re-opening an existing DM MUST NOT resend DmOpened to passive peer Bob"
+    );
 
     // Member Alice streams full 8 MiB encrypted attachment over 64 KiB chunks.
     let full_plain_8m = vec![0x5Au8; 8 * 1024 * 1024];
@@ -566,4 +604,104 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
     }
 
     handle.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn older_messages_caps_epochs_under_wire_budget() {
+    use cescord_crypto::e2ee_text::{ChatOpContext, seal_chat_payload};
+    use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash};
+    use cescord_proto::PlainChatContent;
+    use cescord_server::storage::ServerStorage;
+    use cescord_server::storage::repo::epochs::EpochCasOutcome;
+    use std::collections::BTreeSet;
+
+    let dir = TempDir::new("old_msg_cap");
+    let storage = ServerStorage::open(&dir.0, "CapTest".into(), 60_000)
+        .unwrap()
+        .0;
+    let alice = HybridUserIdentity::generate().unwrap();
+    let proof = sign_auth_proof(&alice, &[3u8; 32], "register:cap_alice");
+    let (alice_p, _, _) = storage
+        .users()
+        .register_user(
+            "cap_alice",
+            "CapAlice",
+            "pass1234",
+            [1, 2, 3],
+            &alice.public_keys(),
+            &[3u8; 32],
+            &proof,
+        )
+        .unwrap();
+
+    // Create 25 distinct chained epochs across 8 registered members (~10 KiB per epoch -> ~250 KiB total).
+    let mut extras = Vec::with_capacity(8);
+    extras.push((alice_p.id, alice.public_keys()));
+    for idx in 1..8usize {
+        let u = HybridUserIdentity::generate().unwrap();
+        let uname = format!("cap_u_{idx}");
+        let p = sign_auth_proof(&u, &[3u8; 32], &format!("register:{uname}"));
+        let (prof, _, _) = storage
+            .users()
+            .register_user(
+                &uname,
+                &uname,
+                "pass1234",
+                [1, 2, 3],
+                &u.public_keys(),
+                &[3u8; 32],
+                &p,
+            )
+            .unwrap();
+        extras.push((prof.id, u.public_keys()));
+    }
+
+    let mut prev_ep = 0u64;
+    let mut prev_hash = [0u8; 32];
+    let mut epoch_ids = BTreeSet::new();
+    for ep in 1..=25u64 {
+        let (ek, prop) =
+            create_epoch_proposal(&alice, alice_p.id, 2, prev_ep, prev_hash, ep, &extras).unwrap();
+        prev_hash = group_proposal_hash(&prop);
+        prev_ep = ep;
+        match storage.epochs().propose_epoch_cas(prop).unwrap() {
+            EpochCasOutcome::Confirmed(_) => {}
+            other => panic!("unexpected epoch outcome: {other:?}"),
+        }
+        epoch_ids.insert(ep);
+        let env = seal_chat_payload(
+            &ek,
+            &alice,
+            alice_p.id,
+            1,
+            ep,
+            ChatOpContext::New,
+            &PlainChatContent {
+                body: format!("pesan di epoch #{ep}"),
+                reply_to: None,
+                reply_preview: None,
+                attachment: None,
+            },
+        )
+        .unwrap();
+        storage
+            .messages()
+            .add_encrypted_message(2, &alice_p, env, Vec::new())
+            .unwrap();
+    }
+
+    let bounded = storage
+        .epochs()
+        .load_specific_epochs_byte_bounded(2, &epoch_ids, 64 * 1024)
+        .unwrap();
+    assert!(
+        !bounded.is_empty() && bounded.len() < 25,
+        "load_specific_epochs_byte_bounded must split large historical epoch sets cleanly (got {})",
+        bounded.len()
+    );
+    assert_eq!(
+        bounded.last().unwrap().proposal.new_epoch,
+        25,
+        "byte-bounded loader must prioritize newest requested epochs downward in ascending order"
+    );
 }

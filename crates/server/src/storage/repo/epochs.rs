@@ -324,6 +324,17 @@ impl<'a> EpochsRepo<'a> {
         channel_id: ChannelId,
         epoch_ids: &BTreeSet<EpochId>,
     ) -> Result<Vec<SignedGroupEpoch>, String> {
+        self.load_specific_epochs_byte_bounded(channel_id, epoch_ids, usize::MAX)
+    }
+
+    /// Loads specific historical epochs from newest downward up to `max_bytes`, preserving ascending output
+    /// and always returning at least 1 epoch when `epoch_ids` resolves to stored rows.
+    pub fn load_specific_epochs_byte_bounded(
+        &self,
+        channel_id: ChannelId,
+        epoch_ids: &BTreeSet<EpochId>,
+        max_bytes: usize,
+    ) -> Result<Vec<SignedGroupEpoch>, String> {
         if epoch_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -331,15 +342,22 @@ impl<'a> EpochsRepo<'a> {
         let epochs_tbl = read_txn
             .open_table(CHANNEL_EPOCHS_TABLE)
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(epoch_ids.len());
-        for &ep in epoch_ids {
+        let mut out = Vec::new();
+        let mut total_bytes = 0usize;
+        for &ep in epoch_ids.iter().rev() {
             if let Some(raw) = epochs_tbl
                 .get((channel_id, ep))
                 .map_err(|e| e.to_string())?
             {
+                let row_len = raw.value().len() + 32;
+                if !out.is_empty() && total_bytes.saturating_add(row_len) > max_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(row_len);
                 out.push(postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?);
             }
         }
+        out.reverse();
         Ok(out)
     }
 

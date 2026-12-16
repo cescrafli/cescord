@@ -1,8 +1,8 @@
 //! Real-time, strictly lock-free and allocation-free `cpal` speaker playback stream.
 
-use crate::audio::SharedAudioState;
 use crate::audio::codec::VOICE_SAMPLE_RATE;
 use crate::audio::device::pick_output_device;
+use crate::audio::{SharedAudioState, record_stream_error};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use std::sync::Arc;
@@ -24,8 +24,8 @@ pub fn open_playback_stream(
     let config: cpal::StreamConfig = supported.into();
 
     let err_flag = Arc::clone(&shared);
-    let err_fn = move |_err| {
-        err_flag.playback_error.store(true, Ordering::Release);
+    let err_fn = move |err| {
+        record_stream_error(&err_flag, "Playback", &err_flag.playback_error, err);
     };
     let stream = match fmt {
         SampleFormat::F32 => {

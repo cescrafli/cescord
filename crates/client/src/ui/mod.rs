@@ -82,23 +82,7 @@ impl CesCordApp {
             && let SessionMode::Connected(ref sess) = self.controller.session
         {
             for (fname, data) in save_dialogs {
-                let tx = sess.bg_tx.clone();
-                let wakeup = Arc::clone(&sess.wakeup);
-                sess.rt_handle.spawn(async move {
-                    if let Some(handle) = rfd::AsyncFileDialog::new()
-                        .set_file_name(&fname)
-                        .save_file()
-                        .await
-                        && let Err(e) = handle.write(&data).await
-                    {
-                        let _ = tx.send(BgOpResult::Error(format!("Gagal menyimpan file: {e}")));
-                        if let Ok(g) = wakeup.read()
-                            && let Some(cb) = g.as_ref()
-                        {
-                            cb();
-                        }
-                    }
-                });
+                spawn_save_file_dialog(sess, fname, data);
             }
         }
 
@@ -178,6 +162,26 @@ impl eframe::App for CesCordApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
     }
+}
+
+pub(crate) fn spawn_save_file_dialog(sess: &ActiveSession, fname: String, data: Vec<u8>) {
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    sess.rt_handle.spawn(async move {
+        if let Some(handle) = rfd::AsyncFileDialog::new()
+            .set_file_name(&fname)
+            .save_file()
+            .await
+            && let Err(e) = handle.write(&data).await
+        {
+            let _ = tx.send(BgOpResult::Error(format!("Gagal menyimpan file: {e}")));
+            if let Ok(g) = wakeup.read()
+                && let Some(cb) = g.as_ref()
+            {
+                cb();
+            }
+        }
+    });
 }
 
 fn handle_global_shortcuts(sess: &mut ActiveSession, ctx: &egui::Context) {

@@ -5,23 +5,24 @@ use cescord_proto::codec::{
 use cescord_proto::{
     AuthProof, ClientHello, ControlClientFrame, ControlServerFrame, EncryptedChatPayload,
     GroupEpochProposal, MAX_AUTH_FRAME_LEN, MAX_PREAUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
-    MAX_UDP_PACKET_LEN, PROTOCOL_VERSION, PresenceStatus, PublicIdentityKeys, Role, ServerHello,
-    ServerSnapshot, UdpVoiceWire, UserProfile, VoiceE2eePacket, VoicePayloadKind, WrappedMemberKey,
+    MAX_UDP_PACKET_LEN, PROTOCOL_VERSION, PlainChatContent, PresenceStatus, PublicIdentityKeys,
+    Role, ServerHello, ServerSnapshot, UdpVoiceWire, UserProfile, VoiceE2eePacket,
+    VoicePayloadKind, WrappedMemberKey,
 };
 
 #[test]
-fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
-    assert_eq!(PROTOCOL_VERSION, 6);
+fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
+    assert_eq!(PROTOCOL_VERSION, 7);
 
-    // 1. Real binary golden byte-vector check for ClientHello (version=6, compact zero keys)
+    // 1. Real binary golden byte-vector check for ClientHello (version=7, compact zero keys)
     let min_hello = ClientHello {
-        version: 6,
+        version: 7,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 4],
     };
     let enc_min = encode_bounded(&min_hello, MAX_PREAUTH_FRAME_LEN).unwrap();
-    let mut expected_bytes = vec![6u8]; // postcard varint u16=6
+    let mut expected_bytes = vec![7u8]; // postcard varint u16=7
     expected_bytes.extend_from_slice(&[1u8; 32]);
     expected_bytes.extend_from_slice(&[2u8; 32]);
     expected_bytes.push(4u8); // vec len varint
@@ -32,14 +33,14 @@ fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
     );
 
     let hello = ClientHello {
-        version: 6,
+        version: 7,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 1184],
     };
     let enc_hello = encode_bounded(&hello, MAX_PREAUTH_FRAME_LEN).unwrap();
     let dec_hello = decode_client_hello(&enc_hello).unwrap();
-    assert_eq!(dec_hello.version, 6);
+    assert_eq!(dec_hello.version, 7);
     assert_eq!(dec_hello.mlkem768_ek.len(), 1184);
 
     // Trailing garbage rejection
@@ -58,7 +59,7 @@ fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
     );
 
     // Huge postcard Vec length varint inside payload is rejected before allocation runs wild
-    let mut malicious_vec_len = vec![6]; // postcard u16 varint for version = 6
+    let mut malicious_vec_len = vec![7]; // postcard u16 varint for version = 7
     malicious_vec_len.extend_from_slice(&[1u8; 64]); // client_random + x25519_pk
     malicious_vec_len.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x07]); // varint u32::MAX
     assert!(decode_client_hello(&malicious_vec_len).is_err());
@@ -152,7 +153,7 @@ fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
 
     // 4. Roundtrip ServerHello, AuthOk slim snapshot, PresenceDelta, & UdpVoiceWire + fixed KeepAlive vector
     let sh = ServerHello {
-        version: 6,
+        version: 7,
         server_random: [1; 32],
         x25519_pk: [2; 32],
         mlkem768_ct: vec![3; 1088],
@@ -162,7 +163,7 @@ fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
         mldsa65_sig: vec![7; 3309],
     };
     let enc_sh = encode_bounded(&sh, MAX_PREAUTH_FRAME_LEN).unwrap();
-    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 6);
+    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 7);
 
     let mut bad_sh = sh;
     bad_sh.ed25519_sig = vec![6; 65];
@@ -249,4 +250,50 @@ fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
         32 + 2 + 1952 + 32 + 2 + 1184
     );
     assert!(decode_server_hello(&[1, 2, 3]).is_err());
+
+    let zero_edit = ControlClientFrame::EditMessage {
+        channel_id: 2,
+        message_id: 0,
+        envelope: EncryptedChatPayload {
+            epoch: 1,
+            sender_instance_id: 1,
+            sender_seq: 0,
+            ciphertext: vec![9u8; 32],
+            ed25519_sig: vec![1u8; 64],
+            mldsa65_sig: vec![2u8; 64],
+        },
+    };
+    assert!(
+        decode_client_frame(&encode_bounded(&zero_edit, MAX_AUTH_FRAME_LEN).unwrap()).is_err(),
+        "EditMessage with message_id == 0 must be rejected at codec boundary"
+    );
+
+    let dl_fail = ControlServerFrame::AttachmentDownloadFailed {
+        hash: [0x5A; 32],
+        reason: "Unduhan dibatalkan.".into(),
+    };
+    let enc_dl_fail = encode_bounded(&dl_fail, MAX_SERVER_FRAME_LEN).unwrap();
+    assert!(matches!(
+        decode_server_frame(&enc_dl_fail).unwrap(),
+        ControlServerFrame::AttachmentDownloadFailed { hash, .. } if hash == [0x5A; 32]
+    ));
+
+    let bad_dl_fail = ControlServerFrame::AttachmentDownloadFailed {
+        hash: [0x5A; 32],
+        reason: "X".repeat(300),
+    };
+    assert!(
+        decode_server_frame(&encode_bounded(&bad_dl_fail, MAX_SERVER_FRAME_LEN).unwrap()).is_err()
+    );
+
+    let plain = PlainChatContent {
+        body: "Siap!".into(),
+        reply_to: Some(9),
+        reply_preview: Some("Alice: Cek dulu".into()),
+        attachment: None,
+    };
+    let enc_plain = encode_bounded(&plain, MAX_AUTH_FRAME_LEN).unwrap();
+    let dec_plain: PlainChatContent =
+        cescord_proto::codec::decode_bounded(&enc_plain, MAX_AUTH_FRAME_LEN).unwrap();
+    assert_eq!(dec_plain, plain);
 }

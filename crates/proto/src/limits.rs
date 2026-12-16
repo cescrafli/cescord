@@ -1,6 +1,6 @@
 //! Explicit protocol sizing and rate/capacity bounds to defeat memory-exhaustion inputs.
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Hard cap before handshake authentication so unauthenticated LAN peers cannot exhaust memory.
 pub const MAX_PREAUTH_FRAME_LEN: usize = 16 * 1024;
@@ -25,6 +25,7 @@ pub const MAX_STATUS_LINE_LEN: usize = 128;
 pub const MAX_NAME_LEN: usize = 48;
 pub const MAX_TOPIC_LEN: usize = 256;
 pub const MAX_PLAINTEXT_BODY_LEN: usize = 2000;
+pub const MAX_REPLY_PREVIEW_LEN: usize = 120;
 pub const MAX_CIPHERTEXT_MSG_LEN: usize = 9 * 1024;
 pub const MAX_MEMBERS_PER_EPOCH: usize = 128;
 pub const MAX_BLOBS_PER_MESSAGE: usize = 4;

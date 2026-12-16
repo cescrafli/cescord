@@ -147,7 +147,11 @@ impl<'a> TopologyRepo<'a> {
         Ok(ch)
     }
 
-    pub fn open_or_create_dm(&self, user_a: UserId, user_b: UserId) -> Result<ChannelInfo, String> {
+    pub fn open_or_create_dm(
+        &self,
+        user_a: UserId,
+        user_b: UserId,
+    ) -> Result<(ChannelInfo, bool), String> {
         if user_a == user_b {
             return Err("Tidak bisa membuka DM ke diri sendiri.".into());
         }
@@ -169,7 +173,7 @@ impl<'a> TopologyRepo<'a> {
                 .map(|g| g.value())
         };
 
-        let ch = if let Some(cid) = existing_id {
+        let (ch, newly_created) = if let Some(cid) = existing_id {
             let channels = write_txn
                 .open_table(CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
@@ -177,7 +181,10 @@ impl<'a> TopologyRepo<'a> {
                 .get(cid)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Channel DM hilang.".to_string())?;
-            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
+            (
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?,
+                false,
+            )
         } else {
             let cid = alloc_id(&write_txn, "next_channel_id")?;
             let ch = ChannelInfo {
@@ -202,10 +209,10 @@ impl<'a> TopologyRepo<'a> {
                     .insert(cid, encoded.as_slice())
                     .map_err(|e| e.to_string())?;
             }
-            ch
+            (ch, true)
         };
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(ch)
+        Ok((ch, newly_created))
     }
 
     /// Cascades deletion of channel metadata, messages, blob references, and epoch chain,

@@ -141,6 +141,19 @@ impl AppController {
                 .is_ok_and(|r| r.is_ok()),
             };
 
+            let local_store = if let Some(s) = store {
+                Some(s)
+            } else {
+                let client_dir = data_root.join("client");
+                tokio::task::spawn_blocking(move || {
+                    crate::store::TofuTrustStore::open(&client_dir).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::new)
+            };
+
             if should_spawn {
                 let sdir = data_root.join("server");
                 match tokio::task::spawn_blocking(move || spawn_local_server(&sdir, "CesCord HQ"))
@@ -148,6 +161,14 @@ impl AppController {
                 {
                     Ok(Ok(proc)) => {
                         target_addr = proc.tcp_addr.clone();
+                        if let (Some(fp), Some(st)) =
+                            (proc.expected_fingerprint, local_store.as_ref())
+                        {
+                            let st_c = Arc::clone(st);
+                            let addr_c = target_addr.clone();
+                            let _ =
+                                tokio::task::spawn_blocking(move || st_c.pin(&addr_c, &fp)).await;
+                        }
                         let _ = tx.send(ClientEvent::LocalServerStarted(Box::new(proc)));
                     }
                     Ok(Err(e)) => {
@@ -166,19 +187,6 @@ impl AppController {
                     }
                 }
             }
-
-            let local_store = if let Some(s) = store {
-                Some(s)
-            } else {
-                let client_dir = data_root.join("client");
-                tokio::task::spawn_blocking(move || {
-                    crate::store::TofuTrustStore::open(&client_dir).ok()
-                })
-                .await
-                .ok()
-                .flatten()
-                .map(Arc::new)
-            };
 
             if let Err(err) = connect_client(
                 &target_addr,

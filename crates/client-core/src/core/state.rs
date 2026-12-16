@@ -11,10 +11,11 @@ use cescord_proto::{
     EncryptedChatPayload, EpochId, GuildId, GuildInfo, MessageId, PlainChatContent, ReactionCount,
     Role, SignedGroupEpoch, UserId, UserProfile,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -60,9 +61,16 @@ pub struct DecryptedChatMessage {
     pub pinned: bool,
     pub body: String,
     pub reply_to: Option<MessageId>,
+    pub reply_preview: Option<String>,
     pub attachment: Option<EncryptedAttachmentRef>,
     pub reactions: Vec<ReactionCount>,
     pub locked_notice: Option<String>,
+}
+
+pub struct DecryptedHistoryItem {
+    pub msg: DecryptedChatMessage,
+    /// `(epoch, sender_instance_id, sender_seq)` proof checked against `history_seq_ledger` for unedited `New` rows.
+    pub new_seq_proof: Option<(EpochId, u64, u64)>,
 }
 
 pub enum QueuedE2eeWrite {
@@ -90,8 +98,19 @@ pub enum BgOpResult {
     },
     HistoryBatchDecrypted {
         channel_id: ChannelId,
-        messages: Vec<DecryptedChatMessage>,
+        items: Vec<DecryptedHistoryItem>,
         unlocked_attachments: Vec<([u8; 32], EncryptedAttachmentRef)>,
+    },
+    AttachmentDecrypted {
+        hash: [u8; 32],
+        filename: String,
+        plain_bytes: Vec<u8>,
+        decoded_image: Option<DecodedImageReady>,
+        open_save_dialog: bool,
+    },
+    AttachmentDecryptFailed {
+        hash: [u8; 32],
+        reason: String,
     },
     ImageDecoded(DecodedImageReady),
     AudioDevicesListed {
@@ -106,6 +125,14 @@ pub struct PendingEditRetry {
     pub message_id: MessageId,
     pub edited_at_ms: u64,
     pub envelope: EncryptedChatPayload,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PendingKickRotation {
+    pub kicked_uid: UserId,
+    pub primary_uid: UserId,
+    pub primary_deadline: Instant,
+    pub hard_deadline: Instant,
 }
 
 /// Pure GUI presentation/modal/draft state cleanly isolated from domain E2EE & network session state.
@@ -201,16 +228,23 @@ pub struct ActiveSession {
     pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
     pub known_server_epochs: HashMap<ChannelId, EpochId>,
     pub loaded_history_channels: HashSet<ChannelId>,
+    pub history_load_inflight: HashMap<ChannelId, Instant>,
     pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
+    pub epoch_bridge_step: HashMap<ChannelId, u64>,
     pub last_epoch_sync_req: HashMap<ChannelId, (EpochId, Instant)>,
+    pub queued_epoch_syncs: VecDeque<(ChannelId, EpochId)>,
+    pub last_paced_sync_at: Instant,
     pub equivocation_alerts: Vec<String>,
     pub kicked_users: HashSet<UserId>,
-    pub pending_kick_rotations: HashMap<ChannelId, (UserId, UserId, Instant)>,
+    pub pending_kick_rotations: HashMap<ChannelId, PendingKickRotation>,
+    pub queued_kick_rotations: VecDeque<(ChannelId, UserId)>,
+    pub last_paced_rotation_at: Instant,
     pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
     pub pending_outgoing: HashMap<ChannelId, Vec<QueuedE2eeWrite>>,
     pub pending_decrypt_raw: Vec<EncryptedChatMessage>,
     pub pending_history_raw: HashMap<ChannelId, Vec<EncryptedChatMessage>>,
     pub pending_edit_retries: Vec<PendingEditRetry>,
+    pub history_seq_ledger: HashMap<(ChannelId, EpochId, UserId, u64), BTreeMap<MessageId, u64>>,
     pub pending_uploads: HashMap<u64, EncryptedUploadTicket>,
     pub attachment_keys: HashMap<[u8; 32], EncryptedAttachmentRef>,
 
@@ -243,10 +277,15 @@ pub struct ActiveSession {
     pub next_transfer_id: u64,
     pub pending_attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
     pub requested_attachments: HashMap<[u8; 32], bool>,
+    pub wire_downloads_inflight: HashMap<[u8; 32], Instant>,
+    pub download_queue: VecDeque<[u8; 32]>,
+    pub failed_attachments: HashMap<[u8; 32], Instant>,
+    pub decoding_images: HashSet<[u8; 32]>,
     pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>, Instant)>,
     pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
     pub file_download_order: VecDeque<[u8; 32]>,
     pub pending_save_dialog_hash: Option<[u8; 32]>,
+    pub next_paced_wakeup_at: Option<Instant>,
 
     pub self_initiated_dm: Option<UserId>,
     pub self_pending_create_guild: bool,
@@ -307,6 +346,67 @@ impl ActiveSession {
         }
     }
 
+    pub fn schedule_paced_wakeup(&mut self, delay: Duration) {
+        let now = Instant::now();
+        let target = now + delay;
+        if let Some(prev) = self.next_paced_wakeup_at
+            && prev > now
+            && prev <= target
+        {
+            return;
+        }
+        self.next_paced_wakeup_at = Some(target);
+        let wakeup = Arc::clone(&self.wakeup);
+        self.rt_handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Ok(guard) = wakeup.read()
+                && let Some(cb) = guard.as_ref()
+            {
+                cb();
+            }
+        });
+    }
+
+    /// Ensures unedited `New` E2EE message IDs map strictly monotonically to `sender_seq`,
+    /// defeating server-side historical row swaps or sequence cloning within an `(epoch, instance)`.
+    pub fn verify_and_record_history_seq(
+        &mut self,
+        cid: ChannelId,
+        ep: EpochId,
+        uid: UserId,
+        inst: u64,
+        msg_id: MessageId,
+        seq: u64,
+    ) -> Result<(), String> {
+        let map = self
+            .history_seq_ledger
+            .entry((cid, ep, uid, inst))
+            .or_default();
+        if let Some(&existing_seq) = map.get(&msg_id) {
+            return if existing_seq == seq {
+                Ok(())
+            } else {
+                Err("DITOLAK: Server mengganti payload/sequence pada MessageId yang sama!".into())
+            };
+        }
+        if let Some((&_, &prev_seq)) = map.range(..msg_id).next_back()
+            && seq <= prev_seq
+        {
+            return Err("DITOLAK: Urutan sequence pesan E2EE dimanipulasi server!".into());
+        }
+        if let Some((&_, &next_seq)) = map
+            .range((Bound::Excluded(msg_id), Bound::Unbounded))
+            .next()
+            && seq >= next_seq
+        {
+            return Err("DITOLAK: Urutan sequence pesan E2EE dimanipulasi server!".into());
+        }
+        if map.len() < 4096 {
+            map.insert(msg_id, seq);
+        }
+        Ok(())
+    }
+
     pub fn pending_attachment_for_active(&self) -> Option<(&str, &EncryptedAttachmentRef)> {
         self.pending_attachment
             .as_ref()
@@ -340,18 +440,15 @@ impl ActiveSession {
         self.file_downloads.insert(hash, (filename, data));
     }
 
-    /// Registers an attachment download request cleanly so unsolicited server downloads are rejected.
+    /// Enqueues or triggers a bounded attachment download (max 2 wire transfers concurrently).
     pub fn request_attachment_download(&mut self, hash: [u8; 32], save_dialog: bool) {
-        if save_dialog {
-            self.pending_save_dialog_hash = Some(hash);
-        }
-        let already_in_flight = self.inflight_downloads.contains_key(&hash);
-        if self.requested_attachments.insert(hash, true).is_none()
-            || (save_dialog && !already_in_flight)
-        {
-            self.conn
-                .send(cescord_proto::ControlClientFrame::DownloadAttachment { hash });
-        }
+        crate::core::transfer_ctrl::enqueue_attachment_download(self, hash, save_dialog);
+    }
+
+    /// Re-decodes an evicted inline image directly from local RAM (`file_downloads`) when available,
+    /// otherwise queues a bounded network download respecting retry cooldowns.
+    pub fn ensure_inline_image_ready(&mut self, hash: [u8; 32]) {
+        crate::core::transfer_ctrl::ensure_inline_image_ready(self, hash);
     }
 
     pub fn request_audio_devices_refresh(&mut self) {
@@ -372,7 +469,7 @@ impl ActiveSession {
                     .unwrap_or_default();
                     let _ = res_tx.send(listed);
                 });
-            let (inputs, outputs) = tokio::time::timeout(std::time::Duration::from_secs(3), res_rx)
+            let (inputs, outputs) = tokio::time::timeout(Duration::from_secs(3), res_rx)
                 .await
                 .ok()
                 .and_then(Result::ok)

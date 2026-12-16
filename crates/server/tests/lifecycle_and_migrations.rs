@@ -1,6 +1,6 @@
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::{
-    decrypt_attachment_bytes, encrypt_attachment_bytes, seal_chat_payload,
+    ChatOpContext, decrypt_attachment_bytes, encrypt_attachment_bytes, seal_chat_payload,
 };
 use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash};
 use cescord_crypto::identity::HybridUserIdentity;
@@ -187,15 +187,15 @@ struct LegacyV5MessageSer {
 }
 
 #[test]
-fn v2_v3_and_v5_databases_plus_plaintext_key_migrate_to_v6_atomically() {
+fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
     let dir_v2 = TempDir::new("mig_v2");
     let v2_path = dir_v2.0.join("cescord_server_v2.redb");
     seed_legacy_db(&v2_path, None, false);
 
     let (storage_v2, _) = ServerStorage::open(&dir_v2.0, "MigratedV2".into(), 60_000)
-        .expect("v2 -> v6 migration must succeed");
-    assert!(dir_v2.0.join("cescord_server_v6.redb").exists());
-    assert!(!dir_v2.0.join("cescord_server_v6.redb.migrating").exists());
+        .expect("v2 -> v7 migration must succeed");
+    assert!(dir_v2.0.join("cescord_server_v7.redb").exists());
+    assert!(!dir_v2.0.join("cescord_server_v7.redb.migrating").exists());
 
     let msgs = storage_v2.messages().load_messages(2, None, 50).unwrap();
     assert_eq!(
@@ -214,15 +214,15 @@ fn v2_v3_and_v5_databases_plus_plaintext_key_migrate_to_v6_atomically() {
     seed_legacy_db(&v3_path, Some(3), true);
 
     let (storage_v3, _) = ServerStorage::open(&dir_v3.0, "MigratedV3".into(), 60_000)
-        .expect("v3 -> v6 migration must succeed");
-    assert!(dir_v3.0.join("cescord_server_v6.redb").exists());
+        .expect("v3 -> v7 migration must succeed");
+    assert!(dir_v3.0.join("cescord_server_v7.redb").exists());
     let epochs = storage_v3.epochs().load_channel_epochs(2, 0).unwrap();
     assert!(
         epochs.is_empty(),
-        "v3 unchained epochs must reset cleanly for v6 hash-chain"
+        "v3 unchained epochs must reset cleanly for v7 hash-chain"
     );
 
-    // Verify v5 -> v6 migration preserves SystemNotice, clears legacy v5 unsigned E2EE messages,
+    // Verify v5 -> v7 migration preserves SystemNotice, clears legacy v5 unsigned E2EE messages,
     // and auto-upgrades legacy 64-byte plaintext `server_identity.key` into DPAPI `CCSRVDP6`.
     let dir_v5 = TempDir::new("mig_v5");
     let legacy_id = cescord_crypto::identity::HybridServerIdentity::generate().unwrap();
@@ -280,31 +280,121 @@ fn v2_v3_and_v5_databases_plus_plaintext_key_migrate_to_v6_atomically() {
         w.commit().unwrap();
     }
 
-    let (storage_v6, upgraded_id) =
-        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v6 migration");
+    let (storage_v7, upgraded_id) =
+        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v7 migration");
     assert_eq!(upgraded_id.fingerprint(), expected_fp);
     let key_bytes = fs::read(dir_v5.0.join("server_identity.key")).unwrap();
     assert!(
         key_bytes.starts_with(b"CCSRVDP6"),
         "legacy 64B server_identity.key must upgrade atomically to DPAPI CCSRVDP6 format"
     );
-    let v6_msgs = storage_v6.messages().load_messages(2, None, 50).unwrap();
-    assert_eq!(v6_msgs.len(), 1);
+    let v7_msgs = storage_v7.messages().load_messages(2, None, 50).unwrap();
+    assert_eq!(v7_msgs.len(), 1);
     assert!(matches!(
-        &v6_msgs[0].payload,
+        &v7_msgs[0].payload,
         MessageBody::SystemNotice(txt) if txt == "Keep v5 notice"
     ));
 
     drop(storage_v2);
     drop(storage_v3);
-    drop(storage_v6);
-    let check_db = Database::open(dir_v5.0.join("cescord_server_v6.redb")).unwrap();
+    drop(storage_v7);
+    let check_db = Database::open(dir_v5.0.join("cescord_server_v7.redb")).unwrap();
     let r = check_db.begin_read().unwrap();
     let meta = r.open_table(META_TABLE).unwrap();
     let ver_bytes = meta.get("schema_version").unwrap().unwrap();
     let mut arr = [0u8; 4];
     arr.copy_from_slice(&ver_bytes.value()[..4]);
     assert_eq!(u32::from_le_bytes(arr), SCHEMA_VERSION_CURRENT);
+    drop(r);
+    drop(check_db);
+
+    // Explicit v6 -> v7 upgrade preserves hash-chained epochs AND SystemNotice rows while purging v6 E2EE messages.
+    let dir_v6 = TempDir::new("mig_v6");
+    let v6_path = dir_v6.0.join("cescord_server_v6.redb");
+    seed_legacy_db(&v6_path, Some(6), false);
+    let signer = HybridUserIdentity::generate().unwrap();
+    let (_, prop1) =
+        create_epoch_proposal(&signer, 1, 2, 0, [0u8; 32], 1, &[(1, signer.public_keys())])
+            .unwrap();
+    {
+        let db6 = Database::open(&v6_path).unwrap();
+        let w = db6.begin_write().unwrap();
+        {
+            let mut ep_tbl = w.open_table(CHANNEL_EPOCHS_TABLE).unwrap();
+            let signed1 = SignedGroupEpoch {
+                proposal: prop1,
+                confirmed_at_ms: 1234,
+            };
+            ep_tbl
+                .insert((2, 1), postcard::to_allocvec(&signed1).unwrap().as_slice())
+                .unwrap();
+            let mut act_tbl = w.open_table(CHANNEL_ACTIVE_EPOCH_TABLE).unwrap();
+            act_tbl.insert(2, 1u64).unwrap();
+        }
+        {
+            let mut mt = w.open_table(MESSAGES_TABLE).unwrap();
+            let notice6 = EncryptedChatMessage {
+                id: 1,
+                channel_id: 2,
+                sender_id: 0,
+                sender_name: "System".into(),
+                sender_color: [255, 200, 0],
+                timestamp_unix_ms: 1000,
+                edited_at_ms: None,
+                pinned: false,
+                payload: MessageBody::SystemNotice("Keep v6 notice".into()),
+                reactions: vec![],
+            };
+            let old_e2ee6 = EncryptedChatMessage {
+                id: 2,
+                channel_id: 2,
+                sender_id: 1,
+                sender_name: "Alice".into(),
+                sender_color: [200, 100, 100],
+                timestamp_unix_ms: 1001,
+                edited_at_ms: None,
+                pinned: false,
+                payload: MessageBody::E2ee(cescord_proto::EncryptedChatPayload {
+                    epoch: 1,
+                    sender_instance_id: 9,
+                    sender_seq: 0,
+                    ciphertext: vec![1, 2, 3, 4],
+                    ed25519_sig: vec![5; 64],
+                    mldsa65_sig: vec![6; 64],
+                }),
+                reactions: vec![],
+            };
+            mt.insert((2, 1), postcard::to_allocvec(&notice6).unwrap().as_slice())
+                .unwrap();
+            mt.insert(
+                (2, 2),
+                postcard::to_allocvec(&old_e2ee6).unwrap().as_slice(),
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let (storage_from_v6, _) =
+        ServerStorage::open(&dir_v6.0, "MigratedV6".into(), 60_000).expect("v6 -> v7 migration");
+    assert!(dir_v6.0.join("cescord_server_v7.redb").exists());
+    assert_eq!(
+        storage_from_v6
+            .epochs()
+            .load_channel_epochs(2, 1)
+            .unwrap()
+            .len(),
+        1,
+        "v6 hash-chained epochs MUST stay preserved across v6 -> v7 upgrade"
+    );
+    let v6_migrated_msgs = storage_from_v6
+        .messages()
+        .load_messages(2, None, 50)
+        .unwrap();
+    assert_eq!(v6_migrated_msgs.len(), 1);
+    assert!(matches!(
+        &v6_migrated_msgs[0].payload,
+        MessageBody::SystemNotice(txt) if txt == "Keep v6 notice"
+    ));
 }
 
 #[test]
@@ -390,9 +480,19 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
     let plain = PlainChatContent {
         body: "msg with attachment".into(),
         reply_to: None,
+        reply_preview: None,
         attachment: None,
     };
-    let env = seal_chat_payload(&epoch_key, &alice, alice_prof.id, 0xABCD, 1, &plain).unwrap();
+    let env = seal_chat_payload(
+        &epoch_key,
+        &alice,
+        alice_prof.id,
+        0xABCD,
+        1,
+        ChatOpContext::New,
+        &plain,
+    )
+    .unwrap();
 
     let (_, msg) = storage
         .messages()

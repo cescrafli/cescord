@@ -14,20 +14,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-#[cfg(windows)]
 use std::ptr;
-#[cfg(windows)]
 use windows_sys::Win32::Foundation::LocalFree;
-#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
-#[cfg(windows)]
 use zeroize::Zeroize;
 
-#[cfg(windows)]
 const DPAPI_KEY_MAGIC: &[u8; 8] = b"CCSRVDP6";
-#[cfg(windows)]
 const SERVER_DPAPI_ENTROPY: &[u8] = b"CesCord-Server-DPAPI-v6";
 
 pub struct ServerStorage {
@@ -50,9 +44,10 @@ impl ServerStorage {
         let identity_path = data_dir.join("server_identity.key");
         let identity = load_or_create_server_identity(&identity_path)?;
 
-        let v6_path = data_dir.join("cescord_server_v6.redb");
-        if !v6_path.exists() {
+        let v7_path = data_dir.join("cescord_server_v7.redb");
+        if !v7_path.exists() {
             let legacy_source = [
+                data_dir.join("cescord_server_v6.redb"),
                 data_dir.join("cescord_server_v5.redb"),
                 data_dir.join("cescord_server_v4.redb"),
                 data_dir.join("cescord_server_v3.redb"),
@@ -62,18 +57,18 @@ impl ServerStorage {
             .find(|p| p.exists());
 
             if let Some(src) = legacy_source {
-                let staging_path = data_dir.join("cescord_server_v6.redb.migrating");
+                let staging_path = data_dir.join("cescord_server_v7.redb.migrating");
                 let _ = fs::remove_file(&staging_path);
                 fs::copy(&src, &staging_path).map_err(|e| {
-                    format!("Gagal menyalin database lama untuk migrasi ke v6: {e}")
+                    format!("Gagal menyalin database lama untuk migrasi ke v7: {e}")
                 })?;
                 let mig_res = (|| -> Result<(), String> {
                     let staging_db = Database::create(&staging_path)
-                        .map_err(|e| format!("Gagal buka staging redb v6: {e}"))?;
+                        .map_err(|e| format!("Gagal buka staging redb v7: {e}"))?;
                     ensure_migrated_and_seeded(&staging_db, &server_name)?;
                     drop(staging_db);
-                    atomic_replace_file(&staging_path, &v6_path)
-                        .map_err(|e| format!("Gagal finalisasi rename redb v6: {e}"))?;
+                    atomic_replace_file(&staging_path, &v7_path)
+                        .map_err(|e| format!("Gagal finalisasi rename redb v7: {e}"))?;
                     Ok(())
                 })();
                 if let Err(err) = mig_res {
@@ -83,7 +78,7 @@ impl ServerStorage {
             }
         }
 
-        let db = Database::create(&v6_path).map_err(|e| format!("Gagal buka redb v6: {e}"))?;
+        let db = Database::create(&v7_path).map_err(|e| format!("Gagal buka redb v7: {e}"))?;
         ensure_migrated_and_seeded(&db, &server_name)?;
 
         let storage = Self {
@@ -149,43 +144,35 @@ impl ServerStorage {
 
 /// Atomically replaces `dst` with `tmp` without leaving a missing-file window on Windows.
 pub(crate) fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        let src_w: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = dst
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: Both `src_w` and `dst_w` are valid null-terminated UTF-16 buffers on the stack.
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp, dst)
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let src_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Both `src_w` and `dst_w` are valid null-terminated UTF-16 buffers on the stack.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
-#[cfg(windows)]
 fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerIdentity, String> {
     if identity_path.exists() {
         let raw =
@@ -194,7 +181,7 @@ fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerId
             let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_MAGIC.len()..])?);
             HybridServerIdentity::from_seed_bytes(&seed)
         } else {
-            // Upgrade legacy plaintext 64-byte seed transparently into DPAPI-sealed v6 format.
+            // Upgrade legacy plaintext 64-byte seed transparently into DPAPI-sealed format.
             let seed = Zeroizing::new(raw);
             let id = HybridServerIdentity::from_seed_bytes(&seed)?;
             let mut sealed =
@@ -218,44 +205,9 @@ fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerId
     }
 }
 
-#[cfg(not(windows))]
-fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerIdentity, String> {
-    if identity_path.exists() {
-        let raw = Zeroizing::new(
-            fs::read(identity_path).map_err(|e| format!("Gagal baca server_identity.key: {e}"))?,
-        );
-        if raw.starts_with(b"CCSRVDP6") {
-            return Err("server_identity.key disegel Windows DPAPI dan tidak dapat dibuka di sistem non-Windows.".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(identity_path, fs::Permissions::from_mode(0o600));
-        }
-        HybridServerIdentity::from_seed_bytes(&raw)
-    } else {
-        let id = HybridServerIdentity::generate()?;
-        let seed = id.to_seed_bytes();
-        write_secret_file_atomic(identity_path, &*seed)
-            .map_err(|e| format!("Gagal simpan server_identity.key: {e}"))?;
-        Ok(id)
-    }
-}
-
 fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("key.tmp");
     let res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
         let mut f = fs::File::create(&tmp)?;
         std::io::Write::write_all(&mut f, data)?;
         f.sync_all()?;
@@ -269,7 +221,6 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     res
 }
 
-#[cfg(windows)]
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let mut entropy = SERVER_DPAPI_ENTROPY.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
@@ -308,7 +259,6 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(sealed)
 }
 
-#[cfg(windows)]
 fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     let mut entropy = SERVER_DPAPI_ENTROPY.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {

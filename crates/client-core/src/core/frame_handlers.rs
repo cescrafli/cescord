@@ -1,0 +1,395 @@
+use crate::core::chat_ctrl::{
+    decrypt_edit_into_message, flush_pending_messages, insert_or_buffer_message, update_reactions,
+};
+use crate::core::e2ee_ctrl::{
+    apply_signed_epoch, check_kick_rotation_after_sync, drain_pending_epochs, ensure_channel_epoch,
+    ingest_bundles_into_directory, ingest_epoch_batch_smart, request_next_epoch_page_if_needed,
+    rotate_channels_excluding_user,
+};
+use crate::core::history_ctrl::{
+    ingest_history_batch, retry_pending_decrypts, retry_pending_history, retry_pending_history_all,
+};
+use crate::core::state::{ActiveSession, AppController, SessionMode, ViewMode};
+use crate::core::transfer_ctrl::{
+    handle_attachment_uploaded, handle_download_chunk, handle_download_end, handle_download_failed,
+    handle_download_start,
+};
+use crate::core::voice_ctrl::leave_voice_channel;
+use cescord_proto::{ChannelId, ChannelKind, ControlServerFrame};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) {
+    match frame {
+        ControlServerFrame::AuthOk { .. } => unreachable!("handled cleanly in dispatch"),
+        ControlServerFrame::AuthError(err) => {
+            ctrl.manual_disconnect = true;
+            ctrl.banner_message = Some((err, true));
+            ctrl.pending_connect_task = None;
+            ctrl.session = SessionMode::Disconnected;
+        }
+        ControlServerFrame::ActionError(err) => {
+            ctrl.banner_message = Some((err, true));
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.epoch_proposal_inflight.clear();
+                sess.self_pending_create_guild = false;
+                sess.self_pending_create_channel = false;
+                sess.self_initiated_dm = None;
+                sess.pending_save_dialog_hash = None;
+                let failed_loads: Vec<ChannelId> = sess
+                    .history_load_inflight
+                    .iter()
+                    .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(5))
+                    .map(|(&cid, _)| cid)
+                    .collect();
+                for cid in failed_loads {
+                    sess.history_load_inflight.remove(&cid);
+                    sess.loaded_history_channels.remove(&cid);
+                }
+            }
+        }
+        ControlServerFrame::Kicked(reason) => {
+            ctrl.manual_disconnect = true;
+            ctrl.next_reconnect_at = None;
+            ctrl.banner_message = Some((reason, true));
+            ctrl.pending_connect_task = None;
+            ctrl.session = SessionMode::Disconnected;
+        }
+        ControlServerFrame::PeerBundleUpdated(bundle) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                let store = sess.trust_store.clone();
+                let scope = sess.server_scope.clone();
+                let vc = Arc::clone(&sess.conn.voice_crypto);
+                ingest_bundles_into_directory(
+                    &[bundle],
+                    &mut sess.peer_trust,
+                    &mut sess.verified_safety_peers,
+                    &scope,
+                    store.as_deref(),
+                    Some(&vc),
+                );
+                drain_pending_epochs(sess);
+                retry_pending_history_all(sess);
+                let retry_chs: Vec<ChannelId> = sess
+                    .pending_decrypt_raw
+                    .iter()
+                    .map(|m| m.channel_id)
+                    .collect();
+                for cid in retry_chs {
+                    retry_pending_decrypts(sess, cid);
+                }
+            }
+        }
+        ControlServerFrame::GroupEpochConfirmed(epoch) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                let cid = epoch.proposal.channel_id;
+                let ep_num = epoch.proposal.new_epoch;
+                sess.epoch_proposal_inflight.remove(&cid);
+                sess.known_server_epochs
+                    .entry(cid)
+                    .and_modify(|e| *e = (*e).max(ep_num))
+                    .or_insert(ep_num);
+                apply_signed_epoch(sess, &epoch);
+                flush_pending_messages(sess, cid);
+                retry_pending_history(sess, cid);
+                retry_pending_decrypts(sess, cid);
+            }
+        }
+        ControlServerFrame::EpochCollision {
+            channel_id,
+            active_epoch,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.epoch_proposal_inflight.remove(&channel_id);
+                let ep_num = active_epoch.proposal.new_epoch;
+                sess.known_server_epochs
+                    .entry(channel_id)
+                    .and_modify(|e| *e = (*e).max(ep_num))
+                    .or_insert(ep_num);
+                apply_signed_epoch(sess, &active_epoch);
+                retry_pending_history(sess, channel_id);
+                retry_pending_decrypts(sess, channel_id);
+                if ensure_channel_epoch(sess, channel_id, false) {
+                    flush_pending_messages(sess, channel_id);
+                }
+            }
+        }
+        ControlServerFrame::ChannelEpochs { channel_id, epochs } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                let non_empty = !epochs.is_empty();
+                let req_start = sess.last_epoch_sync_req.get(&channel_id).map(|&(ep, _)| ep);
+                if let Some(max_ep) = epochs.iter().map(|e| e.proposal.new_epoch).max() {
+                    sess.known_server_epochs
+                        .entry(channel_id)
+                        .and_modify(|e| *e = (*e).max(max_ep))
+                        .or_insert(max_ep);
+                }
+                let allow_initial_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != channel_id);
+                ingest_epoch_batch_smart(
+                    sess,
+                    channel_id,
+                    &epochs,
+                    allow_initial_anchor,
+                    req_start,
+                );
+                request_next_epoch_page_if_needed(sess, channel_id, non_empty);
+                check_kick_rotation_after_sync(sess, channel_id);
+                retry_pending_history(sess, channel_id);
+                retry_pending_decrypts(sess, channel_id);
+                flush_pending_messages(sess, channel_id);
+            }
+        }
+        ControlServerFrame::MemberKicked { user_id, .. } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session
+                && user_id != sess.me.id
+            {
+                sess.kicked_users.insert(user_id);
+                rotate_channels_excluding_user(sess, user_id);
+            }
+        }
+        ControlServerFrame::MessageAdded(raw_msg) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                let cid = raw_msg.channel_id;
+                let sender_id = raw_msg.sender_id;
+                let is_current = sess.selected_channel == cid && !sess.ui.show_voice_stage;
+                if !is_current && sender_id != sess.me.id {
+                    *sess.unread_counts.entry(cid).or_insert(0) += 1;
+                }
+                sess.typing_users.remove(&(sender_id, cid));
+                insert_or_buffer_message(sess, raw_msg, true);
+            }
+        }
+        ControlServerFrame::MessageEdited {
+            channel_id,
+            message_id,
+            edited_at_ms,
+            envelope,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                decrypt_edit_into_message(sess, channel_id, message_id, edited_at_ms, envelope);
+            }
+        }
+        ControlServerFrame::MessagePinned {
+            channel_id,
+            message_id,
+            pinned,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session
+                && let Some(list) = sess.messages.get_mut(&channel_id)
+                && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+            {
+                msg.pinned = pinned;
+            }
+        }
+        ControlServerFrame::MessageDeleted {
+            channel_id,
+            message_id,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session
+                && let Some(list) = sess.messages.get_mut(&channel_id)
+            {
+                list.retain(|m| m.id != message_id);
+            }
+        }
+        ControlServerFrame::ReactionUpdated {
+            channel_id,
+            message_id,
+            reactions,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                update_reactions(sess, channel_id, message_id, reactions);
+            }
+        }
+        ControlServerFrame::UserTyping {
+            channel_id,
+            user_id,
+            display_name,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session
+                && user_id != sess.me.id
+            {
+                sess.typing_users
+                    .insert((user_id, channel_id), (display_name, Instant::now()));
+            }
+        }
+        ControlServerFrame::DmOpened {
+            channel,
+            epochs,
+            messages,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_dm_opened(sess, channel, epochs, messages);
+            }
+        }
+        ControlServerFrame::GuildCreated(g) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                if sess.self_pending_create_guild {
+                    sess.self_pending_create_guild = false;
+                    sess.selected_guild = g.id;
+                    sess.view_mode = ViewMode::Guild(g.id);
+                }
+                sess.guilds.push(g);
+            }
+        }
+        ControlServerFrame::ChannelCreated(ch) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                let cid = ch.id;
+                if sess.self_pending_create_channel
+                    && ch.kind == ChannelKind::WarungTeks
+                    && ch.guild_id == sess.selected_guild
+                {
+                    sess.self_pending_create_channel = false;
+                    sess.selected_channel = cid;
+                    sess.ui.show_voice_stage = false;
+                }
+                sess.channels.push(ch);
+                ensure_channel_epoch(sess, cid, false);
+            }
+        }
+        ControlServerFrame::ChannelDeleted(cid) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_channel_deleted(sess, cid);
+            }
+        }
+        ControlServerFrame::PresenceDelta { user } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                if user.online {
+                    sess.kicked_users.remove(&user.id);
+                }
+                if user.id == sess.me.id {
+                    sess.me = user.clone();
+                }
+                if let Some(existing) = sess.users.iter_mut().find(|u| u.id == user.id) {
+                    *existing = user;
+                } else {
+                    sess.users.push(user);
+                }
+            }
+        }
+        ControlServerFrame::OlderMessages {
+            channel_id,
+            epochs,
+            messages,
+        } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.history_load_inflight.remove(&channel_id);
+                let non_empty = !epochs.is_empty();
+                ingest_epoch_batch_smart(sess, channel_id, &epochs, false, None);
+                ingest_history_batch(sess, channel_id, messages);
+                request_next_epoch_page_if_needed(sess, channel_id, non_empty);
+            }
+        }
+        ControlServerFrame::AttachmentUploadReady { .. }
+        | ControlServerFrame::Pong(_)
+        | ControlServerFrame::RekeyAck => {}
+        ControlServerFrame::AttachmentUploaded { transfer_id, meta } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_attachment_uploaded(sess, transfer_id, meta);
+            }
+        }
+        ControlServerFrame::AttachmentDownloadStart { hash, total_bytes } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_download_start(sess, hash, total_bytes);
+            }
+        }
+        ControlServerFrame::AttachmentDownloadChunk { hash, data } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_download_chunk(sess, hash, data);
+            }
+        }
+        ControlServerFrame::AttachmentDownloadEnd { hash } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_download_end(sess, hash);
+            }
+        }
+        ControlServerFrame::AttachmentDownloadFailed { hash, reason } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                handle_download_failed(sess, hash, reason, &mut ctrl.banner_message);
+            }
+        }
+    }
+}
+
+fn handle_dm_opened(
+    sess: &mut ActiveSession,
+    channel: cescord_proto::ChannelInfo,
+    epochs: Vec<cescord_proto::SignedGroupEpoch>,
+    messages: Vec<cescord_proto::EncryptedChatMessage>,
+) {
+    let cid = channel.id;
+    let is_self_initiated = channel.dm_participants.is_some_and(|(a, b)| {
+        let peer = if a == sess.me.id { b } else { a };
+        sess.self_initiated_dm == Some(peer)
+    });
+    let already_known = sess.channels.iter().any(|c| c.id == cid);
+    if !already_known {
+        sess.channels.push(channel);
+    }
+    sess.history_load_inflight.remove(&cid);
+
+    let non_empty_ep = !epochs.is_empty();
+    if non_empty_ep {
+        if let Some(max_ep) = epochs.iter().map(|e| e.proposal.new_epoch).max() {
+            sess.known_server_epochs
+                .entry(cid)
+                .and_modify(|e| *e = (*e).max(max_ep))
+                .or_insert(max_ep);
+        }
+        let allow_initial_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != cid);
+        ingest_epoch_batch_smart(sess, cid, &epochs, allow_initial_anchor, None);
+        request_next_epoch_page_if_needed(sess, cid, true);
+    }
+
+    if !messages.is_empty() && (is_self_initiated || !sess.loaded_history_channels.contains(&cid)) {
+        sess.loaded_history_channels.insert(cid);
+        ingest_history_batch(sess, cid, messages);
+        retry_pending_history(sess, cid);
+    }
+
+    if is_self_initiated {
+        sess.self_initiated_dm = None;
+        sess.view_mode = ViewMode::Home;
+        sess.selected_channel = cid;
+        sess.ui.show_voice_stage = false;
+        sess.unread_counts.remove(&cid);
+    }
+    ensure_channel_epoch(sess, cid, false);
+}
+
+fn handle_channel_deleted(sess: &mut ActiveSession, cid: ChannelId) {
+    if sess.me.voice_channel == Some(cid) {
+        leave_voice_channel(sess);
+    }
+    sess.channels.retain(|c| c.id != cid);
+    sess.messages.remove(&cid);
+    sess.unread_counts.remove(&cid);
+    sess.known_server_epochs.remove(&cid);
+    sess.loaded_history_channels.remove(&cid);
+    sess.history_load_inflight.remove(&cid);
+    sess.epoch_bridge_step.remove(&cid);
+    sess.queued_epoch_syncs.retain(|&(c, _)| c != cid);
+    sess.queued_kick_rotations.retain(|&(c, _)| c != cid);
+    sess.pending_outgoing.remove(&cid);
+    sess.epoch_proposal_inflight.remove(&cid);
+    sess.last_epoch_sync_req.remove(&cid);
+    sess.pending_kick_rotations.remove(&cid);
+    sess.pending_history_raw.remove(&cid);
+    sess.pending_decrypt_raw.retain(|m| m.channel_id != cid);
+    sess.pending_edit_retries.retain(|e| e.channel_id != cid);
+    sess.history_seq_ledger.retain(|&(c, _, _, _), _| c != cid);
+    if sess
+        .pending_attachment
+        .as_ref()
+        .is_some_and(|(att_cid, _, _)| *att_cid == cid)
+    {
+        sess.pending_attachment = None;
+    }
+    if sess.selected_channel == cid {
+        sess.selected_channel = sess
+            .channels
+            .iter()
+            .find(|c| c.guild_id == sess.selected_guild && c.kind == ChannelKind::WarungTeks)
+            .map(|c| c.id)
+            .unwrap_or(0);
+    }
+}

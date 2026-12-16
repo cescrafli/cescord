@@ -10,7 +10,7 @@ use ml_dsa::{
 };
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed, kem::KeyExport};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const DOMAIN_SERVER_FP: &str = "CesCord-v5-ServerCompositeIdentity";
 const DOMAIN_USER_FP: &str = "CesCord-v3-UserCompositeIdentity";
@@ -167,7 +167,7 @@ impl HybridServerIdentity {
 /// Long-term E2EE user identity combining signing (`Ed25519 + ML-DSA-65`) and KEM (`X25519 + ML-KEM-768`).
 /// Secret signing/decapsulation keys are owned exclusively in `Box` allocations (zero `Arc` sharing)
 /// so every dropped clone zeroizes its private key material immediately.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(ZeroizeOnDrop)]
 pub struct HybridUserIdentity {
     ed_seed: [u8; 32],
     pq_seed: [u8; 32],

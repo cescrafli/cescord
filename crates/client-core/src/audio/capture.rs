@@ -1,12 +1,12 @@
 //! Lock-free, allocation-free microphone capture stream pushing raw mono samples into an `SpscRing`,
 //! paired with a background phase-continuous resample + VAD + ADPCM encode worker thread.
 
-use crate::audio::SharedAudioState;
 use crate::audio::codec::{
     AdpcmEncoder, StreamingResampler, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE,
 };
 use crate::audio::device::pick_input_device;
 use crate::audio::vad::VadDetector;
+use crate::audio::{SharedAudioState, record_stream_error};
 use cescord_proto::VoicePayloadKind;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
@@ -35,8 +35,8 @@ pub fn open_capture_pipeline(
 
     let cb_shared = Arc::clone(&shared);
     let err_flag = Arc::clone(&shared);
-    let err_fn = move |_err| {
-        err_flag.capture_error.store(true, Ordering::Release);
+    let err_fn = move |err| {
+        record_stream_error(&err_flag, "Capture", &err_flag.capture_error, err);
     };
     let stream = match fmt {
         SampleFormat::F32 => {

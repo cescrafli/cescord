@@ -88,7 +88,7 @@ struct LegacyV5Message {
     reactions: Vec<ReactionCount>,
 }
 
-/// Runs transactional `redb` schema setup and automatic `v2..=v5 -> v6` migrations, then seeds defaults.
+/// Runs transactional `redb` schema setup and automatic `v2..=v6 -> v7` migrations, then seeds defaults.
 pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(), String> {
     let write_txn = db.begin_write().map_err(|e| e.to_string())?;
     let mut needs_seed = false;
@@ -176,10 +176,10 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
                 .map_err(|e| e.to_string())?;
                 needs_seed = true;
             }
-            None | Some(2) | Some(3) | Some(4) | Some(5) => {
+            None | Some(2) | Some(3) | Some(4) | Some(5) | Some(6) => {
                 let from_ver = stored_version.unwrap_or(2);
                 drop(meta);
-                migrate_to_v6(&write_txn, from_ver)?;
+                migrate_to_v7(&write_txn, from_ver)?;
                 let mut meta2 = write_txn
                     .open_table(META_TABLE)
                     .map_err(|e| e.to_string())?;
@@ -230,9 +230,9 @@ where
     Ok(())
 }
 
-fn migrate_to_v6(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), String> {
-    // Preserve accounts, roles, bans, sessions, guilds, channels, and SystemNotice rows across v2..=v5 -> v6.
-    // Pre-v6 E2EE messages/epochs lack v6 per-message sender signatures & KDFs and are reset cleanly.
+fn migrate_to_v7(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), String> {
+    // Preserve accounts, roles, bans, sessions, guilds, channels, and SystemNotice rows across v2..=v6 -> v7.
+    // Preserve hash-chained group epochs when upgrading from v6; reset pre-v6 epochs & all legacy E2EE ciphertexts.
     let mut msgs = write_txn
         .open_table(MESSAGES_TABLE)
         .map_err(|e| e.to_string())?;
@@ -279,7 +279,7 @@ fn migrate_to_v6(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
                     )),
                     LegacyV4MessageBody::E2ee(_) => None,
                 })
-        } else {
+        } else if from_ver == 5 {
             postcard::from_bytes::<LegacyV5Message>(&raw)
                 .ok()
                 .and_then(|m| match m.payload {
@@ -296,6 +296,24 @@ fn migrate_to_v6(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
                         m.reactions,
                     )),
                     LegacyV5MessageBody::E2ee(_) => None,
+                })
+        } else {
+            postcard::from_bytes::<EncryptedChatMessage>(&raw)
+                .ok()
+                .and_then(|m| match m.payload {
+                    MessageBody::SystemNotice(txt) => Some((
+                        m.id,
+                        m.channel_id,
+                        m.sender_id,
+                        m.sender_name,
+                        m.sender_color,
+                        m.timestamp_unix_ms,
+                        m.edited_at_ms,
+                        m.pinned,
+                        txt,
+                        m.reactions,
+                    )),
+                    MessageBody::E2ee(_) => None,
                 })
         };
 
@@ -333,8 +351,8 @@ fn migrate_to_v6(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
     }
     drop(msgs);
 
-    clear_table(write_txn, CHANNEL_EPOCHS_TABLE)?;
-    {
+    if from_ver <= 5 {
+        clear_table(write_txn, CHANNEL_EPOCHS_TABLE)?;
         let mut active_tbl = write_txn
             .open_table(CHANNEL_ACTIVE_EPOCH_TABLE)
             .map_err(|e| e.to_string())?;
@@ -456,7 +474,7 @@ fn seed_default_workspace(write_txn: &WriteTransaction) -> Result<(), String> {
         edited_at_ms: None,
         pinned: true,
         payload: MessageBody::SystemNotice(
-            "**Selamat datang di CesCord (True E2EE v6)!** Setiap pesan, file terikat channel, dan suara dienkripsi **end-to-end** sekaligus ditandatangani per pengirim di atas `ChannelEpochKey` berantai hash anti-equivocation (`X25519 + ML-KEM-768` & `Ed25519 + ML-DSA-65`)."
+            "**Selamat datang di CesCord (True E2EE v7)!** Setiap pesan, ringkasan balasan, file terikat channel, dan suara dienkripsi **end-to-end** sekaligus ditandatangani per pengirim dengan pemisahan konteks New/Edit di atas `ChannelEpochKey` berantai hash anti-equivocation (`X25519 + ML-KEM-768` & `Ed25519 + ML-DSA-65`)."
                 .into(),
         ),
         reactions: vec![ReactionCount {
@@ -510,8 +528,8 @@ mod tests {
     use redb::ReadableDatabase;
 
     #[test]
-    fn migrates_legacy_v2_and_v4_redb_atomically_to_v6() {
-        let dir = std::env::temp_dir().join(format!("cescord_mig_v6_{}", now_unix_ms()));
+    fn migrates_legacy_v2_and_v4_redb_atomically_to_v7() {
+        let dir = std::env::temp_dir().join(format!("cescord_mig_v7_{}", now_unix_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test_v2.redb");

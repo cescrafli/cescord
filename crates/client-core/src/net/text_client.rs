@@ -186,7 +186,7 @@ impl ClientConnection {
         );
     }
 
-    /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT5`),
+    /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT4`),
     /// verifies BLAKE3 digest of ciphertext, and streams encrypted chunks through the backpressured upload lane
     /// using the stored Tokio runtime handle (safe to call from the GUI thread).
     pub fn upload_e2ee_file(

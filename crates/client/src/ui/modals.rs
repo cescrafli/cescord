@@ -232,7 +232,9 @@ pub(crate) fn render_workspace_modals(
                 ui.separator();
                 ui.label(format!("Server: {}", sess.server_addr));
                 ui.label("Transport KEM : X25519 + NIST FIPS 203 ML-KEM-768");
-                ui.label("Signatures    : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth & Chat)");
+                ui.label(
+                    "Signatures    : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth & v7 New/Edit Chat)",
+                );
                 ui.label("Group E2EE    : Per-Channel Epoch KEM + 128B Padded ChaCha20-Poly1305");
                 ui.label(format!("My Identity FP: {user_fp}"));
                 ui.label(format!("Transport Ratchet Epoch: #{}", sess.rekey_epoch));

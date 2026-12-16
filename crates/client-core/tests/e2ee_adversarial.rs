@@ -7,11 +7,13 @@ use cescord_client_core::core::{
     ensure_channel_epoch, join_voice_channel, leave_voice_channel, send_active_message,
 };
 use cescord_client_core::net::{AuthRequest, ClientEvent, connect_client};
-use cescord_crypto::group_keys::{create_epoch_proposal, open_epoch_proposal};
+use cescord_crypto::e2ee_text::{ChatOpContext, seal_chat_payload};
+use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash, open_epoch_proposal};
 use cescord_crypto::identity::HybridUserIdentity;
 use cescord_proto::{
-    ChannelKind, ControlClientFrame, ControlServerFrame, MessageBody, PresenceStatus, Role,
-    SignedGroupEpoch, SoundEffect, UserPublicBundle, VoicePayloadKind,
+    ChannelKind, ControlClientFrame, ControlServerFrame, EncryptedChatMessage, MessageBody,
+    PlainChatContent, PresenceStatus, Role, SignedGroupEpoch, SoundEffect, UserPublicBundle,
+    VoicePayloadKind,
 };
 use cescord_server::{ServerConfig, start_server};
 use std::fs;
@@ -973,6 +975,613 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         srv.shutdown_graceful().await;
         drop(hansip_re);
         drop(warga_a);
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
+    let rt_owned = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let rt_run = Arc::clone(&rt_owned);
+    rt_run.block_on(async move {
+        let root = std::env::temp_dir().join(format!(
+            "cescord_msg_subst_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut srv = start_server(ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            root.join("server"),
+            "MsgSubstTest".into(),
+        ))
+        .await
+        .unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        let mut alice = AppController::new(Arc::clone(&rt_owned), root.join("alice"));
+        alice.server_addr_input = addr.clone();
+        alice.auth_tab = AuthTab::Register;
+        alice.username_input = "alice_s".into();
+        alice.display_name_input = "Alice".into();
+        alice.password_input = "pw-subst-1".into();
+        alice.password_confirm_input = "pw-subst-1".into();
+        let auth_a = alice.build_auth_request().unwrap();
+        alice.begin_connect(auth_a, false);
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1)
+        })
+        .await;
+
+        // Alice sends two genuine New messages: first "Jangan transfer uangnya!", then "Gas, setuju banget!"
+        if let SessionMode::Connected(ref mut s) = alice.session {
+            s.selected_channel = 2;
+            s.ui.draft = "Jangan transfer uangnya!".into();
+            send_active_message(s);
+        }
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Jangan transfer uangnya!")))
+        })
+        .await;
+
+        if let SessionMode::Connected(ref mut s) = alice.session {
+            s.ui.draft = "Gas, setuju banget!".into();
+            send_active_message(s);
+        }
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Gas, setuju banget!")))
+        })
+        .await;
+
+        let (msg1_id, msg2_id, forged_from_new, forged_swapped_2, forged_swapped_1) = {
+            let SessionMode::Connected(ref s) = alice.session else {
+                panic!()
+            };
+            let list = s.messages.get(&2).unwrap();
+            let m1 = list.iter().find(|m| m.body == "Jangan transfer uangnya!").unwrap();
+            let m2 = list.iter().find(|m| m.body == "Gas, setuju banget!").unwrap();
+            let ek = s.keyring.active_key(2).unwrap().clone();
+            let fake_new_seq99 = seal_chat_payload(
+                &ek,
+                &s.user_identity,
+                s.me.id,
+                s.keyring.sender_instance_id(),
+                99,
+                ChatOpContext::New,
+                &PlainChatContent {
+                    body: "Gas, setuju banget!".into(),
+                    reply_to: None,
+                    reply_preview: None,
+                    attachment: None,
+                },
+            )
+            .unwrap();
+            let env_seq50 = seal_chat_payload(
+                &ek,
+                &s.user_identity,
+                s.me.id,
+                s.keyring.sender_instance_id(),
+                50,
+                ChatOpContext::New,
+                &PlainChatContent {
+                    body: "Baris asli B".into(),
+                    reply_to: None,
+                    reply_preview: None,
+                    attachment: None,
+                },
+            )
+            .unwrap();
+            let env_seq49 = seal_chat_payload(
+                &ek,
+                &s.user_identity,
+                s.me.id,
+                s.keyring.sender_instance_id(),
+                49,
+                ChatOpContext::New,
+                &PlainChatContent {
+                    body: "Baris asli A".into(),
+                    reply_to: None,
+                    reply_preview: None,
+                    attachment: None,
+                },
+            )
+            .unwrap();
+            (m1.id, m2.id, fake_new_seq99, env_seq50, env_seq49)
+        };
+
+        // Inject malicious server `MessageEdited { message_id: msg1_id }` carrying a valid `New` payload!
+        alice
+            .event_tx
+            .send(ClientEvent::Server(ControlServerFrame::MessageEdited {
+                channel_id: 2,
+                message_id: msg1_id,
+                edited_at_ms: 999_999,
+                envelope: forged_from_new,
+            }))
+            .unwrap();
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s)
+                if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == msg1_id && m.locked_notice.is_some())))
+        })
+        .await;
+        if let SessionMode::Connected(ref s) = alice.session {
+            let m1 = s.messages[&2].iter().find(|m| m.id == msg1_id).unwrap();
+            assert_ne!(m1.body, "Gas, setuju banget!");
+        }
+
+        // Inject unedited row swap via `OlderMessages`: id 5000 gets seq 50, id 5001 gets seq 49 -> 5001 rejected!
+        let row_first = EncryptedChatMessage {
+            id: msg2_id + 5000,
+            channel_id: 2,
+            sender_id: 1,
+            sender_name: "Alice".into(),
+            sender_color: [1, 2, 3],
+            timestamp_unix_ms: 1000,
+            edited_at_ms: None,
+            pinned: false,
+            payload: MessageBody::E2ee(forged_swapped_2),
+            reactions: vec![],
+        };
+        let row_second = EncryptedChatMessage {
+            id: msg2_id + 5001,
+            channel_id: 2,
+            sender_id: 1,
+            sender_name: "Alice".into(),
+            sender_color: [1, 2, 3],
+            timestamp_unix_ms: 1001,
+            edited_at_ms: None,
+            pinned: false,
+            payload: MessageBody::E2ee(forged_swapped_1),
+            reactions: vec![],
+        };
+        alice
+            .event_tx
+            .send(ClientEvent::Server(ControlServerFrame::OlderMessages {
+                channel_id: 2,
+                epochs: Vec::new(),
+                messages: vec![row_first, row_second],
+            }))
+            .unwrap();
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s)
+                if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == msg2_id + 5001 && m.locked_notice.as_deref().is_some_and(|n| n.contains("Urutan sequence")))))
+        })
+        .await;
+
+        srv.shutdown_graceful().await;
+        drop(alice);
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images() {
+    let rt_owned = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let rt_run = Arc::clone(&rt_owned);
+    rt_run.block_on(async move {
+        let root = std::env::temp_dir().join(format!(
+            "cescord_scale_bridge_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let srv_dir = root.join("server");
+        let storage = cescord_server::storage::ServerStorage::open(&srv_dir, "ScaleLab".into(), 60_000)
+            .unwrap()
+            .0;
+
+        // Pre-seed 30 extra channels (36 total channels > 26!) and a 300-epoch chain on #general (ch 2).
+        for i in 1..=30 {
+            storage
+                .topology()
+                .create_channel(1, "SCALE", &format!("room-{i}"), ChannelKind::WarungTeks, "")
+                .unwrap();
+        }
+        drop(storage);
+
+        let mut srv = start_server(ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            srv_dir.clone(),
+            "ScaleLab".into(),
+        ))
+        .await
+        .unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        let mut owner = AppController::new(Arc::clone(&rt_owned), root.join("owner"));
+        owner.server_addr_input = addr.clone();
+        owner.auth_tab = AuthTab::Register;
+        owner.username_input = "owner_s".into();
+        owner.display_name_input = "Owner".into();
+        owner.password_input = "pw-scale-1".into();
+        owner.password_confirm_input = "pw-scale-1".into();
+        let auth_o = owner.build_auth_request().unwrap();
+        owner.begin_connect(auth_o, false);
+        pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        let mut member = AppController::new(Arc::clone(&rt_owned), root.join("member"));
+        member.server_addr_input = addr.clone();
+        member.auth_tab = AuthTab::Register;
+        member.username_input = "member_s".into();
+        member.display_name_input = "Member".into();
+        member.password_input = "pw-scale-1".into();
+        member.password_confirm_input = "pw-scale-1".into();
+        let auth_m = member.build_auth_request().unwrap();
+        member.begin_connect(auth_m, false);
+        pump_until(&mut member, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(2).is_ok())
+        })
+        .await;
+
+        let mut troll = AppController::new(Arc::clone(&rt_owned), root.join("troll"));
+        troll.server_addr_input = addr.clone();
+        troll.auth_tab = AuthTab::Register;
+        troll.username_input = "troll_s".into();
+        troll.display_name_input = "Troll".into();
+        troll.password_input = "pw-scale-1".into();
+        troll.password_confirm_input = "pw-scale-1".into();
+        let auth_t = troll.build_auth_request().unwrap();
+        troll.begin_connect(auth_t, false);
+        pump_until(&mut troll, |a| matches!(a.session, SessionMode::Connected(ref s) if s.me.id == 3)).await;
+        pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(3).is_ok())
+        })
+        .await;
+        pump_until(&mut member, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(3).is_ok())
+        })
+        .await;
+
+        // Establish Epoch 1 across 18 channels (`>13`) cleanly via paced ensure/wait so kick later hits 18 active channels!
+        let mut active_cids = Vec::new();
+        {
+            let SessionMode::Connected(ref s) = owner.session else {
+                panic!()
+            };
+            for ch in &s.channels {
+                if ch.kind == ChannelKind::WarungTeks && ch.guild_id == 1 {
+                    active_cids.push(ch.id);
+                }
+            }
+        }
+        assert!(active_cids.len() >= 30);
+        for &cid in active_cids.iter().take(18) {
+            if let SessionMode::Connected(ref mut s) = owner.session {
+                ensure_channel_epoch(s, cid, false);
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = owner.process_events();
+            let _ = member.process_events();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let _ = owner.process_events();
+            let _ = member.process_events();
+            let done = matches!(member.session, SessionMode::Connected(ref s)
+                if active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 1));
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(matches!(member.session, SessionMode::Connected(ref s)
+            if active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 1)));
+
+        // Re-login `member` onto the 36-channel server: AuthOk must load #general without hitting burst rate limit!
+        member.logout();
+        drop(member);
+        let mut member_re = AppController::new(Arc::clone(&rt_owned), root.join("member"));
+        member_re.server_addr_input = addr.clone();
+        member_re.auth_tab = AuthTab::Login;
+        member_re.username_input = "member_s".into();
+        member_re.password_input = "pw-scale-1".into();
+        let auth_mr = member_re.build_auth_request().unwrap();
+        member_re.begin_connect(auth_mr, false);
+        let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < sync_deadline {
+            let _ = member_re.process_events();
+            let _ = owner.process_events();
+            if let SessionMode::Connected(ref s) = member_re.session
+                && active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 1)
+                && s.messages.get(&2).is_some_and(|v| !v.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            member_re.banner_message.is_none(),
+            "Login on 36-channel server must pace background sync without rate-limit ActionError: {:?}",
+            member_re.banner_message
+        );
+
+        // Kick troll across 18 active channels (`>13`): owner's paced rotator must advance ALL 18 without hitting rate limit!
+        if let SessionMode::Connected(ref s) = owner.session {
+            s.conn.send(ControlClientFrame::KickUser {
+                user_id: 3,
+                reason: "18ch paced kick".into(),
+            });
+        }
+        let kick_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < kick_deadline {
+            let _ = owner.process_events();
+            let _ = member_re.process_events();
+            let _ = troll.process_events();
+            if let SessionMode::Connected(ref s) = member_re.session
+                && active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        if let SessionMode::Connected(ref s) = member_re.session {
+            for &cid in active_cids.iter().take(18) {
+                assert!(
+                    s.keyring.active_epoch(cid) >= 2,
+                    "Channel {cid} must finish post-kick rotation cleanly without rate-limit drop"
+                );
+            }
+        } else {
+            panic!();
+        }
+        assert!(
+            owner.banner_message.is_none(),
+            "18-channel kick rotation must NEVER self-DoS owner rate limiter: {:?}",
+            owner.banner_message
+        );
+
+        // Upload 6 small images concurrently & request all 6 at once via `ensure_inline_image_ready` -> zero semaphore ActionErrors!
+        let tiny_png = {
+            use image::{ImageBuffer, Rgba};
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+                ImageBuffer::from_pixel(4, 4, Rgba([245, 195, 65, 255]));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+            cursor.into_inner()
+        };
+        let mut hashes = Vec::new();
+        for idx in 0..6u64 {
+            let tid = 200 + idx;
+            let ticket = {
+                let SessionMode::Connected(ref mut s) = owner.session else {
+                    panic!()
+                };
+                let t = s
+                    .conn
+                    .upload_e2ee_file(
+                        2,
+                        1,
+                        tid,
+                        format!("duck_{idx}.png"),
+                        "image/png".into(),
+                        tiny_png.clone(),
+                    )
+                    .unwrap();
+                s.pending_uploads.insert(tid, t);
+                tid
+            };
+            pump_until(&mut owner, |a| {
+                matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&ticket) && s.pending_attachment.is_some())
+            })
+            .await;
+            if let SessionMode::Connected(ref mut s) = owner.session {
+                let att = s.pending_attachment.as_ref().unwrap().2.clone();
+                hashes.push(att.meta.hash);
+                s.ui.draft = format!("img #{idx}");
+                send_active_message(s);
+            }
+        }
+        pump_until(&mut member_re, |a| {
+            matches!(a.session, SessionMode::Connected(ref s)
+                if hashes.iter().all(|h| s.attachment_keys.contains_key(h)))
+        })
+        .await;
+
+        member_re.banner_message = None;
+        if let SessionMode::Connected(ref mut s) = member_re.session {
+            for &h in &hashes {
+                s.ensure_inline_image_ready(h);
+            }
+            assert!(
+                s.wire_downloads_inflight.len() <= 2,
+                "Client download scheduler must never send >2 simultaneous DownloadAttachment requests"
+            );
+        }
+        let mut decoded_count = 0usize;
+        let img_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < img_deadline {
+            let (imgs, _) = member_re.process_events();
+            decoded_count += imgs.len();
+            if let SessionMode::Connected(ref s) = member_re.session
+                && hashes.iter().all(|h| s.file_downloads.contains_key(h))
+                && decoded_count >= 6
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            decoded_count >= 6 && member_re.banner_message.is_none(),
+            "All 6 concurrent inline images must download cleanly through 2-slot queue with zero banner errors (decoded={decoded_count}, banner={:?})",
+            member_re.banner_message
+        );
+
+        // Verify re-decode from RAM (`file_downloads`) when UI texture cache evicts an image without re-hitting network:
+        let first_h = hashes[0];
+        if let SessionMode::Connected(ref mut s) = member_re.session {
+            s.ensure_inline_image_ready(first_h);
+            assert!(
+                s.wire_downloads_inflight.is_empty(),
+                "Re-decoding an evicted texture still in file_downloads MUST NOT hit the network"
+            );
+        }
+        let mut redecoded = false;
+        let re_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < re_deadline {
+            let (imgs, _) = member_re.process_events();
+            if imgs.iter().any(|i| i.hash == first_h) {
+                redecoded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(redecoded, "Evicted texture must re-decode cleanly from RAM cache");
+
+        // Top-down backward epoch bridge across >256-epoch gap (min_known = 300 bridging down to Epoch 5!).
+        let old_ch = 2u64;
+        srv.shutdown_graceful().await;
+        drop(owner);
+        drop(member_re);
+        drop(troll);
+
+        let dir_bridge = root.join("bridge_srv");
+        let mut br_srv = start_server(ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            dir_bridge.clone(),
+            "Bridge300".into(),
+        ))
+        .await
+        .unwrap();
+        let br_addr = br_srv.tcp_addr.to_string();
+
+        let mut alice_b = AppController::new(Arc::clone(&rt_owned), root.join("alice_b"));
+        alice_b.server_addr_input = br_addr.clone();
+        alice_b.auth_tab = AuthTab::Register;
+        alice_b.username_input = "alice_br".into();
+        alice_b.display_name_input = "AliceBr".into();
+        alice_b.password_input = "pw-br-123".into();
+        alice_b.password_confirm_input = "pw-br-123".into();
+        let ab_req = alice_b.build_auth_request().unwrap();
+        alice_b.begin_connect(ab_req, false);
+        pump_until(&mut alice_b, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(old_ch) >= 1)
+        })
+        .await;
+
+        // Build 300 chained epochs on server via fast direct storage calls while server runs?
+        // Wait: `br_srv` owns the redb file lock; drive rapid epochs using `ProposeGroupEpoch` (wait: 300 * 3 tok = 900 tok).
+        // Better: stop `br_srv`, open `ServerStorage`, push Epochs 1..=300 + old message in Epoch 5, then restart `br_srv`!
+        let (alice_id_obj, ep1_prop) = {
+            let SessionMode::Connected(ref s) = alice_b.session else {
+                panic!()
+            };
+            let ep1_h = *s.epoch_hashes.get(&(old_ch, 1)).unwrap();
+            (s.user_identity.clone(), ep1_h)
+        };
+        alice_b.logout();
+        drop(alice_b);
+        br_srv.shutdown_graceful().await;
+        drop(br_srv);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        {
+            let (st_seed, _) =
+                cescord_server::storage::ServerStorage::open(&dir_bridge, "Bridge300".into(), 60_000)
+                    .unwrap();
+            let mut prev_h = ep1_prop;
+            let pk_list = vec![(1, alice_id_obj.public_keys())];
+            let mut ep5_key = None;
+            for ep in 2..=300u64 {
+                let (ek, prop) =
+                    create_epoch_proposal(&alice_id_obj, 1, old_ch, ep - 1, prev_h, ep, &pk_list)
+                        .unwrap();
+                prev_h = group_proposal_hash(&prop);
+                let res = st_seed.epochs().propose_epoch_cas(prop).unwrap();
+                assert!(matches!(
+                    res,
+                    cescord_server::storage::repo::epochs::EpochCasOutcome::Confirmed(_)
+                ));
+                if ep == 5 {
+                    ep5_key = Some(ek);
+                }
+            }
+            let ek5 = ep5_key.unwrap();
+            let old_env = seal_chat_payload(
+                &ek5,
+                &alice_id_obj,
+                1,
+                9090,
+                1,
+                ChatOpContext::New,
+                &PlainChatContent {
+                    body: "Sejarah Epoch 5 dari celah 300 epoch!".into(),
+                    reply_to: None,
+                    reply_preview: None,
+                    attachment: None,
+                },
+            )
+            .unwrap();
+            let alice_prof = st_seed.users().get_user_profile(1).unwrap().unwrap();
+            st_seed
+                .messages()
+                .add_encrypted_message(old_ch, &alice_prof, old_env, Vec::new())
+                .unwrap();
+        }
+
+        let mut br_srv2 = start_server(ServerConfig::local_default(
+            br_addr.parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            dir_bridge.clone(),
+            "Bridge300".into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut alice_re = AppController::new(Arc::clone(&rt_owned), root.join("alice_b"));
+        alice_re.server_addr_input = br_addr;
+        alice_re.auth_tab = AuthTab::Login;
+        alice_re.username_input = "alice_br".into();
+        alice_re.password_input = "pw-br-123".into();
+        let req_re = alice_re.build_auth_request().unwrap();
+        alice_re.begin_connect(req_re, false);
+
+        let br_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < br_deadline {
+            let _ = alice_re.process_events();
+            if let SessionMode::Connected(ref s) = alice_re.session
+                && s.messages.get(&old_ch).is_some_and(|v| {
+                    v.iter()
+                        .any(|m| m.body == "Sejarah Epoch 5 dari celah 300 epoch!" && m.locked_notice.is_none())
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if let SessionMode::Connected(ref s) = alice_re.session {
+            assert!(
+                s.messages.get(&old_ch).is_some_and(|v| {
+                    v.iter()
+                        .any(|m| m.body == "Sejarah Epoch 5 dari celah 300 epoch!" && m.locked_notice.is_none())
+                }),
+                "Top-down backward bridge MUST cross 300-epoch gap cleanly and decrypt Epoch 5 message (ep_hashes={})",
+                s.epoch_hashes.len()
+            );
+            assert!(s.equivocation_alerts.is_empty());
+        } else {
+            panic!();
+        }
+
+        br_srv2.shutdown_graceful().await;
+        drop(alice_re);
         let _ = fs::remove_dir_all(&root);
     });
 }

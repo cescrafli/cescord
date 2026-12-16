@@ -15,6 +15,69 @@ use tokio::task::JoinSet;
 
 const BUCKET_CAP: f64 = 40.0;
 const BUCKET_REFILL: f64 = 15.0;
+const MAX_HISTORY_MESSAGES_BYTES: usize = 1_536 * 1024;
+const MAX_HISTORY_EPOCHS_BYTES: usize = 2 * 1024 * 1024;
+
+fn bound_messages_for_wire(
+    messages: &mut Vec<cescord_proto::EncryptedChatMessage>,
+    max_bytes: usize,
+) {
+    if messages.len() <= 1 {
+        return;
+    }
+    let mut total = 0usize;
+    let mut keep_from = messages.len();
+    for (idx, m) in messages.iter().enumerate().rev() {
+        let est = match &m.payload {
+            cescord_proto::MessageBody::E2ee(e) => 3648 + e.ciphertext.len(),
+            cescord_proto::MessageBody::SystemNotice(s) => 224 + s.len(),
+        };
+        if idx < messages.len() - 1 && total.saturating_add(est) > max_bytes {
+            break;
+        }
+        total = total.saturating_add(est);
+        keep_from = idx;
+    }
+    if keep_from > 0 {
+        messages.drain(..keep_from);
+    }
+}
+
+fn load_bounded_history_with_epochs(
+    storage: &crate::storage::ServerStorage,
+    channel_id: ChannelId,
+    before_message_id: Option<u64>,
+    limit: usize,
+) -> Result<
+    (
+        Vec<cescord_proto::SignedGroupEpoch>,
+        Vec<cescord_proto::EncryptedChatMessage>,
+    ),
+    String,
+> {
+    let mut messages = storage
+        .messages()
+        .load_messages(channel_id, before_message_id, limit)
+        .unwrap_or_default();
+    bound_messages_for_wire(&mut messages, MAX_HISTORY_MESSAGES_BYTES);
+    let mut needed_epochs: BTreeSet<u64> = messages
+        .iter()
+        .filter_map(|m| match &m.payload {
+            cescord_proto::MessageBody::E2ee(env) => Some(env.epoch),
+            cescord_proto::MessageBody::SystemNotice(_) => None,
+        })
+        .collect();
+    if before_message_id.is_none()
+        && let Ok(Some(latest)) = storage.epochs().latest_channel_epoch(channel_id)
+    {
+        needed_epochs.insert(latest.proposal.new_epoch);
+    }
+    let epochs = storage
+        .epochs()
+        .load_specific_epochs_byte_bounded(channel_id, &needed_epochs, MAX_HISTORY_EPOCHS_BYTES)
+        .unwrap_or_default();
+    Ok((epochs, messages))
+}
 
 pub struct PendingUpload {
     pub channel_id: ChannelId,
@@ -288,42 +351,34 @@ pub async fn handle_text_plane_frame(
             let st = Arc::clone(state);
             let uid = user_profile.id;
             let res = tokio::task::spawn_blocking(move || {
-                let channel = st.storage.topology().open_or_create_dm(uid, peer_user_id)?;
-                let messages = st
-                    .storage
-                    .messages()
-                    .load_messages(channel.id, None, 50)
-                    .unwrap_or_default();
-                let mut needed_epochs: BTreeSet<u64> = messages
-                    .iter()
-                    .filter_map(|m| match &m.payload {
-                        cescord_proto::MessageBody::E2ee(env) => Some(env.epoch),
-                        cescord_proto::MessageBody::SystemNotice(_) => None,
-                    })
-                    .collect();
-                if let Ok(Some(latest)) = st.storage.epochs().latest_channel_epoch(channel.id) {
-                    needed_epochs.insert(latest.proposal.new_epoch);
-                }
-                let epochs = st
-                    .storage
-                    .epochs()
-                    .load_specific_epochs(channel.id, &needed_epochs)
-                    .unwrap_or_default();
-                Ok::<_, String>((channel, epochs, messages))
+                let (channel, newly_created) =
+                    st.storage.topology().open_or_create_dm(uid, peer_user_id)?;
+                let (epochs, messages) =
+                    load_bounded_history_with_epochs(&st.storage, channel.id, None, 50)?;
+                Ok::<_, String>((channel, newly_created, epochs, messages))
             })
             .await
             .map_err(|e| format!("DB worker error: {e}"));
 
             match res {
-                Ok(Ok((channel, epochs, messages))) => {
-                    let frame = ControlServerFrame::DmOpened {
-                        channel,
+                Ok(Ok((channel, newly_created, epochs, messages))) => {
+                    let requester_frame = ControlServerFrame::DmOpened {
+                        channel: channel.clone(),
                         epochs,
                         messages,
                     };
-                    state.send_to_user(user_profile.id, frame.clone()).await;
-                    if peer_user_id != user_profile.id {
-                        state.send_to_user(peer_user_id, frame).await;
+                    state.send_to_user(user_profile.id, requester_frame).await;
+                    if newly_created && peer_user_id != user_profile.id {
+                        state
+                            .send_to_user(
+                                peer_user_id,
+                                ControlServerFrame::DmOpened {
+                                    channel,
+                                    epochs: Vec::new(),
+                                    messages: Vec::new(),
+                                },
+                            )
+                            .await;
                     }
                 }
                 Ok(Err(e)) | Err(e) => {
@@ -550,23 +605,27 @@ pub async fn handle_text_plane_frame(
             Ok(())
         }
         ControlClientFrame::DownloadAttachment { hash } => {
-            if !check_cost(
-                bucket,
-                3.0,
-                state,
-                user_profile.id,
-                "unduh lampiran",
-                out_tx,
-            )
-            .await
-            {
+            if !bucket.allow_cost(BUCKET_CAP, BUCKET_REFILL, 3.0) {
+                state.audit.record(
+                    SecurityEventKind::ActionRateLimited,
+                    format!("Rate limited UID {} on unduh lampiran", user_profile.id),
+                );
+                let _ = out_tx
+                    .send(ControlServerFrame::AttachmentDownloadFailed {
+                        hash,
+                        reason:
+                            "Permintaan 'unduh lampiran' terlalu cepat, silakan tunggu sebentar."
+                                .into(),
+                    })
+                    .await;
                 return Ok(());
             }
             let Ok(dl_permit) = Arc::clone(download_semaphore).try_acquire_owned() else {
                 let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Maksimal 2 unduhan lampiran berjalan bersamaan.".into(),
-                    ))
+                    .send(ControlServerFrame::AttachmentDownloadFailed {
+                        hash,
+                        reason: "Maksimal 2 unduhan lampiran berjalan bersamaan.".into(),
+                    })
                     .await;
                 return Ok(());
             };
@@ -577,7 +636,7 @@ pub async fn handle_text_plane_frame(
             let uid = user_profile.id;
             let tx = out_tx.clone();
             download_tasks.spawn(async move {
-                let _permit = dl_permit;
+                let mut permit_opt = Some(dl_permit);
                 let res = tokio::task::spawn_blocking(move || {
                     st.storage.blobs().open_verified_blob_for_user(&hash, uid)
                 })
@@ -586,14 +645,19 @@ pub async fn handle_text_plane_frame(
 
                 match res {
                     Ok(Ok((meta, std_file))) => {
-                        if tx
+                        if let Err(err) = tx
                             .send_bulk(ControlServerFrame::AttachmentDownloadStart {
                                 hash,
                                 total_bytes: meta.size_bytes,
                             })
                             .await
-                            .is_err()
                         {
+                            let _ = tx
+                                .send(ControlServerFrame::AttachmentDownloadFailed {
+                                    hash,
+                                    reason: err,
+                                })
+                                .await;
                             return;
                         }
                         let mut file = tokio::fs::File::from_std(std_file);
@@ -603,37 +667,53 @@ pub async fn handle_text_plane_frame(
                             match file.read(&mut chunk_buf).await {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    if tx
+                                    if let Err(err) = tx
                                         .send_bulk(ControlServerFrame::AttachmentDownloadChunk {
                                             hash,
                                             data: chunk_buf[..n].to_vec(),
                                         })
                                         .await
-                                        .is_err()
                                     {
+                                        let _ = tx
+                                            .send(ControlServerFrame::AttachmentDownloadFailed {
+                                                hash,
+                                                reason: err,
+                                            })
+                                            .await;
                                         stream_ok = false;
                                         break;
                                     }
                                 }
                                 Err(e) => {
                                     let _ = tx
-                                        .send(ControlServerFrame::ActionError(format!(
-                                            "Gagal membaca chunk lampiran: {e}"
-                                        )))
+                                        .send(ControlServerFrame::AttachmentDownloadFailed {
+                                            hash,
+                                            reason: format!("Gagal membaca chunk lampiran: {e}"),
+                                        })
                                         .await;
                                     stream_ok = false;
                                     break;
                                 }
                             }
                         }
-                        if stream_ok {
-                            let _ = tx
+                        drop(permit_opt.take());
+                        if stream_ok
+                            && let Err(err) = tx
                                 .send_bulk(ControlServerFrame::AttachmentDownloadEnd { hash })
+                                .await
+                        {
+                            let _ = tx
+                                .send(ControlServerFrame::AttachmentDownloadFailed {
+                                    hash,
+                                    reason: err,
+                                })
                                 .await;
                         }
                     }
                     Ok(Err(e)) | Err(e) => {
-                        let _ = tx.send(ControlServerFrame::ActionError(e)).await;
+                        let _ = tx
+                            .send(ControlServerFrame::AttachmentDownloadFailed { hash, reason: e })
+                            .await;
                     }
                 }
             });
@@ -660,24 +740,13 @@ pub async fn handle_text_plane_frame(
                     return None;
                 }
                 let bounded = (limit as usize).clamp(1, 100);
-                let messages = st
-                    .storage
-                    .messages()
-                    .load_messages(channel_id, Some(before_message_id), bounded)
-                    .ok()?;
-                let needed_epochs: BTreeSet<u64> = messages
-                    .iter()
-                    .filter_map(|m| match &m.payload {
-                        cescord_proto::MessageBody::E2ee(env) => Some(env.epoch),
-                        cescord_proto::MessageBody::SystemNotice(_) => None,
-                    })
-                    .collect();
-                let epochs = st
-                    .storage
-                    .epochs()
-                    .load_specific_epochs(channel_id, &needed_epochs)
-                    .unwrap_or_default();
-                Some((epochs, messages))
+                load_bounded_history_with_epochs(
+                    &st.storage,
+                    channel_id,
+                    Some(before_message_id),
+                    bounded,
+                )
+                .ok()
             })
             .await
             .ok()

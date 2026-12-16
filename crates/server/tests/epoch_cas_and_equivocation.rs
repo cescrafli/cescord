@@ -185,11 +185,18 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     assert_eq!(chain.len(), 3);
 
     // DM ACL enforcement: Carol cannot propose or wrap keys into Alice<->Bob DM.
-    let dm = storage
+    let (dm, dm_created) = storage
         .topology()
         .open_or_create_dm(alice_p.id, bob_p.id)
         .unwrap();
+    assert!(dm_created);
     assert_eq!(dm.kind, ChannelKind::DirectMessage);
+    let (dm_reopened, reopened_flag) = storage
+        .topology()
+        .open_or_create_dm(alice_p.id, bob_p.id)
+        .unwrap();
+    assert_eq!(dm_reopened.id, dm.id);
+    assert!(!reopened_flag);
 
     let (_, carol_dm_prop) = create_epoch_proposal(
         &carol,

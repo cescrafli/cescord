@@ -40,15 +40,32 @@ fn main() {
     });
 
     let plain = PlainChatContent {
-        body: "Uji latensi enkripsi pesan teks E2EE v6".into(),
+        body: "Uji latensi enkripsi pesan teks E2EE v7".into(),
         reply_to: None,
+        reply_preview: None,
         attachment: None,
     };
     let mut seq = 1u64;
     measure_us("chat_seal+open (ChaCha20+Ed25519+ML-DSA-65)", 100, || {
         seq += 1;
-        let env = seal_chat_payload(&epoch_key, &user_id, 1, 9, seq, &plain).expect("seal");
-        let out = open_chat_payload_stateless(&epoch_key, &pk, 1, &env).expect("open");
+        let env = seal_chat_payload(
+            &epoch_key,
+            &user_id,
+            1,
+            9,
+            seq,
+            cescord_crypto::e2ee_text::ChatOpContext::New,
+            &plain,
+        )
+        .expect("seal");
+        let out = open_chat_payload_stateless(
+            &epoch_key,
+            &pk,
+            1,
+            cescord_crypto::e2ee_text::ChatOpContext::New,
+            &env,
+        )
+        .expect("open");
         black_box(out.body);
     });
 

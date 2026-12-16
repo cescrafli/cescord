@@ -3,7 +3,7 @@ use cescord_crypto::auth::{
     verify_password,
 };
 use cescord_crypto::e2ee_text::{
-    decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_live,
+    ChatOpContext, decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_live,
     open_chat_payload_stateless, seal_chat_payload,
 };
 use cescord_crypto::e2ee_voice::{
@@ -177,6 +177,7 @@ fn bit_flip_overflow_and_duplicate_recipient_in_e2ee_envelopes_fail() {
     let plain = PlainChatContent {
         body: "pesan E2EE sangat rahasia".into(),
         reply_to: Some(1),
+        reply_preview: Some("Alice: sebelumnya".into()),
         attachment: Some(EncryptedAttachmentRef {
             meta: AttachmentMeta {
                 hash: [9u8; 32],
@@ -190,21 +191,29 @@ fn bit_flip_overflow_and_duplicate_recipient_in_e2ee_envelopes_fail() {
             file_nonce: fnonce,
         }),
     };
-    let payload = seal_chat_payload(&clean_key, &alice, 1, 1001, 0, &plain).unwrap();
+    let payload =
+        seal_chat_payload(&clean_key, &alice, 1, 1001, 0, ChatOpContext::New, &plain).unwrap();
     // 128-byte bucket padding invariant: wire ciphertext len = 128 * k + 16 AEAD tag
     assert_eq!((payload.ciphertext.len() - 16) % 128, 0);
 
     for i in 0..payload.ciphertext.len() {
         let mut flipped = payload.clone();
         flipped.ciphertext[i] ^= 0x01;
-        assert!(open_chat_payload_stateless(&bob_key, &alice_pk, 1, &flipped).is_err());
+        assert!(
+            open_chat_payload_stateless(&bob_key, &alice_pk, 1, ChatOpContext::New, &flipped)
+                .is_err()
+        );
     }
-    assert!(open_chat_payload_stateless(&bob_key, &alice_pk, 2, &payload).is_err());
+    assert!(
+        open_chat_payload_stateless(&bob_key, &alice_pk, 2, ChatOpContext::New, &payload).is_err()
+    );
 
     // Malicious group member Bob holds valid `bob_key`, tries to impersonate Alice (`sender_id = 1`)!
-    let forged_by_bob = seal_chat_payload(&bob_key, &bob, 1, 5555, 0, &plain).unwrap();
+    let forged_by_bob =
+        seal_chat_payload(&bob_key, &bob, 1, 5555, 0, ChatOpContext::New, &plain).unwrap();
     assert!(
-        open_chat_payload_stateless(&clean_key, &alice_pk, 1, &forged_by_bob).is_err(),
+        open_chat_payload_stateless(&clean_key, &alice_pk, 1, ChatOpContext::New, &forged_by_bob)
+            .is_err(),
         "group member Bob MUST NOT be able to impersonate Alice"
     );
 
@@ -253,9 +262,11 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
         1,
         inst1,
         0,
+        ChatOpContext::New,
         &PlainChatContent {
             body: "sesi pertama".into(),
             reply_to: None,
+            reply_preview: None,
             attachment: None,
         },
     )
@@ -266,9 +277,11 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
         1,
         inst2,
         0,
+        ChatOpContext::New,
         &PlainChatContent {
             body: "sesi pertama".into(),
             reply_to: None,
+            reply_preview: None,
             attachment: None,
         },
     )
@@ -278,7 +291,7 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
 
     assert!(bob_ring.check_text_replay(5, 1, 1, m1.sender_instance_id, m1.sender_seq));
     assert_eq!(
-        open_chat_payload_stateless(&key, &alice_pk, 1, &m1)
+        open_chat_payload_stateless(&key, &alice_pk, 1, ChatOpContext::New, &m1)
             .unwrap()
             .body,
         "sesi pertama"
@@ -288,7 +301,7 @@ fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_refl
 
     assert!(bob_ring.check_text_replay(5, 1, 1, m2.sender_instance_id, m2.sender_seq));
     assert_eq!(
-        open_chat_payload_stateless(&key, &alice_pk, 1, &m2)
+        open_chat_payload_stateless(&key, &alice_pk, 1, ChatOpContext::New, &m2)
             .unwrap()
             .body,
         "sesi pertama"
@@ -353,15 +366,37 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
         1,
         10,
         0,
+        ChatOpContext::New,
         &PlainChatContent {
             body: "msg0".into(),
             reply_to: None,
+            reply_preview: None,
             attachment: None,
         },
     )
     .unwrap();
-    assert!(open_chat_payload_live(&key, &alice_pk, 1, &msg0, &mut text_guard).is_ok());
-    assert!(open_chat_payload_live(&key, &alice_pk, 1, &msg0, &mut text_guard).is_err());
+    assert!(
+        open_chat_payload_live(
+            &key,
+            &alice_pk,
+            1,
+            ChatOpContext::New,
+            &msg0,
+            &mut text_guard
+        )
+        .is_ok()
+    );
+    assert!(
+        open_chat_payload_live(
+            &key,
+            &alice_pk,
+            1,
+            ChatOpContext::New,
+            &msg0,
+            &mut text_guard
+        )
+        .is_err()
+    );
 
     let mut voice_guard = ReplayWindow::default();
     let mut forged = seal_voice_e2ee(
@@ -416,15 +451,17 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         1,
         101,
         0,
+        ChatOpContext::New,
         &PlainChatContent {
             body: "sebelum eve di-kick".into(),
             reply_to: None,
+            reply_preview: None,
             attachment: None,
         },
     )
     .unwrap();
     assert_eq!(
-        open_chat_payload_stateless(&k1_eve, &alice_pk, 1, &msg_ep1)
+        open_chat_payload_stateless(&k1_eve, &alice_pk, 1, ChatOpContext::New, &msg_ep1)
             .unwrap()
             .body,
         "sebelum eve di-kick"
@@ -455,20 +492,24 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         1,
         101,
         0,
+        ChatOpContext::New,
         &PlainChatContent {
             body: "rahasia pasca kick eve".into(),
             reply_to: None,
+            reply_preview: None,
             attachment: None,
         },
     )
     .unwrap();
     assert_eq!(
-        open_chat_payload_stateless(&k2_bob, &alice_pk, 1, &msg_ep2)
+        open_chat_payload_stateless(&k2_bob, &alice_pk, 1, ChatOpContext::New, &msg_ep2)
             .unwrap()
             .body,
         "rahasia pasca kick eve"
     );
-    assert!(open_chat_payload_stateless(&k1_eve, &alice_pk, 1, &msg_ep2).is_err());
+    assert!(
+        open_chat_payload_stateless(&k1_eve, &alice_pk, 1, ChatOpContext::New, &msg_ep2).is_err()
+    );
 
     let voice_ep2 = seal_voice_e2ee(
         &k2_alice,
@@ -561,7 +602,20 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
             let _ = open_epoch_proposal(&user_id, 1, &prop, &pub_keys);
         }
         if let Ok(chat_env) = postcard::from_bytes::<EncryptedChatPayload>(&data) {
-            let _ = open_chat_payload_stateless(&epoch_key, &pub_keys, 1, &chat_env);
+            let _ = open_chat_payload_stateless(
+                &epoch_key,
+                &pub_keys,
+                1,
+                ChatOpContext::New,
+                &chat_env,
+            );
+            let _ = open_chat_payload_stateless(
+                &epoch_key,
+                &pub_keys,
+                1,
+                ChatOpContext::Edit { message_id: 1 },
+                &chat_env,
+            );
         }
         if let Ok(voice_pkt) = postcard::from_bytes::<VoiceE2eePacket>(&data) {
             let mut rw = ReplayWindow::default();
@@ -572,4 +626,95 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
         }
         let _ = decrypt_attachment_bytes(&data, &[0x11u8; 32], &[0x02u8; 12], 2, 1);
     }
+}
+
+#[test]
+fn chat_context_blocks_new_to_edit_and_cross_message_id_substitution() {
+    let alice = HybridUserIdentity::generate().unwrap();
+    let alice_pk = alice.public_keys();
+    let key = ChannelEpochKey::from_raw(7, 1, [0x77u8; 32]);
+
+    // 1. Replaying a valid `New` message (#11) onto `Edit { message_id: 10 }` MUST fail.
+    let msg_11 = seal_chat_payload(
+        &key,
+        &alice,
+        1,
+        555,
+        1,
+        ChatOpContext::New,
+        &PlainChatContent {
+            body: "Gas, setuju banget!".into(),
+            reply_to: None,
+            reply_preview: None,
+            attachment: None,
+        },
+    )
+    .unwrap();
+    assert!(open_chat_payload_stateless(&key, &alice_pk, 1, ChatOpContext::New, &msg_11).is_ok());
+    assert!(
+        open_chat_payload_stateless(
+            &key,
+            &alice_pk,
+            1,
+            ChatOpContext::Edit { message_id: 10 },
+            &msg_11,
+        )
+        .is_err(),
+        "server MUST NOT replay a valid New payload as Edit for another message_id"
+    );
+
+    // 2. Replaying a valid `Edit { message_id: 10 }` onto `Edit { message_id: 9 }` or `New` MUST fail.
+    let edit_10 = seal_chat_payload(
+        &key,
+        &alice,
+        1,
+        555,
+        2,
+        ChatOpContext::Edit { message_id: 10 },
+        &PlainChatContent {
+            body: "Edit sah pesan 10".into(),
+            reply_to: None,
+            reply_preview: Some("Bob: cek".into()),
+            attachment: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        open_chat_payload_stateless(
+            &key,
+            &alice_pk,
+            1,
+            ChatOpContext::Edit { message_id: 10 },
+            &edit_10,
+        )
+        .is_ok()
+    );
+    assert!(
+        open_chat_payload_stateless(
+            &key,
+            &alice_pk,
+            1,
+            ChatOpContext::Edit { message_id: 9 },
+            &edit_10,
+        )
+        .is_err()
+    );
+    assert!(open_chat_payload_stateless(&key, &alice_pk, 1, ChatOpContext::New, &edit_10).is_err());
+    assert!(
+        seal_chat_payload(
+            &key,
+            &alice,
+            1,
+            555,
+            3,
+            ChatOpContext::Edit { message_id: 0 },
+            &PlainChatContent {
+                body: "nol invalid".into(),
+                reply_to: None,
+                reply_preview: None,
+                attachment: None,
+            },
+        )
+        .is_err()
+    );
 }

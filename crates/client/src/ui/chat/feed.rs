@@ -120,7 +120,10 @@ pub fn render_message_feed(
                     continue;
                 }
 
-                let reply_preview = msg.reply_to.map(|rid| find_reply_preview(raw_list, rid));
+                let reply_preview = msg
+                    .reply_preview
+                    .clone()
+                    .or_else(|| msg.reply_to.map(|rid| find_reply_preview(raw_list, rid)));
 
                 let row_height = ui
                     .vertical(|ui| {
@@ -159,30 +162,10 @@ pub fn render_message_feed(
         sess.ui.editing_draft.clear();
     }
     for req_hash in actions.download_hashes {
-        if !sess.requested_attachments.contains_key(&req_hash) {
-            sess.request_attachment_download(req_hash, false);
-        }
+        sess.ensure_inline_image_ready(req_hash);
     }
     if let Some((fname, data)) = actions.save_file_now {
-        let tx = sess.bg_tx.clone();
-        let wakeup = std::sync::Arc::clone(&sess.wakeup);
-        sess.rt_handle.spawn(async move {
-            if let Some(handle) = rfd::AsyncFileDialog::new()
-                .set_file_name(&fname)
-                .save_file()
-                .await
-                && let Err(e) = tokio::fs::write(handle.path(), &data).await
-            {
-                let _ = tx.send(cescord_client_core::core::state::BgOpResult::Error(
-                    format!("Gagal menyimpan file: {e}"),
-                ));
-                if let Ok(g) = wakeup.read()
-                    && let Some(cb) = g.as_ref()
-                {
-                    cb();
-                }
-            }
-        });
+        crate::ui::spawn_save_file_dialog(sess, fname, data);
     }
     if let Some(hash) = actions.request_save_download {
         sess.request_attachment_download(hash, true);

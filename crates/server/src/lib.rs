@@ -1,3 +1,6 @@
+#[cfg(not(windows))]
+compile_error!("CesCord targets Windows exclusively.");
+
 pub mod audit;
 pub mod config;
 pub mod connection;

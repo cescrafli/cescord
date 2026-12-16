@@ -72,12 +72,23 @@ pub struct OutboundTx {
     evict: Arc<ClientEvictSignal>,
 }
 
+fn estimate_msg_bytes(msg: &cescord_proto::EncryptedChatMessage) -> usize {
+    match &msg.payload {
+        cescord_proto::MessageBody::E2ee(e) => 3584 + e.ciphertext.len(),
+        cescord_proto::MessageBody::SystemNotice(s) => 160 + s.len(),
+    }
+}
+
 fn estimate_server_frame_bytes(frame: &ControlServerFrame) -> usize {
     match frame {
         ControlServerFrame::AttachmentDownloadChunk { data, .. } => data.len() + 64,
         ControlServerFrame::AuthOk { snapshot, .. } => {
-            2048 + snapshot.recent_messages.len() * 512 + snapshot.peer_bundles.len() * 3200
+            2048 + snapshot.channels.len() * 160
+                + snapshot.users.len() * 192
+                + snapshot.peer_bundles.len() * 3200
         }
+        ControlServerFrame::MessageAdded(m) => 64 + estimate_msg_bytes(m),
+        ControlServerFrame::MessageEdited { envelope, .. } => 3584 + envelope.ciphertext.len(),
         ControlServerFrame::GroupEpochConfirmed(s)
         | ControlServerFrame::EpochCollision {
             active_epoch: s, ..
@@ -90,21 +101,15 @@ fn estimate_server_frame_bytes(frame: &ControlServerFrame) -> usize {
         }
         ControlServerFrame::DmOpened {
             epochs, messages, ..
+        }
+        | ControlServerFrame::OlderMessages {
+            epochs, messages, ..
         } => {
             256 + epochs
                 .iter()
                 .map(|s| 256 + s.proposal.envelopes.len() * 1280)
                 .sum::<usize>()
-                + messages.len() * 512
-        }
-        ControlServerFrame::OlderMessages {
-            epochs, messages, ..
-        } => {
-            128 + epochs
-                .iter()
-                .map(|s| 256 + s.proposal.envelopes.len() * 1280)
-                .sum::<usize>()
-                + messages.len() * 512
+                + messages.iter().map(estimate_msg_bytes).sum::<usize>()
         }
         _ => 512,
     }
@@ -123,15 +128,17 @@ impl OutboundTx {
         }
     }
 
-    pub fn try_send(
+    fn try_send_capped(
         &self,
         frame: ControlServerFrame,
+        max_queued_bytes: usize,
     ) -> Result<(), Box<mpsc::error::TrySendError<ControlServerFrame>>> {
         let reserve = estimate_server_frame_bytes(&frame);
         let mut cur = self.queued_bytes.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_add(reserve);
-            if next > MAX_CONN_OUTBOUND_BYTES {
+            // Allow a lone oversized frame when queue is empty so a valid batch never deadlocks itself.
+            if cur > 0 && next > max_queued_bytes {
                 return Err(Box::new(mpsc::error::TrySendError::Full(frame)));
             }
             match self.queued_bytes.compare_exchange_weak(
@@ -160,6 +167,40 @@ impl OutboundTx {
                 Err(Box::new(mpsc::error::TrySendError::Closed(q.frame)))
             }
         }
+    }
+
+    pub fn try_send(
+        &self,
+        frame: ControlServerFrame,
+    ) -> Result<(), Box<mpsc::error::TrySendError<ControlServerFrame>>> {
+        self.try_send_capped(frame, MAX_CONN_OUTBOUND_BYTES)
+    }
+
+    /// Streams bulk download chunks under a 2 MiB watermark (leaving 2 MiB headroom for live chat/ping)
+    /// and backs off cleanly without evicting slow connections.
+    pub async fn send_bulk(&self, mut frame: ControlServerFrame) -> Result<(), String> {
+        let bulk_cap = MAX_CONN_OUTBOUND_BYTES / 2;
+        for _ in 0..1200 {
+            if self.evict.is_evicted() {
+                return Err("Koneksi telah dihentikan.".into());
+            }
+            match self.try_send_capped(frame, bulk_cap) {
+                Ok(()) => return Ok(()),
+                Err(err) => match *err {
+                    mpsc::error::TrySendError::Closed(_) => {
+                        return Err("Saluran kirim klien ditutup.".into());
+                    }
+                    mpsc::error::TrySendError::Full(f) => {
+                        frame = f;
+                        tokio::select! {
+                            _ = self.evict.notified() => return Err("Koneksi dieviksi.".into()),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                        }
+                    }
+                },
+            }
+        }
+        Err("Unduhan dihentikan karena batas waktu antrean koneksi lambat (30 detik).".into())
     }
 
     pub async fn send(&self, mut frame: ControlServerFrame) -> Result<(), String> {

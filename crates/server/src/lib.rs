@@ -1,8 +1,3 @@
-#[cfg(not(windows))]
-compile_error!(
-    "CesCord server saat ini menargetkan platform Windows dengan proteksi DPAPI native."
-);
-
 pub mod audit;
 pub mod config;
 pub mod connection;

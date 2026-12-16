@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
 pub async fn run_tcp_accept_loop(
@@ -373,6 +373,8 @@ async fn handle_tcp_client(
 
     let mut bucket = TokenBucket::new(40.0);
     let mut pending_upload: Option<PendingUpload> = None;
+    let mut download_tasks: JoinSet<()> = JoinSet::new();
+    let download_semaphore = Arc::new(Semaphore::new(2));
     let idle_dur = Duration::from_secs(state.limits.idle_timeout_secs);
 
     loop {
@@ -384,6 +386,7 @@ async fn handle_tcp_client(
                 continue;
             }
             _ = evict.notified() => break,
+            Some(_) = download_tasks.join_next(), if !download_tasks.is_empty() => continue,
             res = tokio::time::timeout(idle_dur, tcp_rx.recv_raw()) => match res {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) | Err(_) => break,
@@ -410,6 +413,8 @@ async fn handle_tcp_client(
             &out_tx,
             &mut pending_upload,
             &mut bucket,
+            &mut download_tasks,
+            &download_semaphore,
         )
         .await
         {
@@ -738,6 +743,7 @@ async fn handle_tcp_client(
         }
     }
 
+    download_tasks.abort_all();
     state.clients.write().await.remove(&conn_id);
     state.remove_udp_peer(udp_session_id).await;
     state.broadcast_presence_delta(user_profile.id).await;

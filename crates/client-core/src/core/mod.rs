@@ -1,7 +1,9 @@
 pub mod chat_ctrl;
+pub mod connect_ctrl;
+pub mod dispatch;
 pub mod e2ee_ctrl;
-pub mod session_ctrl;
 pub mod state;
+pub mod transfer_ctrl;
 pub mod voice_ctrl;
 
 pub use chat_ctrl::{

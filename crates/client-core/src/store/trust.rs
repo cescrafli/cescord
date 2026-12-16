@@ -303,12 +303,27 @@ impl TofuTrustStore {
             .open_table(USER_VAULT_TABLE)
             .map_err(|e| e.to_string())?;
 
-        let raw = if let Some(fp) = server_fp
-            && let Some(r) = tbl
+        let raw = if let Some(fp) = server_fp {
+            if let Some(r) = tbl
                 .get((fp_scope_key(fp).as_str(), lower.as_str()))
                 .map_err(|e| e.to_string())?
-        {
-            Some(r)
+            {
+                Some(r)
+            } else {
+                let pinned_at_addr = read_txn
+                    .open_table(TRUSTED_SERVERS_TABLE)
+                    .map_err(|e| e.to_string())?
+                    .get(server_addr)
+                    .map_err(|e| e.to_string())?
+                    .map(|g| *g.value());
+                // Only fall back to legacy `server_addr`-scoped vaults when no different server fingerprint owns that address.
+                if pinned_at_addr.is_none_or(|pinned| pinned == *fp) {
+                    tbl.get((server_addr, lower.as_str()))
+                        .map_err(|e| e.to_string())?
+                } else {
+                    None
+                }
+            }
         } else {
             tbl.get((server_addr, lower.as_str()))
                 .map_err(|e| e.to_string())?

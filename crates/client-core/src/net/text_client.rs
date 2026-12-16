@@ -611,7 +611,7 @@ pub async fn connect_client(
     };
 
     let _ = event_tx.send(ClientEvent::SessionContext {
-        identity: user_identity,
+        identity: Box::new(user_identity),
         pinned_peers,
         verified_safety_peers,
         persisted_epoch_hashes,

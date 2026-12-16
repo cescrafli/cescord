@@ -88,6 +88,11 @@ pub enum BgOpResult {
         cipher_bytes: Vec<u8>,
         expected_blake3: [u8; 32],
     },
+    HistoryBatchDecrypted {
+        channel_id: ChannelId,
+        messages: Vec<DecryptedChatMessage>,
+        unlocked_attachments: Vec<([u8; 32], EncryptedAttachmentRef)>,
+    },
     ImageDecoded(DecodedImageReady),
     AudioDevicesListed {
         inputs: Vec<String>,
@@ -194,13 +199,17 @@ pub struct ActiveSession {
     pub epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
+    pub known_server_epochs: HashMap<ChannelId, EpochId>,
+    pub loaded_history_channels: HashSet<ChannelId>,
     pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
+    pub last_epoch_sync_req: HashMap<ChannelId, (EpochId, Instant)>,
     pub equivocation_alerts: Vec<String>,
     pub kicked_users: HashSet<UserId>,
-    pub pending_kick_rotations: HashMap<ChannelId, (UserId, Instant)>,
+    pub pending_kick_rotations: HashMap<ChannelId, (UserId, UserId, Instant)>,
     pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
     pub pending_outgoing: HashMap<ChannelId, Vec<QueuedE2eeWrite>>,
     pub pending_decrypt_raw: Vec<EncryptedChatMessage>,
+    pub pending_history_raw: HashMap<ChannelId, Vec<EncryptedChatMessage>>,
     pub pending_edit_retries: Vec<PendingEditRetry>,
     pub pending_uploads: HashMap<u64, EncryptedUploadTicket>,
     pub attachment_keys: HashMap<[u8; 32], EncryptedAttachmentRef>,
@@ -234,7 +243,7 @@ pub struct ActiveSession {
     pub next_transfer_id: u64,
     pub pending_attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
     pub requested_attachments: HashMap<[u8; 32], bool>,
-    pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>)>,
+    pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>, Instant)>,
     pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
     pub file_download_order: VecDeque<[u8; 32]>,
     pub pending_save_dialog_hash: Option<[u8; 32]>,
@@ -331,6 +340,20 @@ impl ActiveSession {
         self.file_downloads.insert(hash, (filename, data));
     }
 
+    /// Registers an attachment download request cleanly so unsolicited server downloads are rejected.
+    pub fn request_attachment_download(&mut self, hash: [u8; 32], save_dialog: bool) {
+        if save_dialog {
+            self.pending_save_dialog_hash = Some(hash);
+        }
+        let already_in_flight = self.inflight_downloads.contains_key(&hash);
+        if self.requested_attachments.insert(hash, true).is_none()
+            || (save_dialog && !already_in_flight)
+        {
+            self.conn
+                .send(cescord_proto::ControlClientFrame::DownloadAttachment { hash });
+        }
+    }
+
     pub fn request_audio_devices_refresh(&mut self) {
         if self.audio_devices_loading {
             return;
@@ -338,8 +361,22 @@ impl ActiveSession {
         self.audio_devices_loading = true;
         let tx = self.bg_tx.clone();
         let wakeup = Arc::clone(&self.wakeup);
-        self.rt_handle.spawn_blocking(move || {
-            let (inputs, outputs) = crate::audio::list_audio_devices();
+        self.rt_handle.spawn(async move {
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            let _ = std::thread::Builder::new()
+                .name("cescord-audio-probe".into())
+                .spawn(move || {
+                    let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        crate::audio::list_audio_devices,
+                    ))
+                    .unwrap_or_default();
+                    let _ = res_tx.send(listed);
+                });
+            let (inputs, outputs) = tokio::time::timeout(std::time::Duration::from_secs(3), res_rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             let _ = tx.send(BgOpResult::AudioDevicesListed { inputs, outputs });
             if let Ok(g) = wakeup.read()
                 && let Some(cb) = g.as_ref()

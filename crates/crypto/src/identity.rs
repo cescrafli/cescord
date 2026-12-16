@@ -9,7 +9,6 @@ use ml_dsa::{
     SigningKey as PqSigningKey, VerifyingKey as PqVerifyingKey, signature::Verifier as _,
 };
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed, kem::KeyExport};
-use std::sync::Arc;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -166,7 +165,9 @@ impl HybridServerIdentity {
 }
 
 /// Long-term E2EE user identity combining signing (`Ed25519 + ML-DSA-65`) and KEM (`X25519 + ML-KEM-768`).
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// Secret signing/decapsulation keys are owned exclusively in `Box` allocations (zero `Arc` sharing)
+/// so every dropped clone zeroizes its private key material immediately.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct HybridUserIdentity {
     ed_seed: [u8; 32],
     pq_seed: [u8; 32],
@@ -177,11 +178,22 @@ pub struct HybridUserIdentity {
     #[zeroize(skip)]
     cached_fp: [u8; 32],
     #[zeroize(skip)]
-    cached_ed_sk: Arc<EdSigningKey>,
+    cached_ed_sk: Box<EdSigningKey>,
     #[zeroize(skip)]
-    cached_pq_sk: Arc<PqSigningKey<MlDsa65>>,
+    cached_pq_sk: Box<PqSigningKey<MlDsa65>>,
     #[zeroize(skip)]
-    cached_mlkem_dk: Arc<DecapsulationKey<MlKem768>>,
+    cached_mlkem_dk: Box<DecapsulationKey<MlKem768>>,
+}
+
+impl Clone for HybridUserIdentity {
+    fn clone(&self) -> Self {
+        Self::from_seeds(
+            self.ed_seed,
+            self.pq_seed,
+            self.x25519_seed,
+            self.mlkem_seed,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -226,9 +238,9 @@ impl HybridUserIdentity {
             mlkem_seed,
             cached_pub: CachedPubKeys(pub_keys),
             cached_fp,
-            cached_ed_sk: Arc::new(ed_sk),
-            cached_pq_sk: Arc::new(pq_sk),
-            cached_mlkem_dk: Arc::new(mlkem_dk),
+            cached_ed_sk: Box::new(ed_sk),
+            cached_pq_sk: Box::new(pq_sk),
+            cached_mlkem_dk: Box::new(mlkem_dk),
         }
     }
 
@@ -250,10 +262,9 @@ impl HybridUserIdentity {
         out
     }
 
-    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != 160 {
-            return Err("Ukuran vault kunci identitas user tidak valid (harus 160 byte).".into());
-        }
+    /// Builds a deterministic identity directly from a fixed 160-byte seed array
+    /// (`ed_seed[32] || pq_seed[32] || x25519_seed[32] || mlkem_seed[64]`).
+    pub fn from_seed_bytes(bytes: &[u8; 160]) -> Self {
         let mut ed_seed = [0u8; 32];
         let mut pq_seed = [0u8; 32];
         let mut x25519_seed = [0u8; 32];
@@ -262,7 +273,14 @@ impl HybridUserIdentity {
         pq_seed.copy_from_slice(&bytes[32..64]);
         x25519_seed.copy_from_slice(&bytes[64..96]);
         mlkem_seed.copy_from_slice(&bytes[96..160]);
-        Ok(Self::from_seeds(ed_seed, pq_seed, x25519_seed, mlkem_seed))
+        Self::from_seeds(ed_seed, pq_seed, x25519_seed, mlkem_seed)
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let fixed: &[u8; 160] = bytes.try_into().map_err(|_| {
+            "Ukuran vault kunci identitas user tidak valid (harus 160 byte).".to_string()
+        })?;
+        Ok(Self::from_seed_bytes(fixed))
     }
 
     pub fn x25519_secret(&self) -> X25519StaticSecret {

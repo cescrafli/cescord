@@ -396,10 +396,10 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
                 "Key Exchange (KEM)   : X25519 + NIST FIPS 203 ML-KEM-768 (Transport & Group Wrap)",
             );
             ui.label(
-                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Transcript-Bound AuthProof)",
+                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Handshake, Epoch & Chat)",
             );
             ui.label(
-                "E2EE Text & Voice     : Per-Channel Epoch Key + Sender KDF (ChaCha20-Poly1305)",
+                "E2EE Text & Voice     : Epoch KEM + 128B Padded Text + Ed25519 Voice (ChaCha20-Poly1305)",
             );
             ui.label(
                 "Dual-Level TOFU       : Server Pinning + Per-User Bundle Pinning + Sealed Key Vault",

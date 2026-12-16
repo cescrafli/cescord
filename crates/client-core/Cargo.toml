@@ -2,6 +2,7 @@
 name = "cescord-client-core"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 cescord-proto.workspace = true
@@ -20,4 +21,8 @@ image.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
-cescord-server = { path = "../server" }
+cescord-server = { path = "../server", version = "0.2.0" }
+
+[[bench]]
+name = "audio_latency"
+harness = false

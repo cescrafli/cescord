@@ -510,8 +510,8 @@ mod tests {
     use redb::ReadableDatabase;
 
     #[test]
-    fn migrates_legacy_v2_redb_atomically_to_v5() {
-        let dir = std::env::temp_dir().join(format!("cescord_mig_v5_{}", now_unix_ms()));
+    fn migrates_legacy_v2_and_v4_redb_atomically_to_v6() {
+        let dir = std::env::temp_dir().join(format!("cescord_mig_v6_{}", now_unix_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test_v2.redb");
@@ -585,10 +585,119 @@ mod tests {
         }
 
         ensure_migrated_and_seeded(&db, "Legacy").unwrap();
-        let rtx = db.begin_read().unwrap();
-        let mt = rtx.open_table(MESSAGES_TABLE).unwrap();
-        assert!(mt.get((1, 1)).unwrap().is_some());
-        assert!(mt.get((1, 2)).unwrap().is_none());
+        {
+            let rtx = db.begin_read().unwrap();
+            let mt = rtx.open_table(MESSAGES_TABLE).unwrap();
+            assert!(mt.get((1, 1)).unwrap().is_some());
+            assert!(mt.get((1, 2)).unwrap().is_none());
+        }
+        drop(db);
+
+        // Explicit v4 -> v6 schema upgrade: SystemNotice preserved, unsigned v4 E2EE row cleared.
+        #[derive(serde::Serialize)]
+        struct WriteV4Payload {
+            epoch: u64,
+            sender_seq: u64,
+            ciphertext: Vec<u8>,
+        }
+        #[derive(serde::Serialize)]
+        enum WriteV4Body {
+            SystemNotice(String),
+            E2ee(WriteV4Payload),
+        }
+        #[derive(serde::Serialize)]
+        struct WriteV4Msg {
+            id: MessageId,
+            channel_id: ChannelId,
+            sender_id: UserId,
+            sender_name: String,
+            sender_color: [u8; 3],
+            timestamp_unix_ms: u64,
+            edited_at_ms: Option<u64>,
+            pinned: bool,
+            payload: WriteV4Body,
+            reactions: Vec<ReactionCount>,
+        }
+
+        let db_v4_path = dir.join("test_v4.redb");
+        let db4 = Database::create(&db_v4_path).unwrap();
+        {
+            let wtx = db4.begin_write().unwrap();
+            wtx.open_table(META_TABLE)
+                .unwrap()
+                .insert("schema_version", 4u32.to_le_bytes().as_slice())
+                .unwrap();
+            wtx.open_table(GUILDS_TABLE)
+                .unwrap()
+                .insert(
+                    1,
+                    postcard::to_allocvec(&GuildInfo {
+                        id: 1,
+                        name: "V4 Guild".into(),
+                        motto: "v4".into(),
+                        badge_text: "V4".into(),
+                    })
+                    .unwrap()
+                    .as_slice(),
+                )
+                .unwrap();
+            let mut mt = wtx.open_table(MESSAGES_TABLE).unwrap();
+            mt.insert(
+                (1, 1),
+                postcard::to_allocvec(&WriteV4Msg {
+                    id: 1,
+                    channel_id: 1,
+                    sender_id: 0,
+                    sender_name: "System".into(),
+                    sender_color: [1, 2, 3],
+                    timestamp_unix_ms: 100,
+                    edited_at_ms: None,
+                    pinned: false,
+                    payload: WriteV4Body::SystemNotice("v4 notice kept".into()),
+                    reactions: vec![],
+                })
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+            mt.insert(
+                (1, 2),
+                postcard::to_allocvec(&WriteV4Msg {
+                    id: 2,
+                    channel_id: 1,
+                    sender_id: 7,
+                    sender_name: "Bob".into(),
+                    sender_color: [9, 9, 9],
+                    timestamp_unix_ms: 200,
+                    edited_at_ms: None,
+                    pinned: false,
+                    payload: WriteV4Body::E2ee(WriteV4Payload {
+                        epoch: 1,
+                        sender_seq: 4,
+                        ciphertext: vec![1, 2, 3],
+                    }),
+                    reactions: vec![],
+                })
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+            drop(mt);
+            wtx.commit().unwrap();
+        }
+        ensure_migrated_and_seeded(&db4, "V4").unwrap();
+        let rtx4 = db4.begin_read().unwrap();
+        let mt4 = rtx4.open_table(MESSAGES_TABLE).unwrap();
+        assert!(mt4.get((1, 1)).unwrap().is_some());
+        assert!(mt4.get((1, 2)).unwrap().is_none());
+        let meta4 = rtx4.open_table(META_TABLE).unwrap();
+        let ver4 = meta4.get("schema_version").unwrap().unwrap();
+        let mut ver_arr = [0u8; 4];
+        ver_arr.copy_from_slice(&ver4.value()[..4]);
+        assert_eq!(u32::from_le_bytes(ver_arr), SCHEMA_VERSION_CURRENT);
+        drop(rtx4);
+        drop(db4);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

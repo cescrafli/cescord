@@ -1,0 +1,292 @@
+use crate::core::state::{AppController, AuthTab, SessionMode};
+use crate::net::{AuthRequest, ClientEvent, connect_client, spawn_local_server};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Clone, Copy)]
+enum LocalServerPlan {
+    None,
+    EnsureRunning,
+    ProbeThenSpawn,
+}
+
+impl AppController {
+    pub fn new(rt: Arc<Runtime>, data_root: PathBuf) -> Self {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let trust_store = crate::store::TofuTrustStore::open(&data_root.join("client"))
+            .ok()
+            .map(Arc::new);
+        let saved_session = trust_store
+            .as_ref()
+            .and_then(|s| s.load_last_session().ok().flatten())
+            .map(|(sess, tok)| (sess, Zeroizing::new(tok)));
+
+        let (auth_tab, server_addr_input, username_input) =
+            if let Some((ref saved, _)) = saved_session {
+                (
+                    AuthTab::Login,
+                    saved.server_addr.clone(),
+                    saved.username.clone(),
+                )
+            } else {
+                (AuthTab::Register, "127.0.0.1:4242".into(), "cescr".into())
+            };
+
+        Self {
+            rt,
+            data_root,
+            trust_store,
+            local_server: None,
+            event_tx,
+            event_rx,
+            wakeup: Arc::new(StdRwLock::new(None)),
+            auth_tab,
+            server_addr_input,
+            username_input,
+            display_name_input: "Bos Bebek".into(),
+            password_input: String::new(),
+            password_confirm_input: String::new(),
+            duck_color_rgb: [245, 195, 65],
+            saved_session,
+            banner_message: None,
+            tofu_conflict: None,
+            pending_identity: None,
+            pending_pinned_peers: Vec::new(),
+            pending_verified_safety: HashSet::new(),
+            pending_epoch_hashes: HashMap::new(),
+            pending_epoch_prev_hashes: HashMap::new(),
+            pending_conn: None,
+            pending_auth: None,
+            pending_connect_task: None,
+            reconnect_attempts: 0,
+            next_reconnect_at: None,
+            manual_disconnect: false,
+            session: SessionMode::Disconnected,
+        }
+    }
+
+    pub fn build_auth_request(&self) -> Result<AuthRequest, String> {
+        if self.username_input.trim().is_empty() || self.password_input.is_empty() {
+            return Err("Username dan password wajib diisi.".into());
+        }
+        if matches!(self.auth_tab, AuthTab::Register)
+            && self.password_input != self.password_confirm_input
+        {
+            return Err("Konfirmasi password tidak cocok.".into());
+        }
+        match self.auth_tab {
+            AuthTab::Login => Ok(AuthRequest::Login {
+                username: self.username_input.trim().to_string(),
+                password: self.password_input.clone(),
+            }),
+            AuthTab::Register => Ok(AuthRequest::Register {
+                username: self.username_input.trim().to_string(),
+                display_name: self.display_name_input.trim().to_string(),
+                password: self.password_input.clone(),
+                duck_color: self.duck_color_rgb,
+            }),
+        }
+    }
+
+    pub fn clear_password_buffers(&mut self) {
+        self.password_input.zeroize();
+        self.password_confirm_input.zeroize();
+    }
+
+    fn spawn_connect_worker(
+        &mut self,
+        initial_addr: String,
+        auth: AuthRequest,
+        accept_changed_tofu: bool,
+        local_plan: LocalServerPlan,
+    ) {
+        self.clear_password_buffers();
+        self.manual_disconnect = false;
+        self.next_reconnect_at = None;
+        if let Some(prev) = self.pending_connect_task.take() {
+            prev.abort();
+        }
+        self.banner_message = None;
+        self.tofu_conflict = None;
+        self.pending_conn = None;
+        self.pending_identity = None;
+        self.pending_pinned_peers.clear();
+        self.pending_verified_safety.clear();
+        self.pending_epoch_hashes.clear();
+        self.pending_epoch_prev_hashes.clear();
+        self.pending_auth = Some(auth.clone());
+        self.server_addr_input = initial_addr.clone();
+        self.session = SessionMode::Connecting(initial_addr.clone());
+
+        let tx = self.event_tx.clone();
+        let store = self.trust_store.clone();
+        let data_root = self.data_root.clone();
+        let wakeup = Arc::clone(&self.wakeup);
+
+        let handle = self.rt.spawn(async move {
+            let mut target_addr = initial_addr;
+            let should_spawn = match local_plan {
+                LocalServerPlan::None => false,
+                LocalServerPlan::EnsureRunning => true,
+                LocalServerPlan::ProbeThenSpawn => !tokio::time::timeout(
+                    Duration::from_millis(250),
+                    tokio::net::TcpStream::connect(&target_addr),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok()),
+            };
+
+            if should_spawn {
+                let sdir = data_root.join("server");
+                match tokio::task::spawn_blocking(move || spawn_local_server(&sdir, "CesCord HQ"))
+                    .await
+                {
+                    Ok(Ok(proc)) => {
+                        target_addr = proc.tcp_addr.clone();
+                        let _ = tx.send(ClientEvent::LocalServerStarted(Box::new(proc)));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(ClientEvent::Disconnected(format!(
+                            "Gagal menyalakan server lokal: {e}"
+                        )));
+                        Self::fire_wakeup(&wakeup);
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ClientEvent::Disconnected(format!(
+                            "Gagal join worker server lokal: {e}"
+                        )));
+                        Self::fire_wakeup(&wakeup);
+                        return;
+                    }
+                }
+            }
+
+            let local_store = if let Some(s) = store {
+                Some(s)
+            } else {
+                let client_dir = data_root.join("client");
+                tokio::task::spawn_blocking(move || {
+                    crate::store::TofuTrustStore::open(&client_dir).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::new)
+            };
+
+            if let Err(err) = connect_client(
+                &target_addr,
+                auth,
+                local_store,
+                accept_changed_tofu,
+                tx.clone(),
+            )
+            .await
+            {
+                let _ = tx.send(ClientEvent::Disconnected(err));
+            }
+            Self::fire_wakeup(&wakeup);
+        });
+        self.pending_connect_task = Some(handle);
+    }
+
+    fn fire_wakeup(wakeup: &crate::core::state::WakeupSlot) {
+        if let Ok(g) = wakeup.read()
+            && let Some(cb) = g.as_ref()
+        {
+            cb();
+        }
+    }
+
+    /// Starts or reuses the managed local server asynchronously without stalling the GUI thread.
+    pub fn start_local_server_and_connect(&mut self) {
+        let auth = match self.build_auth_request() {
+            Ok(a) => a,
+            Err(e) => {
+                self.banner_message = Some((e, true));
+                return;
+            }
+        };
+        if let Some(ref proc) = self.local_server {
+            let addr = proc.tcp_addr.clone();
+            self.spawn_connect_worker(addr, auth, false, LocalServerPlan::None);
+        } else {
+            self.spawn_connect_worker(
+                "127.0.0.1:4242".into(),
+                auth,
+                false,
+                LocalServerPlan::EnsureRunning,
+            );
+        }
+    }
+
+    pub fn quick_resume_saved_session(&mut self, host_local_first: bool) {
+        let Some((saved, tok)) = self.saved_session.clone() else {
+            return;
+        };
+        let auth = AuthRequest::LoginWithToken {
+            username: saved.username.clone(),
+            token: *tok,
+        };
+        let plan = if host_local_first
+            && self.local_server.is_none()
+            && saved.server_addr.starts_with("127.0.0.1:")
+        {
+            LocalServerPlan::ProbeThenSpawn
+        } else {
+            LocalServerPlan::None
+        };
+        self.spawn_connect_worker(saved.server_addr, auth, false, plan);
+    }
+
+    pub fn begin_connect(&mut self, auth: AuthRequest, accept_changed_tofu: bool) {
+        let addr = self.server_addr_input.trim().to_string();
+        if addr.is_empty() {
+            self.banner_message = Some(("Alamat server tidak boleh kosong.".into(), true));
+            return;
+        }
+        self.spawn_connect_worker(addr, auth, accept_changed_tofu, LocalServerPlan::None);
+    }
+
+    pub fn logout(&mut self) {
+        self.manual_disconnect = true;
+        self.reconnect_attempts = 0;
+        self.next_reconnect_at = None;
+        self.clear_password_buffers();
+        if let Some(prev) = self.pending_connect_task.take() {
+            prev.abort();
+        }
+        if let Some(ref store) = self.trust_store {
+            let _ = store.clear_last_session();
+        }
+        self.saved_session = None;
+        self.pending_conn = None;
+        self.session = SessionMode::Disconnected;
+    }
+
+    pub fn poll_reconnect(&mut self) {
+        let Some(at) = self.next_reconnect_at else {
+            return;
+        };
+        if Instant::now() < at || !matches!(self.session, SessionMode::Disconnected) {
+            return;
+        }
+        self.next_reconnect_at = None;
+        if let Some((saved, tok)) = self.saved_session.clone() {
+            self.server_addr_input = saved.server_addr;
+            self.begin_connect(
+                AuthRequest::LoginWithToken {
+                    username: saved.username,
+                    token: *tok,
+                },
+                false,
+            );
+        }
+    }
+}

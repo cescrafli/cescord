@@ -251,11 +251,6 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
             for b in &snapshot.peer_bundles {
                 validate_public_keys(&b.keys)?;
             }
-            for m in &snapshot.recent_messages {
-                if let MessageBody::E2ee(ref env) = m.payload {
-                    validate_chat_payload(env)?;
-                }
-            }
         }
         ControlServerFrame::PeerBundleUpdated(b) => validate_public_keys(&b.keys)?,
         ControlServerFrame::GroupEpochConfirmed(ep)

@@ -38,7 +38,6 @@ pub struct ServerSnapshot {
     pub users: Vec<UserProfile>,
     pub peer_bundles: Vec<UserPublicBundle>,
     pub active_channel_epochs: Vec<(ChannelId, EpochId)>,
-    pub recent_messages: Vec<EncryptedChatMessage>,
 }
 
 /// Authenticated TCP Control + Text Plane requests.

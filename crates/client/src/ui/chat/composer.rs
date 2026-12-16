@@ -7,7 +7,9 @@ use cescord_client_core::core::state::{ActiveSession, BgOpResult};
 use cescord_client_core::core::{
     seal_and_send_upload_op, send_active_message, upload_file_for_session,
 };
-use cescord_proto::{ChannelInfo, ChannelKind, ControlClientFrame, MAX_PLAINTEXT_BODY_LEN};
+use cescord_proto::{
+    ChannelInfo, ChannelKind, ControlClientFrame, MAX_ATTACHMENT_BYTES, MAX_PLAINTEXT_BODY_LEN,
+};
 use egui::{Align, Button, Color32, Frame, Key, Layout, Modifiers, Panel, RichText, Vec2};
 use std::sync::Arc;
 
@@ -204,9 +206,46 @@ fn spawn_async_pick_and_upload(sess: &ActiveSession, tid: u64) {
             return;
         };
         let fname = handle.file_name();
-        let bytes = handle.read().await;
+        let path = handle.path().to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
-            seal_and_send_upload_op(channel_id, sender_id, tid, fname, &bytes, &tx, &wakeup);
+            match std::fs::metadata(&path) {
+                Ok(md) if md.len() > 0 && md.len() as usize <= MAX_ATTACHMENT_BYTES => {}
+                Ok(_) => {
+                    let _ = tx.send(BgOpResult::Error(
+                        "Ukuran file harus antara 1 byte sampai 8 MiB.".into(),
+                    ));
+                    if let Ok(g) = wakeup.read()
+                        && let Some(cb) = g.as_ref()
+                    {
+                        cb();
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(BgOpResult::Error(format!("Gagal mengakses file: {e}")));
+                    if let Ok(g) = wakeup.read()
+                        && let Some(cb) = g.as_ref()
+                    {
+                        cb();
+                    }
+                    return;
+                }
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    seal_and_send_upload_op(
+                        channel_id, sender_id, tid, fname, &bytes, &tx, &wakeup,
+                    );
+                }
+                Err(e) => {
+                    let _ = tx.send(BgOpResult::Error(format!("Gagal baca file: {e}")));
+                    if let Ok(g) = wakeup.read()
+                        && let Some(cb) = g.as_ref()
+                    {
+                        cb();
+                    }
+                }
+            }
         })
         .await;
     });

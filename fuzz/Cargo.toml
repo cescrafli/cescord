@@ -12,9 +12,9 @@ name = "cescord_fuzz"
 path = "src/lib.rs"
 
 [dependencies]
-cescord-proto = { path = "../crates/proto" }
-cescord-crypto = { path = "../crates/crypto" }
-cescord-client-core = { path = "../crates/client-core" }
+cescord-proto = { path = "../crates/proto", version = "0.2.0" }
+cescord-crypto = { path = "../crates/crypto", version = "0.2.0" }
+cescord-client-core = { path = "../crates/client-core", version = "0.2.0" }
 chacha20poly1305 = "0.11"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 

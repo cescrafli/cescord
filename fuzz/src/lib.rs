@@ -1,5 +1,55 @@
+use cescord_crypto::group_keys::{ChannelEpochKey, create_epoch_proposal};
+use cescord_crypto::identity::{HybridServerIdentity, HybridUserIdentity};
+use cescord_crypto::transport::{SessionKeyMaterial, derive_hybrid_session_keys};
+use cescord_proto::{GroupEpochProposal, PublicIdentityKeys};
+use std::sync::OnceLock;
+
 #[cfg(not(windows))]
 pub use libfuzzer_sys::fuzz_target;
+
+/// Fixed seed server identity shared between corpus seed synthesis and verification targets.
+pub fn fuzz_server_identity() -> &'static HybridServerIdentity {
+    static SRV: OnceLock<HybridServerIdentity> = OnceLock::new();
+    SRV.get_or_init(|| {
+        HybridServerIdentity::from_seed_bytes(&[0x42u8; 64]).expect("deterministic fuzz server id")
+    })
+}
+
+/// Fixed 160-byte seed user identity + channel 1 epoch fixture shared with `fuzz_crypto_e2ee`.
+pub fn fuzz_epoch_fixture() -> &'static (
+    HybridUserIdentity,
+    PublicIdentityKeys,
+    ChannelEpochKey,
+    GroupEpochProposal,
+) {
+    static FIXTURE: OnceLock<(
+        HybridUserIdentity,
+        PublicIdentityKeys,
+        ChannelEpochKey,
+        GroupEpochProposal,
+    )> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let id = HybridUserIdentity::from_seed_bytes(&[0x24u8; 160]);
+        let pk = id.public_keys();
+        let (ep_key, prop) = create_epoch_proposal(&id, 1, 1, 0, [0u8; 32], 1, &[(1, pk.clone())])
+            .expect("deterministic epoch fixture");
+        (id, pk, ep_key, prop)
+    })
+}
+
+/// Fixed session key bundle shared between corpus seeds and `fuzz_crypto_transport`.
+pub fn fuzz_transport_keys() -> SessionKeyMaterial {
+    let srv_fp = fuzz_server_identity().fingerprint();
+    derive_hybrid_session_keys(
+        &[0x11u8; 32],
+        &[0x22u8; 32],
+        &[0x33u8; 32],
+        &[0x44u8; 32],
+        &[0x55u8; 64],
+        &[0x66u8; 32],
+        srv_fp,
+    )
+}
 
 #[cfg(windows)]
 #[macro_export]
@@ -57,13 +107,17 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(windows)]
 fn default_seeds() -> Vec<Vec<u8>> {
     use cescord_crypto::e2ee_text::seal_chat_payload;
-    use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UdpVoiceSender, seal_voice_e2ee};
-    use cescord_crypto::group_keys::create_epoch_proposal;
-    use cescord_crypto::identity::{HybridServerIdentity, HybridUserIdentity};
-    use cescord_crypto::transport::{client_begin_handshake, server_respond_handshake};
+    use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceSender, seal_voice_e2ee};
+    use cescord_crypto::transport::{
+        DirectionalStreamState, client_begin_handshake, server_respond_handshake,
+    };
     use cescord_proto::{
         ControlClientFrame, ControlServerFrame, MAX_UDP_PACKET_LEN, PlainChatContent, SoundEffect,
         UdpVoiceWire, VoicePayloadKind, codec::encode_bounded,
+    };
+    use chacha20poly1305::{
+        ChaCha20Poly1305, KeyInit, Nonce,
+        aead::{Aead, Payload},
     };
 
     let mut seeds = vec![
@@ -85,8 +139,9 @@ fn default_seeds() -> Vec<Vec<u8>> {
         "🦆🦀✨ **teks** @hansip #warung".as_bytes().to_vec(),
     ];
 
-    // Seed valid postcard v6 wire frames, handshakes, and signed E2EE payloads so mutators
-    // immediately reach deep cryptographic & validator logic instead of stopping at outer length checks.
+    // Seed valid postcard v6 wire frames, handshakes, and signed E2EE payloads using the SAME
+    // deterministic keys as fuzz targets so mutators pierce directly into AEAD & deserialization.
+    let srv_id = fuzz_server_identity();
     if let Ok((_hs_st, client_hello)) = client_begin_handshake() {
         if let Ok(b) = postcard::to_allocvec(&client_hello) {
             let mut framed = (b.len() as u32).to_le_bytes().to_vec();
@@ -94,67 +149,86 @@ fn default_seeds() -> Vec<Vec<u8>> {
             seeds.push(b);
             seeds.push(framed);
         }
-        if let Ok(srv_id) = HybridServerIdentity::generate()
-            && let Ok((server_hello, keys)) = server_respond_handshake(&srv_id, &client_hello)
+        if let Ok((server_hello, _)) = server_respond_handshake(srv_id, &client_hello)
+            && let Ok(b) = postcard::to_allocvec(&server_hello)
         {
-            if let Ok(b) = postcard::to_allocvec(&server_hello) {
-                seeds.push(b);
-            }
-            let mut udp_c2s = UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S);
-            if let Ok(ka) = encode_bounded(
-                &UdpVoiceWire::KeepAlive { channel_id: 2 },
-                MAX_UDP_PACKET_LEN,
-            ) && let Ok(pkt) = udp_c2s.seal_packet(1, &ka)
-            {
-                seeds.push(pkt);
-            }
+            seeds.push(b);
         }
     }
 
-    if let Ok(user_id) = HybridUserIdentity::generate() {
-        let pk = user_id.public_keys();
-        if let Ok((ep_key, prop)) =
-            create_epoch_proposal(&user_id, 1, 2, 0, [0u8; 32], 1, &[(1, pk)])
-        {
-            if let Ok(b) = postcard::to_allocvec(&prop) {
-                seeds.push(b);
-            }
-            let plain = PlainChatContent {
-                body: "valid v6 seed".into(),
-                reply_to: None,
-                attachment: None,
-            };
-            if let Ok(env) = seal_chat_payload(&ep_key, &user_id, 1, 42, 0, &plain) {
-                if let Ok(b) = postcard::to_allocvec(&env) {
-                    seeds.push(b);
-                }
-                if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::SendMessage {
-                    channel_id: 2,
-                    envelope: env,
-                    blob_hashes: Vec::new(),
-                }) {
-                    seeds.push(b);
-                }
-            }
-            if let Ok(vpkt) = seal_voice_e2ee(
-                &ep_key,
-                &user_id,
-                1,
-                42,
-                0,
-                &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
-            ) {
-                if let Ok(b) = postcard::to_allocvec(&vpkt) {
-                    seeds.push(b);
-                }
-                if let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(vpkt)) {
-                    seeds.push(b);
-                }
-            }
-            if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::ProposeGroupEpoch(prop)) {
-                seeds.push(b);
-            }
+    let keys = fuzz_transport_keys();
+    let mut udp_c2s = UdpVoiceSender::new(keys.c2s_udp_voice_cipher.clone(), UDP_DIR_C2S);
+    let mut udp_s2c = UdpVoiceSender::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C);
+    if let Ok(ka) = encode_bounded(
+        &UdpVoiceWire::KeepAlive { channel_id: 1 },
+        MAX_UDP_PACKET_LEN,
+    ) {
+        if let Ok(pkt) = udp_c2s.seal_packet(1, &ka) {
+            seeds.push(pkt);
         }
+        if let Ok(pkt) = udp_s2c.seal_packet(1, &ka) {
+            seeds.push(pkt);
+        }
+    }
+    let mut tcp_tx = DirectionalStreamState::new(keys.c2s_tcp_cipher, keys.rekey_chain_key, "c2s");
+    if let Ok(ping_bytes) = postcard::to_allocvec(&ControlClientFrame::Ping(123))
+        && let Ok(sealed) = tcp_tx.seal_bytes(&ping_bytes)
+    {
+        seeds.push(sealed);
+    }
+
+    let (user_id, _pk, ep_key, prop) = fuzz_epoch_fixture();
+    if let Ok(b) = postcard::to_allocvec(prop) {
+        seeds.push(b);
+    }
+    let plain = PlainChatContent {
+        body: "valid v6 seed".into(),
+        reply_to: None,
+        attachment: None,
+    };
+    if let Ok(env) = seal_chat_payload(ep_key, user_id, 1, 42, 0, &plain) {
+        if let Ok(b) = postcard::to_allocvec(&env) {
+            seeds.push(b);
+        }
+        if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::SendMessage {
+            channel_id: 1,
+            envelope: env,
+            blob_hashes: Vec::new(),
+        }) {
+            seeds.push(b);
+        }
+    }
+    if let Ok(vpkt) = seal_voice_e2ee(
+        ep_key,
+        user_id,
+        1,
+        42,
+        0,
+        &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
+    ) {
+        if let Ok(b) = postcard::to_allocvec(&vpkt) {
+            seeds.push(b);
+        }
+        if let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(vpkt)) {
+            seeds.push(b);
+        }
+    }
+    if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::ProposeGroupEpoch(prop.clone())) {
+        seeds.push(b);
+    }
+    // Valid attachment AEAD seed matching fuzz_crypto_e2ee key `[0x11;32]` & nonce `[0x22;12]`.
+    let mut att_aad = [0u8; 25];
+    att_aad[..9].copy_from_slice(b"CCORDATT4");
+    att_aad[9..17].copy_from_slice(&1u64.to_le_bytes());
+    att_aad[17..25].copy_from_slice(&1u64.to_le_bytes());
+    if let Ok(att_ct) = ChaCha20Poly1305::new((&[0x11u8; 32]).into()).encrypt(
+        &Nonce::from([0x22u8; 12]),
+        Payload {
+            msg: b"fuzz attachment plaintext",
+            aad: &att_aad,
+        },
+    ) {
+        seeds.push(att_ct);
     }
     if let Ok(b) = postcard::to_allocvec(&ControlServerFrame::AttachmentDownloadChunk {
         hash: [0x11u8; 32],
@@ -344,4 +418,72 @@ where
     }
 
     println!("[fuzz/{target_name}] OK: {runs} runs passed without panic (seed={seed})");
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+    use cescord_crypto::e2ee_text::{decrypt_attachment_bytes, open_chat_payload_stateless};
+    use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UdpVoiceReceiver, open_voice_e2ee_stateless};
+    use cescord_crypto::transport::DirectionalStreamState;
+    use cescord_proto::codec::decode_bounded;
+    use cescord_proto::{
+        EncryptedChatPayload, MAX_SERVER_FRAME_LEN, MAX_UDP_PACKET_LEN, VoiceE2eePacket,
+    };
+
+    #[test]
+    fn deterministic_fuzz_seeds_pierce_signatures_and_aead_layers() {
+        let seeds = default_seeds();
+        let (_id, pk, ep_key, _) = fuzz_epoch_fixture();
+        let keys = fuzz_transport_keys();
+
+        let chat_ok = seeds.iter().any(|s| {
+            decode_bounded::<EncryptedChatPayload>(s, MAX_SERVER_FRAME_LEN)
+                .ok()
+                .and_then(|p| open_chat_payload_stateless(ep_key, pk, 1, &p).ok())
+                .is_some()
+        });
+        assert!(
+            chat_ok,
+            "fuzz_crypto_e2ee seed corpus must pierce ML-DSA-65 + AEAD into Ok(PlainChatContent)"
+        );
+
+        let voice_ok = seeds.iter().any(|s| {
+            decode_bounded::<VoiceE2eePacket>(s, MAX_UDP_PACKET_LEN)
+                .ok()
+                .and_then(|v| open_voice_e2ee_stateless(ep_key, &pk.ed25519_vk, &v).ok())
+                .is_some()
+        });
+        assert!(
+            voice_ok,
+            "fuzz_crypto_e2ee seed corpus must pierce Ed25519 + AEAD into Ok(VoicePayloadKind)"
+        );
+
+        let att_ok = seeds
+            .iter()
+            .any(|s| decrypt_attachment_bytes(s, &[0x11u8; 32], &[0x22u8; 12], 1, 1).is_ok());
+        assert!(att_ok, "attachment AEAD seed must decrypt cleanly");
+
+        let udp_ok = seeds.iter().any(|s| {
+            let mut rx = UdpVoiceReceiver::new(keys.c2s_udp_voice_cipher.clone(), UDP_DIR_C2S);
+            rx.open_packet(1, s).is_ok()
+        });
+        assert!(
+            udp_ok,
+            "fuzz_crypto_transport UDP C2S seed must open cleanly"
+        );
+
+        let tcp_ok = seeds.iter().any(|s| {
+            let mut rx = DirectionalStreamState::new(
+                keys.c2s_tcp_cipher.clone(),
+                keys.rekey_chain_key.clone(),
+                "c2s",
+            );
+            rx.open_bytes(s).is_ok()
+        });
+        assert!(
+            tcp_ok,
+            "fuzz_crypto_transport TCP seed must decrypt cleanly"
+        );
+    }
 }

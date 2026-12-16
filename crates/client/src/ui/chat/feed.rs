@@ -159,12 +159,8 @@ pub fn render_message_feed(
         sess.ui.editing_draft.clear();
     }
     for req_hash in actions.download_hashes {
-        if let std::collections::hash_map::Entry::Vacant(e) =
-            sess.requested_attachments.entry(req_hash)
-        {
-            e.insert(true);
-            sess.conn
-                .send(ControlClientFrame::DownloadAttachment { hash: req_hash });
+        if !sess.requested_attachments.contains_key(&req_hash) {
+            sess.request_attachment_download(req_hash, false);
         }
     }
     if let Some((fname, data)) = actions.save_file_now {
@@ -189,9 +185,7 @@ pub fn render_message_feed(
         });
     }
     if let Some(hash) = actions.request_save_download {
-        sess.pending_save_dialog_hash = Some(hash);
-        sess.conn
-            .send(ControlClientFrame::DownloadAttachment { hash });
+        sess.request_attachment_download(hash, true);
     }
     for frame in actions.frames {
         sess.conn.send(frame);

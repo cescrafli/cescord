@@ -15,7 +15,7 @@ pub use voice_client::SharedVoiceCrypto;
 pub enum ClientEvent {
     LocalServerStarted(Box<LocalServerProcess>),
     SessionContext {
-        identity: HybridUserIdentity,
+        identity: Box<HybridUserIdentity>,
         pinned_peers: Vec<(UserId, [u8; 32])>,
         verified_safety_peers: HashSet<UserId>,
         persisted_epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,

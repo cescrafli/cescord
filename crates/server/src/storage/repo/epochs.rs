@@ -357,6 +357,17 @@ impl<'a> EpochsRepo<'a> {
         from_epoch: EpochId,
         max_count: usize,
     ) -> Result<Vec<SignedGroupEpoch>, String> {
+        self.load_channel_epochs_byte_bounded(channel_id, from_epoch, usize::MAX, max_count)
+    }
+
+    /// Loads epochs starting from `from_epoch`, stopping cleanly at `max_bytes` (always returning >= 1).
+    pub fn load_channel_epochs_byte_bounded(
+        &self,
+        channel_id: ChannelId,
+        from_epoch: EpochId,
+        max_bytes: usize,
+        max_count: usize,
+    ) -> Result<Vec<SignedGroupEpoch>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let epochs_tbl = read_txn
             .open_table(CHANNEL_EPOCHS_TABLE)
@@ -365,8 +376,14 @@ impl<'a> EpochsRepo<'a> {
             .range((channel_id, from_epoch)..=(channel_id, u64::MAX))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for entry in range.take(max_count) {
+        let mut total_bytes = 0usize;
+        for entry in range.take(max_count.max(1)) {
             let (_, val) = entry.map_err(|e| e.to_string())?;
+            let row_len = val.value().len() + 32;
+            if !out.is_empty() && total_bytes.saturating_add(row_len) > max_bytes {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(row_len);
             out.push(postcard::from_bytes(val.value()).map_err(|e| e.to_string())?);
         }
         Ok(out)

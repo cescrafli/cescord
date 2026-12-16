@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 const BUCKET_CAP: f64 = 40.0;
 const BUCKET_REFILL: f64 = 15.0;
@@ -49,6 +51,7 @@ async fn check_cost(
 }
 
 /// Handles Text Plane, Hash-Chained Group Epochs, & Channel-Scoped Encrypted Attachment Blobs.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_text_plane_frame(
     frame: ControlClientFrame,
     user_profile: &UserProfile,
@@ -56,6 +59,8 @@ pub async fn handle_text_plane_frame(
     out_tx: &OutboundTx,
     pending_upload: &mut Option<PendingUpload>,
     bucket: &mut TokenBucket,
+    download_tasks: &mut JoinSet<()>,
+    download_semaphore: &Arc<Semaphore>,
 ) -> Result<(), Box<ControlClientFrame>> {
     if pending_upload
         .as_ref()
@@ -401,7 +406,7 @@ pub async fn handle_text_plane_frame(
                 }
                 st.storage
                     .epochs()
-                    .load_channel_epochs_bounded(channel_id, from_epoch, 64)
+                    .load_channel_epochs_byte_bounded(channel_id, from_epoch, 2 * 1024 * 1024, 64)
                     .ok()
             })
             .await
@@ -557,66 +562,81 @@ pub async fn handle_text_plane_frame(
             {
                 return Ok(());
             }
+            let Ok(dl_permit) = Arc::clone(download_semaphore).try_acquire_owned() else {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Maksimal 2 unduhan lampiran berjalan bersamaan.".into(),
+                    ))
+                    .await;
+                return Ok(());
+            };
+
+            // Offload disk verification and 64 KiB chunked streaming onto a bounded per-connection task
+            // so the TCP reader continues processing heartbeats (`Ping`) and live chat without stalls.
             let st = Arc::clone(state);
             let uid = user_profile.id;
-            let res = tokio::task::spawn_blocking(move || {
-                st.storage.blobs().open_verified_blob_for_user(&hash, uid)
-            })
-            .await
-            .map_err(|e| format!("Blob load worker error: {e}"));
+            let tx = out_tx.clone();
+            download_tasks.spawn(async move {
+                let _permit = dl_permit;
+                let res = tokio::task::spawn_blocking(move || {
+                    st.storage.blobs().open_verified_blob_for_user(&hash, uid)
+                })
+                .await
+                .map_err(|e| format!("Blob load worker error: {e}"));
 
-            match res {
-                Ok(Ok((meta, std_file))) => {
-                    if out_tx
-                        .send(ControlServerFrame::AttachmentDownloadStart {
-                            hash,
-                            total_bytes: meta.size_bytes,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return Ok(());
-                    }
-                    let mut file = tokio::fs::File::from_std(std_file);
-                    let mut chunk_buf = vec![0u8; ATTACHMENT_DOWNLOAD_CHUNK_SIZE];
-                    let mut stream_ok = true;
-                    loop {
-                        match file.read(&mut chunk_buf).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if out_tx
-                                    .send(ControlServerFrame::AttachmentDownloadChunk {
-                                        hash,
-                                        data: chunk_buf[..n].to_vec(),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
+                match res {
+                    Ok(Ok((meta, std_file))) => {
+                        if tx
+                            .send_bulk(ControlServerFrame::AttachmentDownloadStart {
+                                hash,
+                                total_bytes: meta.size_bytes,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut file = tokio::fs::File::from_std(std_file);
+                        let mut chunk_buf = vec![0u8; ATTACHMENT_DOWNLOAD_CHUNK_SIZE];
+                        let mut stream_ok = true;
+                        loop {
+                            match file.read(&mut chunk_buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if tx
+                                        .send_bulk(ControlServerFrame::AttachmentDownloadChunk {
+                                            hash,
+                                            data: chunk_buf[..n].to_vec(),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        stream_ok = false;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(ControlServerFrame::ActionError(format!(
+                                            "Gagal membaca chunk lampiran: {e}"
+                                        )))
+                                        .await;
                                     stream_ok = false;
                                     break;
                                 }
                             }
-                            Err(e) => {
-                                let _ = out_tx
-                                    .send(ControlServerFrame::ActionError(format!(
-                                        "Gagal membaca chunk lampiran: {e}"
-                                    )))
-                                    .await;
-                                stream_ok = false;
-                                break;
-                            }
+                        }
+                        if stream_ok {
+                            let _ = tx
+                                .send_bulk(ControlServerFrame::AttachmentDownloadEnd { hash })
+                                .await;
                         }
                     }
-                    if stream_ok {
-                        let _ = out_tx
-                            .send(ControlServerFrame::AttachmentDownloadEnd { hash })
-                            .await;
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = tx.send(ControlServerFrame::ActionError(e)).await;
                     }
                 }
-                Ok(Err(e)) | Err(e) => {
-                    let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
-                }
-            }
+            });
             Ok(())
         }
         ControlClientFrame::LoadOlderMessages {

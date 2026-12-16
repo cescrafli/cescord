@@ -315,10 +315,17 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
     tx_b.send(&ControlClientFrame::DownloadAttachment { hash: hash_8m })
         .await
         .unwrap();
+    tx_b.send(&ControlClientFrame::Ping(0xBEEF_CAFE))
+        .await
+        .unwrap();
     let mut got_dl = Vec::new();
     let mut started = false;
+    let mut got_pong = false;
     loop {
         match rx_b.recv::<ControlServerFrame>().await.unwrap() {
+            ControlServerFrame::Pong(0xBEEF_CAFE) => {
+                got_pong = true;
+            }
             ControlServerFrame::AttachmentDownloadStart { hash, total_bytes }
                 if hash == hash_8m =>
             {
@@ -334,6 +341,18 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
             _ => continue,
         }
     }
+    if !got_pong {
+        loop {
+            if let ControlServerFrame::Pong(0xBEEF_CAFE) = rx_b.recv().await.unwrap() {
+                got_pong = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_pong,
+        "Ping/Pong must be processed during 8 MiB download"
+    );
     assert_eq!(got_dl, ct_8m);
 
     // 3. UDP Voice Relay + Directional C2S/S2C Anti-Reflection:

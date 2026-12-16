@@ -196,15 +196,23 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         c.banner_message = None;
         c.start_local_server_and_connect();
     }
-    render_frames(&mut alice_app, &ctx, 2);
 
-    let srv_addr = alice_app
-        .controller()
-        .local_server
-        .as_ref()
-        .expect("alice local_server")
-        .tcp_addr
-        .clone();
+    let srv_addr = {
+        let srv_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            render_frames(&mut alice_app, &ctx, 1);
+            if let Some(ref srv) = alice_app.controller().local_server {
+                break srv.tcp_addr.clone();
+            }
+            if Instant::now() >= srv_deadline {
+                panic!(
+                    "alice local_server failed to start async: {:?}",
+                    alice_app.controller().banner_message
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     bob.server_addr_input = srv_addr;
     bob.begin_connect(
         AuthRequest::Register {

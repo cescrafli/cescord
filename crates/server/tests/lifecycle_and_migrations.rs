@@ -412,9 +412,42 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         "snapshot must fit comfortably inside MAX_SERVER_FRAME_LEN"
     );
 
-    // Run orphan GC with 0ms max age -> Blob B removed, Blob A preserved!
+    // Byte-bounded epoch pagination caps batch size while always returning >= 1 epoch.
+    let bounded_eps = storage
+        .epochs()
+        .load_channel_epochs_byte_bounded(2, 1, 256, 64)
+        .unwrap();
+    assert!(
+        !bounded_eps.is_empty() && bounded_eps.len() < 20,
+        "byte-bounded loader must return partial page rather than all 20 epochs"
+    );
+
+    // Overwrite corrupt/truncated `.bin` blob on disk cleanly (verifies MoveFileExW replace existing).
+    let (ct_overwrite, _, _) =
+        encrypt_attachment_bytes(b"overwrite check", 2, alice_prof.id).unwrap();
+    let hash_ov = *blake3::hash(&ct_overwrite).as_bytes();
+    let hex_ov: String = hash_ov.iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(
+        dir.0.join("attachments").join(format!("{hex_ov}.bin")),
+        b"truncated",
+    )
+    .unwrap();
+    storage
+        .blobs()
+        .store_blob(
+            2,
+            alice_prof.id,
+            "overwrite.bin",
+            "application/octet-stream",
+            hash_ov,
+            &ct_overwrite,
+        )
+        .unwrap();
+    assert_eq!(storage.blobs().load_blob(&hash_ov).unwrap().1, ct_overwrite);
+
+    // Run orphan GC with 0ms max age -> Blob B & overwrite removed, Blob A preserved!
     let removed = storage.blobs().gc_orphan_blobs(0).unwrap();
-    assert_eq!(removed, 1);
+    assert_eq!(removed, 2);
     assert!(storage.blobs().load_blob(&hash_a).is_ok());
     assert!(storage.blobs().load_blob(&hash_b).is_err());
 

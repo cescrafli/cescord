@@ -72,7 +72,7 @@ impl<'a> BlobsRepo<'a> {
                 f.write_all(bytes)?;
                 f.sync_all()?;
                 drop(f);
-                fs::rename(&tmp_path, &disk_path)
+                crate::storage::atomic_replace_file(&tmp_path, &disk_path)
             })();
             if let Err(e) = write_res {
                 let _ = fs::remove_file(&tmp_path);

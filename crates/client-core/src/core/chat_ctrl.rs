@@ -7,24 +7,30 @@ use cescord_crypto::e2ee_text::{
     decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_stateless,
     seal_chat_payload,
 };
+use cescord_crypto::group_keys::ChannelEpochKey;
 use cescord_proto::{
     ChannelId, ControlClientFrame, EncryptedAttachmentRef, EncryptedChatMessage,
     EncryptedChatPayload, MAX_ATTACHMENT_BYTES, MessageBody, MessageId, PlainChatContent,
     PublicIdentityKeys, ReactionCount, UserId,
 };
 use image::ImageReader;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const MAX_CHANNEL_MESSAGES: usize = 600;
+const MAX_CHANNEL_HISTORY_CACHE: usize = 1200;
 const MAX_PENDING_DECRYPT_QUEUE: usize = 256;
 const MAX_IMAGE_DIM: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 
 pub fn send_active_message(sess: &mut ActiveSession) {
-    let body = sess.ui.draft.trim().to_string();
+    let raw_draft = sess.ui.draft.clone();
+    let body = raw_draft.trim().to_string();
+    let reply_backup = sess.ui.reply_to;
+    let att_backup = sess.pending_attachment.clone();
     let attachment = if let Some((att_cid, _, att)) = sess.pending_attachment.take() {
         if att_cid == sess.selected_channel {
             Some(att)
@@ -35,6 +41,7 @@ pub fn send_active_message(sess: &mut ActiveSession) {
         None
     };
     if body.is_empty() && attachment.is_none() {
+        sess.pending_attachment = att_backup;
         return;
     }
     let ch_id = sess.selected_channel;
@@ -46,7 +53,13 @@ pub fn send_active_message(sess: &mut ActiveSession) {
     sess.ui.draft.clear();
 
     if ensure_channel_epoch(sess, ch_id, false) {
-        encrypt_and_send_now(sess, ch_id, QueuedE2eeWrite::New { content });
+        if let Err(err) = encrypt_and_send_now(sess, ch_id, QueuedE2eeWrite::New { content }) {
+            sess.ui.draft = raw_draft;
+            sess.ui.reply_to = reply_backup;
+            sess.pending_attachment = att_backup;
+            let _ = sess.bg_tx.send(BgOpResult::Error(err));
+            sess.notify_wakeup();
+        }
     } else {
         sess.pending_outgoing
             .entry(ch_id)
@@ -80,7 +93,10 @@ pub fn save_edited_message(
         content,
     };
     if ensure_channel_epoch(sess, ch_id, false) {
-        encrypt_and_send_now(sess, ch_id, write);
+        if let Err(err) = encrypt_and_send_now(sess, ch_id, write) {
+            let _ = sess.bg_tx.send(BgOpResult::Error(err));
+            sess.notify_wakeup();
+        }
     } else {
         sess.pending_outgoing.entry(ch_id).or_default().push(write);
     }
@@ -100,6 +116,13 @@ pub fn switch_text_or_dm_channel(sess: &mut ActiveSession, ch_id: ChannelId, is_
     sess.ui.show_voice_stage = false;
     sess.unread_counts.remove(&ch_id);
     ensure_channel_epoch(sess, ch_id, false);
+    if sess.loaded_history_channels.insert(ch_id) {
+        sess.conn.send(ControlClientFrame::LoadOlderMessages {
+            channel_id: ch_id,
+            before_message_id: u64::MAX,
+            limit: 50,
+        });
+    }
 }
 
 fn detect_mime(fname: &str) -> String {
@@ -227,14 +250,16 @@ fn verified_sender_keys(sess: &ActiveSession, sender_id: UserId) -> Option<Publi
     }
 }
 
-fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: QueuedE2eeWrite) {
+fn encrypt_and_send_now(
+    sess: &mut ActiveSession,
+    ch_id: ChannelId,
+    item: QueuedE2eeWrite,
+) -> Result<(), String> {
     let Some(epoch_key) = sess.keyring.active_key(ch_id).cloned() else {
         sess.pending_outgoing.entry(ch_id).or_default().push(item);
-        return;
+        return Ok(());
     };
-    let Ok(seq) = sess.keyring.next_text_seq(ch_id, epoch_key.epoch) else {
-        return;
-    };
+    let seq = sess.keyring.next_text_seq(ch_id, epoch_key.epoch)?;
     let inst_id = sess.keyring.sender_instance_id();
     let my_id = sess.me.id;
     match item {
@@ -244,61 +269,62 @@ fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: Queued
                 .as_ref()
                 .map(|att| vec![att.meta.hash])
                 .unwrap_or_default();
-            if let Ok(envelope) = seal_chat_payload(
+            let envelope = seal_chat_payload(
                 &epoch_key,
                 &sess.user_identity,
                 my_id,
                 inst_id,
                 seq,
                 &content,
-            ) {
-                sess.conn.send(ControlClientFrame::SendMessage {
-                    channel_id: ch_id,
-                    envelope,
-                    blob_hashes,
-                });
-            }
+            )?;
+            sess.conn.send(ControlClientFrame::SendMessage {
+                channel_id: ch_id,
+                envelope,
+                blob_hashes,
+            });
         }
         QueuedE2eeWrite::Edit {
             message_id,
             content,
         } => {
-            if let Ok(envelope) = seal_chat_payload(
+            let envelope = seal_chat_payload(
                 &epoch_key,
                 &sess.user_identity,
                 my_id,
                 inst_id,
                 seq,
                 &content,
-            ) {
-                sess.conn.send(ControlClientFrame::EditMessage {
-                    channel_id: ch_id,
-                    message_id,
-                    envelope,
-                });
-            }
+            )?;
+            sess.conn.send(ControlClientFrame::EditMessage {
+                channel_id: ch_id,
+                message_id,
+                envelope,
+            });
         }
     }
+    Ok(())
 }
 
 pub fn flush_pending_messages(sess: &mut ActiveSession, ch_id: ChannelId) {
     if let Some(queue) = sess.pending_outgoing.remove(&ch_id) {
         for item in queue {
-            encrypt_and_send_now(sess, ch_id, item);
+            if let Err(err) = encrypt_and_send_now(sess, ch_id, item) {
+                let _ = sess.bg_tx.send(BgOpResult::Error(err));
+                sess.notify_wakeup();
+            }
         }
     }
 }
 
 pub fn insert_or_buffer_message(sess: &mut ActiveSession, raw: EncryptedChatMessage, live: bool) {
-    let decrypted = if live {
-        decrypt_live_msg(sess, &raw)
-    } else {
-        Ok(decrypt_snapshot_msg(sess, raw))
-    };
-    match decrypted {
+    if !live {
+        ingest_history_batch(sess, raw.channel_id, vec![raw]);
+        return;
+    }
+    match decrypt_live_msg(sess, &raw) {
         Ok(dec) => {
             let cid = dec.channel_id;
-            sess.messages.entry(cid).or_default().push(dec);
+            insert_sorted_unique_msg(sess.messages.entry(cid).or_default(), dec);
             sess.trim_channel_messages(cid, MAX_CHANNEL_MESSAGES);
         }
         Err(need_wait_raw) => {
@@ -307,6 +333,204 @@ pub fn insert_or_buffer_message(sess: &mut ActiveSession, raw: EncryptedChatMess
             }
         }
     }
+}
+
+fn insert_sorted_unique_msg(list: &mut Vec<DecryptedChatMessage>, incoming: DecryptedChatMessage) {
+    if let Some(existing) = list.iter_mut().find(|m| m.id == incoming.id) {
+        if incoming.locked_notice.is_none() || existing.locked_notice.is_some() {
+            *existing = incoming;
+        }
+        return;
+    }
+    list.push(incoming);
+    list.sort_by_key(|m| m.id);
+}
+
+struct HistoryDecryptJob {
+    raw: EncryptedChatMessage,
+    epoch_key: ChannelEpochKey,
+    sender_keys: PublicIdentityKeys,
+}
+
+/// Routes historical messages (`OlderMessages` / `DmOpened`) without touching the live `ReplayWindow`:
+/// ready E2EE batches run signature verification (`Ed25519 + ML-DSA-65`) + AEAD off the UI thread.
+pub fn ingest_history_batch(
+    sess: &mut ActiveSession,
+    ch_id: ChannelId,
+    messages: Vec<EncryptedChatMessage>,
+) {
+    let mut jobs = Vec::new();
+    let mut immediate = Vec::new();
+    let mut wait_queue = sess.pending_history_raw.remove(&ch_id).unwrap_or_default();
+
+    for raw in messages {
+        match &raw.payload {
+            MessageBody::SystemNotice(text) => {
+                let (body, locked) = if raw.sender_id == 0 {
+                    (text.clone(), None)
+                } else {
+                    (
+                        String::new(),
+                        Some("Pesan tidak terenkripsi ditolak".into()),
+                    )
+                };
+                immediate.push(build_decrypted_msg(&raw, body, None, None, locked));
+            }
+            MessageBody::E2ee(env) => {
+                if let Some(epoch_key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() {
+                    if let Some(sender_keys) = verified_sender_keys(sess, raw.sender_id) {
+                        jobs.push(HistoryDecryptJob {
+                            raw,
+                            epoch_key,
+                            sender_keys,
+                        });
+                    } else if sess.peer_trust.has_conflict(raw.sender_id) {
+                        immediate.push(build_decrypted_msg(
+                            &raw,
+                            String::new(),
+                            None,
+                            None,
+                            Some("DITOLAK: Konflik kunci identitas TOFU pengirim pesan!".into()),
+                        ));
+                    } else if wait_queue.len() < MAX_PENDING_DECRYPT_QUEUE
+                        && !wait_queue.iter().any(|w| w.id == raw.id)
+                    {
+                        wait_queue.push(raw);
+                    }
+                } else if sess
+                    .epoch_rosters
+                    .contains_key(&(raw.channel_id, env.epoch))
+                {
+                    immediate.push(build_decrypted_msg(
+                        &raw,
+                        String::new(),
+                        None,
+                        None,
+                        Some(format!(
+                            "[Pesan terenkripsi Epoch #{} — kunci tidak dibagikan ke sesi Anda]",
+                            env.epoch
+                        )),
+                    ));
+                } else if wait_queue.len() < MAX_PENDING_DECRYPT_QUEUE
+                    && !wait_queue.iter().any(|w| w.id == raw.id)
+                {
+                    wait_queue.push(raw);
+                }
+            }
+        }
+    }
+
+    if !wait_queue.is_empty() {
+        sess.pending_history_raw.insert(ch_id, wait_queue);
+    }
+    if !immediate.is_empty() {
+        let list = sess.messages.entry(ch_id).or_default();
+        for dec in immediate {
+            insert_sorted_unique_msg(list, dec);
+        }
+        sess.trim_channel_messages(ch_id, MAX_CHANNEL_HISTORY_CACHE);
+    }
+    if !jobs.is_empty() {
+        let tx = sess.bg_tx.clone();
+        let wakeup = Arc::clone(&sess.wakeup);
+        sess.rt_handle.spawn_blocking(move || {
+            let mut decoded = Vec::with_capacity(jobs.len());
+            let mut unlocked_attachments = Vec::new();
+            for job in jobs {
+                let MessageBody::E2ee(ref env) = job.raw.payload else {
+                    continue;
+                };
+                match open_chat_payload_stateless(
+                    &job.epoch_key,
+                    &job.sender_keys,
+                    job.raw.sender_id,
+                    env,
+                ) {
+                    Ok(plain) => {
+                        let valid_att = validated_attachment(
+                            plain.attachment,
+                            job.raw.channel_id,
+                            job.raw.sender_id,
+                        );
+                        if let Some(ref att) = valid_att {
+                            unlocked_attachments.push((att.meta.hash, att.clone()));
+                        }
+                        decoded.push(build_decrypted_msg(
+                            &job.raw,
+                            plain.body,
+                            plain.reply_to,
+                            valid_att,
+                            None,
+                        ));
+                    }
+                    Err(e) => {
+                        decoded.push(build_decrypted_msg(
+                            &job.raw,
+                            String::new(),
+                            None,
+                            None,
+                            Some(e),
+                        ));
+                    }
+                }
+            }
+            let _ = tx.send(BgOpResult::HistoryBatchDecrypted {
+                channel_id: ch_id,
+                messages: decoded,
+                unlocked_attachments,
+            });
+            if let Ok(g) = wakeup.read()
+                && let Some(cb) = g.as_ref()
+            {
+                cb();
+            }
+        });
+    }
+}
+
+pub fn retry_pending_history(sess: &mut ActiveSession, ch_id: ChannelId) {
+    if let Some(waiting) = sess.pending_history_raw.remove(&ch_id)
+        && !waiting.is_empty()
+    {
+        ingest_history_batch(sess, ch_id, waiting);
+    }
+}
+
+pub fn retry_pending_history_all(sess: &mut ActiveSession) {
+    let cids: Vec<ChannelId> = sess.pending_history_raw.keys().copied().collect();
+    for cid in cids {
+        retry_pending_history(sess, cid);
+    }
+}
+
+pub fn merge_decrypted_history_batch(
+    sess: &mut ActiveSession,
+    channel_id: ChannelId,
+    messages: Vec<DecryptedChatMessage>,
+    unlocked_attachments: Vec<([u8; 32], EncryptedAttachmentRef)>,
+) {
+    if !sess.channels.iter().any(|c| c.id == channel_id) {
+        return;
+    }
+    for (hash, att) in unlocked_attachments {
+        sess.attachment_keys.insert(hash, att);
+    }
+    let list = sess.messages.entry(channel_id).or_default();
+    let mut existing_ids: HashSet<MessageId> = list.iter().map(|m| m.id).collect();
+    for msg in messages {
+        if existing_ids.contains(&msg.id) {
+            if let Some(slot) = list.iter_mut().find(|m| m.id == msg.id)
+                && (msg.locked_notice.is_none() || slot.locked_notice.is_some())
+            {
+                *slot = msg;
+            }
+        } else {
+            existing_ids.insert(msg.id);
+            list.push(msg);
+        }
+    }
+    list.sort_by_key(|m| m.id);
+    sess.trim_channel_messages(channel_id, MAX_CHANNEL_HISTORY_CACHE);
 }
 
 pub fn retry_pending_decrypts(sess: &mut ActiveSession, ch_id: ChannelId) {
@@ -374,31 +598,34 @@ pub fn decrypt_edit_into_message(
     }
 
     let decrypted = if let Some(key) = sess.keyring.get_key(channel_id, envelope.epoch).cloned() {
-        let Some(sender_keys) = verified_sender_keys(sess, sender_id) else {
-            return;
-        };
-        if !sess.keyring.check_text_replay(
-            channel_id,
-            envelope.epoch,
-            sender_id,
-            envelope.sender_instance_id,
-            envelope.sender_seq,
-        ) {
-            Err("DITOLAK: Replay/duplikat sequence edit pesan E2EE.".to_string())
-        } else {
-            match open_chat_payload_stateless(&key, &sender_keys, sender_id, &envelope) {
-                Ok(plain) => {
-                    sess.keyring.commit_text_replay(
-                        channel_id,
-                        envelope.epoch,
-                        sender_id,
-                        envelope.sender_instance_id,
-                        envelope.sender_seq,
-                    );
-                    Ok(Some(plain))
+        if let Some(sender_keys) = verified_sender_keys(sess, sender_id) {
+            if !sess.keyring.check_text_replay(
+                channel_id,
+                envelope.epoch,
+                sender_id,
+                envelope.sender_instance_id,
+                envelope.sender_seq,
+            ) {
+                Err("DITOLAK: Replay/duplikat sequence edit pesan E2EE.".to_string())
+            } else {
+                match open_chat_payload_stateless(&key, &sender_keys, sender_id, &envelope) {
+                    Ok(plain) => {
+                        sess.keyring.commit_text_replay(
+                            channel_id,
+                            envelope.epoch,
+                            sender_id,
+                            envelope.sender_instance_id,
+                            envelope.sender_seq,
+                        );
+                        Ok(Some(plain))
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
             }
+        } else if sess.peer_trust.has_conflict(sender_id) {
+            Err("DITOLAK: Konflik kunci identitas TOFU pengirim edit.".to_string())
+        } else {
+            Ok(None)
         }
     } else {
         Ok(None)
@@ -476,9 +703,9 @@ pub fn handle_attachment_data(
     hash: [u8; 32],
     bytes: Vec<u8>,
     save_dialogs: &mut Vec<(String, Vec<u8>)>,
-) {
+) -> bool {
     let Some(att_ref) = sess.attachment_keys.get(&hash).cloned() else {
-        return;
+        return false;
     };
     let Ok(plain_bytes) = decrypt_attachment_bytes(
         &bytes,
@@ -487,7 +714,7 @@ pub fn handle_attachment_data(
         att_ref.channel_id,
         att_ref.sender_id,
     ) else {
-        return;
+        return false;
     };
 
     let trusted_filename = att_ref.meta.filename;
@@ -527,6 +754,7 @@ pub fn handle_attachment_data(
             }
         });
     }
+    true
 }
 
 fn validated_attachment(
@@ -646,63 +874,6 @@ fn decrypt_live_msg(
                     ))
                 }
                 Err(e) => Ok(build_decrypted_msg(raw, String::new(), None, None, Some(e))),
-            }
-        }
-    }
-}
-
-pub fn decrypt_snapshot_msg(
-    sess: &mut ActiveSession,
-    raw: EncryptedChatMessage,
-) -> DecryptedChatMessage {
-    match &raw.payload {
-        MessageBody::SystemNotice(text) => {
-            let (body, locked) = if raw.sender_id == 0 {
-                (text.clone(), None)
-            } else {
-                (
-                    String::new(),
-                    Some("Pesan tidak terenkripsi ditolak".into()),
-                )
-            };
-            build_decrypted_msg(&raw, body, None, None, locked)
-        }
-        MessageBody::E2ee(env) => {
-            if let Some(key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() {
-                let Some(sender_keys) = verified_sender_keys(sess, raw.sender_id) else {
-                    return build_decrypted_msg(
-                        &raw,
-                        String::new(),
-                        None,
-                        None,
-                        Some(
-                            "Kunci identitas pengirim tidak terverifikasi atau konflik TOFU."
-                                .into(),
-                        ),
-                    );
-                };
-                match open_chat_payload_stateless(&key, &sender_keys, raw.sender_id, env) {
-                    Ok(plain) => {
-                        let valid_att =
-                            validated_attachment(plain.attachment, raw.channel_id, raw.sender_id);
-                        if let Some(ref att) = valid_att {
-                            sess.attachment_keys.insert(att.meta.hash, att.clone());
-                        }
-                        build_decrypted_msg(&raw, plain.body, plain.reply_to, valid_att, None)
-                    }
-                    Err(e) => build_decrypted_msg(&raw, String::new(), None, None, Some(e)),
-                }
-            } else {
-                build_decrypted_msg(
-                    &raw,
-                    String::new(),
-                    None,
-                    None,
-                    Some(format!(
-                        "[Pesan terenkripsi Epoch #{} — kunci tidak dibagikan ke sesi Anda]",
-                        env.epoch
-                    )),
-                )
             }
         }
     }

@@ -8,14 +8,30 @@ use cescord_crypto::group_keys::{
 use cescord_crypto::identity::{compute_safety_number, user_bundle_fingerprint};
 use cescord_crypto::tofu::{PeerTrustDirectory, TofuDecision};
 use cescord_proto::{
-    ChannelId, ChannelInfo, ControlClientFrame, PublicIdentityKeys, Role, SignedGroupEpoch, UserId,
-    UserPublicBundle,
+    ChannelId, ChannelInfo, ControlClientFrame, EpochId, PublicIdentityKeys, Role,
+    SignedGroupEpoch, UserId, UserPublicBundle,
 };
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const MAX_PENDING_EPOCHS: usize = 128;
+const MAX_PENDING_EPOCHS: usize = 256;
+
+fn send_epoch_sync_request(sess: &mut ActiveSession, channel_id: ChannelId, from_epoch: EpochId) {
+    if sess
+        .last_epoch_sync_req
+        .get(&channel_id)
+        .is_some_and(|&(ep, ts)| ep == from_epoch && ts.elapsed() < Duration::from_secs(1))
+    {
+        return;
+    }
+    sess.last_epoch_sync_req
+        .insert(channel_id, (from_epoch, Instant::now()));
+    sess.conn.send(ControlClientFrame::RequestChannelEpochs {
+        channel_id,
+        from_epoch,
+    });
+}
 
 pub fn ingest_bundles_into_directory(
     bundles: &[UserPublicBundle],
@@ -81,8 +97,18 @@ pub fn apply_signed_epoch_with_mode(
             sess.equivocation_alerts.push(format!(
                 "PERINGATAN KEAMANAN: Server mengirim epoch berbeda (equivocation) pada channel #{cid} epoch #{ep}!"
             ));
+            return;
         }
-        return;
+        // Only skip if already unwrapped into RAM in this session; persisted disk hashes still need keyring hydration.
+        if sess.epoch_rosters.contains_key(&(cid, ep)) {
+            if ep > 1
+                && let Some(prev_ep) = ep.checked_sub(1)
+                && let Some(queued_prev) = sess.pending_epochs.remove(&(cid, prev_ep))
+            {
+                apply_signed_epoch_with_mode(sess, &queued_prev, false);
+            }
+            return;
+        }
     }
 
     // Forward linkage check: if `(cid, ep + 1)` is already known locally, require its `prev_epoch_hash == this_hash`.
@@ -133,17 +159,19 @@ pub fn apply_signed_epoch_with_mode(
             sess.pending_epochs.insert((cid, ep), signed.clone());
         }
         let req_from = if min_known_for_channel > 0 && ep < min_known_for_channel {
-            ep + 1
+            ((ep + 1)..min_known_for_channel)
+                .find(|e| {
+                    !sess.epoch_hashes.contains_key(&(cid, *e))
+                        && !sess.pending_epochs.contains_key(&(cid, *e))
+                })
+                .unwrap_or(ep + 1)
         } else if max_known_for_channel == 0 {
             1
         } else {
             max_known_for_channel + 1
         };
         if !sess.epoch_proposal_inflight.contains_key(&cid) {
-            sess.conn.send(ControlClientFrame::RequestChannelEpochs {
-                channel_id: cid,
-                from_epoch: req_from,
-            });
+            send_epoch_sync_request(sess, cid, req_from);
         }
         return;
     }
@@ -190,7 +218,7 @@ pub fn apply_signed_epoch_with_mode(
     }
     sess.epoch_rosters.insert((cid, ep), roster.clone());
     sess.pending_epochs.remove(&(cid, ep));
-    if let Some(&(kicked_uid, _)) = sess.pending_kick_rotations.get(&cid)
+    if let Some(&(kicked_uid, _, _)) = sess.pending_kick_rotations.get(&cid)
         && !roster.contains(&kicked_uid)
     {
         sess.pending_kick_rotations.remove(&cid);
@@ -223,6 +251,59 @@ pub fn drain_pending_epochs(sess: &mut ActiveSession) {
             let allow_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != k.0);
             apply_signed_epoch_with_mode(sess, &ep, allow_anchor);
         }
+    }
+}
+
+/// Automatically continues paginating `RequestChannelEpochs` across >64 epoch offline gaps or
+/// multi-page historical bridges until all pending epochs for `cid` can link cleanly.
+pub fn request_next_epoch_page_if_needed(
+    sess: &mut ActiveSession,
+    cid: ChannelId,
+    received_non_empty: bool,
+) {
+    if !received_non_empty || sess.epoch_proposal_inflight.contains_key(&cid) {
+        return;
+    }
+    let (min_known, max_known) = sess
+        .epoch_hashes
+        .keys()
+        .filter(|(c, _)| *c == cid)
+        .map(|(_, e)| *e)
+        .fold((0u64, 0u64), |(mn, mx), e| {
+            (if mn == 0 { e } else { mn.min(e) }, mx.max(e))
+        });
+
+    let mut pending_for_ch: Vec<EpochId> = sess
+        .pending_epochs
+        .keys()
+        .filter(|(c, _)| *c == cid)
+        .map(|(_, e)| *e)
+        .collect();
+    if pending_for_ch.is_empty() {
+        return;
+    }
+    pending_for_ch.sort_unstable();
+
+    if let Some(&highest_pending) = pending_for_ch.last()
+        && highest_pending > max_known
+        && let Some(gap) = ((max_known + 1)..highest_pending).find(|e| {
+            !sess.epoch_hashes.contains_key(&(cid, *e))
+                && !sess.pending_epochs.contains_key(&(cid, *e))
+        })
+    {
+        send_epoch_sync_request(sess, cid, gap);
+        return;
+    }
+
+    if min_known > 0
+        && let Some(&lowest_pending) = pending_for_ch.first()
+        && lowest_pending < min_known
+        && let Some(gap) = ((lowest_pending + 1)..min_known).find(|e| {
+            !sess.epoch_hashes.contains_key(&(cid, *e))
+                && !sess.pending_epochs.contains_key(&(cid, *e))
+        })
+    {
+        send_epoch_sync_request(sess, cid, gap);
     }
 }
 
@@ -296,10 +377,7 @@ pub fn ensure_channel_epoch(
     } else if let Some(h) = sess.epoch_hashes.get(&(channel_id, prev)) {
         *h
     } else {
-        sess.conn.send(ControlClientFrame::RequestChannelEpochs {
-            channel_id,
-            from_epoch: 1,
-        });
+        send_epoch_sync_request(sess, channel_id, 1);
         return false;
     };
 
@@ -382,9 +460,9 @@ fn send_kick_rotation_proposal(sess: &mut ActiveSession, ch: &ChannelInfo, kicke
     }
 }
 
-/// Immediately invalidates pre-kick epochs for live traffic across all clients,
-/// elects primary rotator (Owner > Hansip > Warga), and arms 3s fallback takeover
-/// so a stalled or disconnecting rotator never permanently deadlocks a channel.
+/// Immediately invalidates pre-kick epochs for live traffic across all clients (including unopened
+/// channels advertised via `known_server_epochs`), elects primary rotator (Owner > Hansip > Warga),
+/// and arms 3s fallback takeover so disconnecting primary rotators never stall rotation.
 pub fn rotate_channels_excluding_user(sess: &mut ActiveSession, kicked_uid: UserId) {
     let candidates = ranked_rotator_candidates(sess, kicked_uid);
     let elected_rotator_id = candidates.first().copied().unwrap_or(sess.me.id);
@@ -405,6 +483,16 @@ pub fn rotate_channels_excluding_user(sess: &mut ActiveSession, kicked_uid: User
             .max()
             .unwrap_or(0);
         if latest == 0 {
+            let server_ep = sess.known_server_epochs.get(&ch.id).copied().unwrap_or(0);
+            if server_ep > 0 {
+                if let Some(next) = server_ep.checked_add(1) {
+                    sess.keyring.raise_min_live_epoch(ch.id, next);
+                    sess.conn.voice_crypto.raise_min_live_epoch(ch.id, next);
+                }
+                send_epoch_sync_request(sess, ch.id, server_ep);
+                sess.pending_kick_rotations
+                    .insert(ch.id, (kicked_uid, elected_rotator_id, Instant::now()));
+            }
             continue;
         }
         let includes_kicked = sess
@@ -425,48 +513,86 @@ pub fn rotate_channels_excluding_user(sess: &mut ActiveSession, kicked_uid: User
             send_kick_rotation_proposal(sess, &ch, kicked_uid);
         } else {
             sess.pending_kick_rotations
-                .insert(ch.id, (kicked_uid, Instant::now()));
+                .insert(ch.id, (kicked_uid, elected_rotator_id, Instant::now()));
         }
+    }
+}
+
+/// Triggers kick rotation on unopened channels right after `ChannelEpochs` sync completes.
+pub fn check_kick_rotation_after_sync(sess: &mut ActiveSession, channel_id: ChannelId) {
+    let Some(&(kicked_uid, primary_uid, _)) = sess.pending_kick_rotations.get(&channel_id) else {
+        return;
+    };
+    if primary_uid != sess.me.id || sess.epoch_proposal_inflight.contains_key(&channel_id) {
+        return;
+    }
+    let latest = sess
+        .epoch_rosters
+        .keys()
+        .filter(|(c, _)| *c == channel_id)
+        .map(|(_, e)| *e)
+        .max()
+        .unwrap_or(0);
+    if latest == 0 {
+        return;
+    }
+    let still_needed = sess
+        .epoch_rosters
+        .get(&(channel_id, latest))
+        .is_some_and(|r| r.contains(&kicked_uid));
+    if !still_needed {
+        sess.pending_kick_rotations.remove(&channel_id);
+        return;
+    }
+    if let Some(ch) = sess.channels.iter().find(|c| c.id == channel_id).cloned() {
+        sess.pending_kick_rotations.remove(&channel_id);
+        send_kick_rotation_proposal(sess, &ch, kicked_uid);
     }
 }
 
 /// Triggers deterministic fallback post-kick rotation after 3 seconds if the primary rotator
 /// disconnected or failed to publish a replacement epoch.
 pub fn process_pending_kick_rotations(sess: &mut ActiveSession) {
-    let expired: Vec<(ChannelId, UserId)> = sess
+    let expired: Vec<(ChannelId, UserId, UserId, Instant)> = sess
         .pending_kick_rotations
         .iter()
-        .filter(|(cid, (_, ts))| {
-            ts.elapsed() >= std::time::Duration::from_secs(3)
+        .filter(|(cid, (_, _, ts))| {
+            ts.elapsed() >= Duration::from_secs(3)
                 && !sess.epoch_proposal_inflight.contains_key(cid)
         })
-        .map(|(&cid, &(uid, _))| (cid, uid))
+        .map(|(&cid, &(kicked_uid, primary_uid, ts))| (cid, kicked_uid, primary_uid, ts))
         .collect();
 
-    for (cid, kicked_uid) in expired {
-        let still_needed = sess
+    for (cid, kicked_uid, initial_primary_uid, triggered_at) in expired {
+        let latest = sess
             .epoch_rosters
             .keys()
             .filter(|(c, _)| *c == cid)
             .map(|(_, e)| *e)
             .max()
-            .and_then(|latest| sess.epoch_rosters.get(&(cid, latest)))
+            .unwrap_or(0);
+        if latest == 0 {
+            if let Some(server_ep) = sess.known_server_epochs.get(&cid).copied()
+                && server_ep > 0
+            {
+                send_epoch_sync_request(sess, cid, server_ep);
+            } else {
+                sess.pending_kick_rotations.remove(&cid);
+            }
+            continue;
+        }
+        let still_needed = sess
+            .epoch_rosters
+            .get(&(cid, latest))
             .is_some_and(|r| r.contains(&kicked_uid));
         if !still_needed {
             sess.pending_kick_rotations.remove(&cid);
             continue;
         }
-        let candidates = ranked_rotator_candidates(sess, kicked_uid);
-        let fallback_turn = candidates
-            .get(1)
-            .copied()
-            .or_else(|| candidates.first().copied())
-            == Some(sess.me.id);
-        if (fallback_turn
-            || sess
-                .pending_kick_rotations
-                .get(&cid)
-                .is_some_and(|(_, ts)| ts.elapsed() >= std::time::Duration::from_secs(6)))
+        let mut candidates = ranked_rotator_candidates(sess, kicked_uid);
+        candidates.retain(|&uid| uid != initial_primary_uid);
+        let fallback_turn = candidates.first().copied() == Some(sess.me.id);
+        if (fallback_turn || triggered_at.elapsed() >= Duration::from_secs(6))
             && let Some(ch) = sess.channels.iter().find(|c| c.id == cid).cloned()
         {
             sess.pending_kick_rotations.remove(&cid);

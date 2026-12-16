@@ -190,7 +190,6 @@ fn golden_wire_roundtrip_v6_frames_vectors_and_bounds() {
             users: vec![],
             peer_bundles: vec![],
             active_channel_epochs: vec![(2, 1)],
-            recent_messages: vec![],
         },
         udp_session_id: 42,
         udp_port: 5555,

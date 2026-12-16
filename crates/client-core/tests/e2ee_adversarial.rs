@@ -389,14 +389,43 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 panic!()
             };
             let hash_8m = s1.pending_attachment.as_ref().unwrap().2.meta.hash;
-            s1.conn
-                .send(ControlClientFrame::DownloadAttachment { hash: hash_8m });
+            s1.request_attachment_download(hash_8m, false);
             s1.pending_attachment = None;
+
+            // Inject unsolicited AttachmentDownloadStart for an unrequested hash -> must be ignored.
+            let fake_hash = [0xDEu8; 32];
+            let _ = s1.bg_tx;
+            app1.event_tx
+                .send(ClientEvent::Server(ControlServerFrame::AttachmentDownloadStart {
+                    hash: fake_hash,
+                    total_bytes: 1024,
+                }))
+                .unwrap();
         }
         pump_until(&mut app1, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.file_downloads.values().any(|(n, b)| n == "full_8mib.bin" && b == &full_8m_plain))
         })
         .await;
+        if let SessionMode::Connected(ref s1) = app1.session {
+            assert!(
+                !s1.inflight_downloads.contains_key(&[0xDEu8; 32]),
+                "unsolicited AttachmentDownloadStart must never allocate inflight buffer"
+            );
+        }
+
+        // Oversized message draft (> MAX_PLAINTEXT_BODY_LEN) must NOT clear draft or swallow error silently.
+        {
+            let SessionMode::Connected(ref mut s1) = app1.session else {
+                panic!()
+            };
+            let huge = "X".repeat(cescord_proto::MAX_PLAINTEXT_BODY_LEN + 10);
+            s1.ui.draft = huge.clone();
+            send_active_message(s1);
+            assert_eq!(s1.ui.draft, huge, "failed send must preserve user draft");
+            s1.ui.draft.clear();
+        }
+        pump_until(&mut app1, |a| a.banner_message.is_some()).await;
+        app1.banner_message = None;
 
         let ticket = {
             let SessionMode::Connected(ref mut s1) = app1.session else {
@@ -735,7 +764,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 }
 
 #[test]
-fn fallback_kick_rotator_takes_over_when_primary_disconnects() {
+fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
     let rt_owned = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -782,56 +811,167 @@ fn fallback_kick_rotator_takes_over_when_primary_disconnects() {
         };
 
         let mut owner = register("owner_fb").await;
+        let mut hansip = register("hansip_fb").await;
         let mut warga_a = register("warga_fb_a").await;
         let warga_b = register("warga_fb_b").await;
+
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(2).is_ok() && s.peer_trust.get_verified_keys(3).is_ok())
-        })
-        .await;
-        pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(1).is_ok() && s.peer_trust.get_verified_keys(3).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.users.len() >= 4 && [2u64,3,4].iter().all(|id| s.peer_trust.get_verified_keys(*id).is_ok()))
         })
         .await;
 
+        // Owner promotes `hansip_fb` to Role::Hansip.
+        if let SessionMode::Connected(ref s) = owner.session {
+            s.conn.send(ControlClientFrame::SetUserRole {
+                user_id: 2,
+                role: Role::Hansip,
+            });
+        }
+        pump_until(&mut hansip, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.me.role == Role::Hansip && s.users.len() >= 4 && [1u64,3,4].iter().all(|id| s.peer_trust.get_verified_keys(*id).is_ok()))
+        })
+        .await;
+        pump_until(&mut warga_a, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.users.iter().any(|u| u.id == 2 && u.role == Role::Hansip))
+        })
+        .await;
+
+        // Establish Channel 2 AND Channel 3 while online, then rotate Channel 2 across 90 epochs while Hansip sleeps/relogins!
         if let SessionMode::Connected(ref mut s) = owner.session {
             ensure_channel_epoch(s, 2, true);
+            ensure_channel_epoch(s, 3, true);
         }
         pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2 && s.keyring.active_epoch(3) >= 1)
+        })
+        .await;
+        pump_until(&mut hansip, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2)
         })
         .await;
-        let pre_ep = {
-            let SessionMode::Connected(ref s) = owner.session else {
-                panic!()
-            };
-            s.keyring.active_epoch(2)
-        };
-        pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == pre_ep)
+
+        // Owner sends a historical message inside Epoch 2 before rotating 90 epochs.
+        if let SessionMode::Connected(ref mut s) = owner.session {
+            s.selected_channel = 2;
+            s.ui.draft = "Pesan sejarah Epoch 2 sebelum lompat 90 epoch!".into();
+            send_active_message(s);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("lompat 90 epoch"))))
         })
         .await;
 
-        // Owner kicks warga_b and immediately drops BEFORE proposing replacement epoch.
+        // Hansip disconnects while keeping its trusted local store at Epoch 2; meanwhile Owner rotates Channel 2 to Epoch 72 (>64-epoch page!).
+        hansip.logout();
+        drop(hansip);
+
+        let target_72 = 72u64;
+        for step in 3..=target_72 {
+            if step > 12 {
+                tokio::time::sleep(Duration::from_millis(205)).await;
+            }
+            if let SessionMode::Connected(ref mut s) = owner.session {
+                let prev = s.keyring.active_epoch(2);
+                let prev_h = *s.epoch_hashes.get(&(2, prev)).expect("prev hash");
+                let roster = vec![
+                    (1, s.user_identity.public_keys()),
+                    (2, s.peer_trust.get_verified_keys(2).unwrap().clone()),
+                    (3, s.peer_trust.get_verified_keys(3).unwrap().clone()),
+                    (4, s.peer_trust.get_verified_keys(4).unwrap().clone()),
+                ];
+                let (_, prop) = create_epoch_proposal(
+                    &s.user_identity,
+                    1,
+                    2,
+                    prev,
+                    prev_h,
+                    prev + 1,
+                    &roster,
+                )
+                .unwrap();
+                s.conn.send(ControlClientFrame::ProposeGroupEpoch(prop));
+            }
+            pump_until(&mut owner, |a| {
+                matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= step)
+            })
+            .await;
+        }
+
+        // Reconnect Hansip: slim AuthOk sees active_epoch 72 on ch 2 (70-epoch gap > 64 limit!) and ch 3 unopened locally!
+        let mut hansip_re = AppController::new(Arc::clone(&rt_owned), root.join("hansip_fb"));
+        hansip_re.server_addr_input = addr.clone();
+        hansip_re.auth_tab = AuthTab::Login;
+        hansip_re.username_input = "hansip_fb".into();
+        hansip_re.password_input = "pw-fallback-1".into();
+        let auth_re = hansip_re.build_auth_request().unwrap();
+        hansip_re.begin_connect(auth_re, false);
+
+        // Must bridge 3..=66 -> 67..=72 automatically AND decrypt Epoch 2 historical message off-thread!
+        pump_until(&mut hansip_re, |a| {
+            matches!(a.session, SessionMode::Connected(ref s)
+                if s.keyring.active_epoch(2) == target_72
+                && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("lompat 90 epoch") && m.locked_notice.is_none())))
+        })
+        .await;
+
+        pump_until(&mut warga_a, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == target_72)
+        })
+        .await;
+
+        // Notice Channel 3 on `hansip_re` was synced via slim AuthOk (`RequestChannelEpochs` requested ep 1),
+        // now simulate unopened Channel 3 scenario: clear local Channel 3 roster cache while keeping `known_server_epochs[&3] >= 1`.
+        let ch3_pre_ep = {
+            let SessionMode::Connected(ref s) = owner.session else {
+                panic!()
+            };
+            s.keyring.active_epoch(3)
+        };
+        if let SessionMode::Connected(ref mut s) = hansip_re.session {
+            s.epoch_rosters.retain(|(cid, _), _| *cid != 3);
+            s.epoch_hashes.retain(|(cid, _), _| *cid != 3);
+            s.epoch_prev_hashes.retain(|(cid, _), _| *cid != 3);
+        }
+
+        // Owner kicks warga_b (uid=4) and disconnects immediately before proposing replacement epochs.
+        // Hansip (candidate #1 remaining after Owner!) must NOT be skipped at 3s and must rotate BOTH Ch 2 & unopened Ch 3!
         if let SessionMode::Connected(ref s) = owner.session {
             s.conn.send(ControlClientFrame::KickUser {
-                user_id: 3,
-                reason: "fallback test".into(),
+                user_id: 4,
+                reason: "fallback 4-role test".into(),
             });
         }
+        pump_until(&mut hansip_re, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.kicked_users.contains(&4))
+        })
+        .await;
         pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.kicked_users.contains(&3))
+            matches!(a.session, SessionMode::Connected(ref s) if s.kicked_users.contains(&4))
         })
         .await;
         drop(owner);
         drop(warga_b);
 
-        // Wait >3s so `warga_a` fallback timer fires and automatically proposes Epoch `pre_ep + 1`.
+        let started_wait = tokio::time::Instant::now();
+        pump_until(&mut hansip_re, |a| {
+            matches!(a.session, SessionMode::Connected(ref s)
+                if s.keyring.active_epoch(2) > target_72 && s.keyring.active_epoch(3) > ch3_pre_ep)
+        })
+        .await;
+        // Verify candidate #1 (Hansip) rotated in ~3s (< 5.8s), NOT skipped to the 6s Warga fallback!
+        assert!(
+            started_wait.elapsed() < Duration::from_secs(6),
+            "Hansip fallback candidate #1 took {:?} (must rotate at ~3s without being skipped!)",
+            started_wait.elapsed()
+        );
         pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) > pre_ep)
+            matches!(a.session, SessionMode::Connected(ref s)
+                if s.keyring.active_epoch(2) > target_72 && s.keyring.active_epoch(3) > ch3_pre_ep)
         })
         .await;
 
         srv.shutdown_graceful().await;
+        drop(hansip_re);
         drop(warga_a);
         let _ = fs::remove_dir_all(&root);
     });

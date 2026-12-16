@@ -108,24 +108,34 @@ pub struct WinMmTimerGuard(bool);
 
 impl WinMmTimerGuard {
     fn acquire() -> Self {
-        #[cfg(windows)]
-        {
-            // SAFETY: Balanced WinMM `timeBeginPeriod(1)` / `timeEndPeriod(1)` call pair on active voice session.
-            let ok = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) == 0 };
-            Self(ok)
-        }
-        #[cfg(not(windows))]
-        Self(false)
+        // SAFETY: Balanced WinMM `timeBeginPeriod(1)` / `timeEndPeriod(1)` call pair on active voice session.
+        let ok = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) == 0 };
+        Self(ok)
     }
 }
 
 impl Drop for WinMmTimerGuard {
     fn drop(&mut self) {
-        #[cfg(windows)]
         if self.0 {
             unsafe {
                 windows_sys::Win32::Media::timeEndPeriod(1);
             }
+        }
+    }
+}
+
+/// Lock-free handle delivering decoded remote voice directly to the OS mixer thread
+/// without depending on GUI event-loop redraws.
+#[derive(Clone)]
+pub struct VoiceAudioSink {
+    shared: Arc<SharedAudioState>,
+    mixer_tx: std_mpsc::SyncSender<DecodedVoiceEvent>,
+}
+
+impl VoiceAudioSink {
+    pub fn push(&self, payload: DecodedVoiceEvent) {
+        if !self.shared.deafened.load(Ordering::Relaxed) {
+            let _ = self.mixer_tx.try_send(payload);
         }
     }
 }
@@ -216,6 +226,13 @@ impl VoiceEngine {
             _timer_guard,
             mixer_tx,
             status_message,
+        }
+    }
+
+    pub fn audio_sink(&self) -> VoiceAudioSink {
+        VoiceAudioSink {
+            shared: Arc::clone(&self.shared),
+            mixer_tx: self.mixer_tx.clone(),
         }
     }
 

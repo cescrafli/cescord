@@ -28,11 +28,7 @@ fn ensure_server_binary_built() -> PathBuf {
     static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
-            let bin_name = if cfg!(windows) {
-                "cescord-server.exe"
-            } else {
-                "cescord-server"
-            };
+            let bin_name = "cescord-server.exe";
             let exe = std::env::current_exe().expect("current_exe");
             for ancestor in exe.ancestors().skip(1).take(6) {
                 let candidate = ancestor.join(bin_name);

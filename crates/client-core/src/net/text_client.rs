@@ -1,6 +1,7 @@
 use crate::net::ClientEvent;
 use crate::net::voice_client::{SharedVoiceCrypto, spawn_udp_voice_loops};
 use crate::store::{TofuTrustStore, fp_scope_key};
+use crate::{WakeupSlot, notify_wakeup_slot};
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
 use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
@@ -24,9 +25,9 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub enum AuthRequest {
     Register {
         username: String,
@@ -42,6 +43,55 @@ pub enum AuthRequest {
         username: String,
         token: [u8; 32],
     },
+}
+
+impl std::fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Register {
+                username,
+                display_name,
+                duck_color,
+                ..
+            } => f
+                .debug_struct("Register")
+                .field("username", username)
+                .field("display_name", display_name)
+                .field("password", &"[REDACTED]")
+                .field("duck_color", duck_color)
+                .finish(),
+            Self::Login { username, .. } => f
+                .debug_struct("Login")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::LoginWithToken { username, .. } => f
+                .debug_struct("LoginWithToken")
+                .field("username", username)
+                .field("token", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+struct QueuedUploadJob {
+    channel_id: ChannelId,
+    transfer_id: u64,
+    filename: String,
+    mime: String,
+    cipher_bytes: Vec<u8>,
+    expected_blake3: [u8; 32],
+}
+
+fn send_event_and_wake(
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+    wakeup: &Option<WakeupSlot>,
+    ev: ClientEvent,
+) {
+    let _ = tx.send(ev);
+    if let Some(w) = wakeup {
+        notify_wakeup_slot(w);
+    }
 }
 
 pub struct EncryptedUploadTicket {
@@ -66,13 +116,6 @@ impl SessionTaskGuard {
             handles: StdMutex::new(handles),
         }
     }
-
-    fn push(&self, handle: JoinHandle<()>) {
-        if let Ok(mut guard) = self.handles.lock() {
-            guard.retain(|h| !h.is_finished());
-            guard.push(handle);
-        }
-    }
 }
 
 impl Drop for SessionTaskGuard {
@@ -88,8 +131,7 @@ impl Drop for SessionTaskGuard {
 #[derive(Clone)]
 pub struct ClientConnection {
     cmd_tx: mpsc::Sender<ControlClientFrame>,
-    upload_tx: mpsc::Sender<ControlClientFrame>,
-    rt_handle: tokio::runtime::Handle,
+    upload_job_tx: mpsc::Sender<QueuedUploadJob>,
     pub voice_tx: mpsc::Sender<VoicePayloadKind>,
     pub voice_crypto: Arc<SharedVoiceCrypto>,
     ka_notify: Arc<Notify>,
@@ -129,61 +171,20 @@ impl ClientConnection {
         let _ = self.voice_tx.try_send(kind);
     }
 
-    fn spawn_upload_stream_task(
-        &self,
-        channel_id: ChannelId,
-        transfer_id: u64,
-        filename: String,
-        mime: String,
-        cipher_bytes: Vec<u8>,
-        expected_blake3: [u8; 32],
-    ) {
-        let tx = self.upload_tx.clone();
-        let h = self.rt_handle.spawn(async move {
-            if tx
-                .send(ControlClientFrame::UploadAttachmentStart {
-                    channel_id,
-                    transfer_id,
-                    filename,
-                    mime,
-                    total_bytes: cipher_bytes.len() as u64,
-                    expected_blake3,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-            for chunk in cipher_bytes.chunks(ATTACHMENT_CHUNK_SIZE) {
-                if tx
-                    .send(ControlClientFrame::UploadAttachmentChunk {
-                        transfer_id,
-                        data: chunk.to_vec(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        self._tasks.push(h);
-    }
-
     pub fn stream_prepared_upload(
         &self,
         ticket: &EncryptedUploadTicket,
         cipher_bytes: Vec<u8>,
         expected_blake3: [u8; 32],
     ) {
-        self.spawn_upload_stream_task(
-            ticket.channel_id,
-            ticket.transfer_id,
-            ticket.original_filename.clone(),
-            ticket.mime.clone(),
+        let _ = self.upload_job_tx.try_send(QueuedUploadJob {
+            channel_id: ticket.channel_id,
+            transfer_id: ticket.transfer_id,
+            filename: ticket.original_filename.clone(),
+            mime: ticket.mime.clone(),
             cipher_bytes,
             expected_blake3,
-        );
+        });
     }
 
     /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT4`),
@@ -226,6 +227,7 @@ pub async fn connect_client(
     tofu_store: Option<Arc<TofuTrustStore>>,
     accept_changed_tofu: bool,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
+    wakeup: Option<WakeupSlot>,
 ) -> Result<ClientConnection, String> {
     let connect_timeout = Duration::from_secs(8);
     let tcp_addr: SocketAddr =
@@ -271,7 +273,11 @@ pub async fn connect_client(
         evaluate_tofu(pinned.as_ref(), &received_fp)
         && !accept_changed_tofu
     {
-        let _ = event_tx.send(ClientEvent::TofuMismatch { expected, received });
+        send_event_and_wake(
+            &event_tx,
+            &wakeup,
+            ClientEvent::TofuMismatch { expected, received },
+        );
         return Err(format!(
             "PERINGATAN KEAMANAN TOFU: Kunci server {} berubah dari {} menjadi {}!",
             addr_str,
@@ -294,9 +300,13 @@ pub async fn connect_client(
             .await
             .map_err(|e| format!("Store worker error: {e}"))??;
     }
-    let _ = event_tx.send(ClientEvent::HandshakeInfo {
-        fingerprint: keys.server_fingerprint,
-    });
+    send_event_and_wake(
+        &event_tx,
+        &wakeup,
+        ClientEvent::HandshakeInfo {
+            fingerprint: keys.server_fingerprint,
+        },
+    );
 
     let transcript_hash = keys.transcript_hash;
     let mut tcp_tx = EncryptedTcpWriter::new(
@@ -315,7 +325,7 @@ pub async fn connect_client(
     );
 
     let server_fp = Some(keys.server_fingerprint);
-    let (user_identity, register_password, auth_frame) = match auth {
+    let (user_identity, register_password, auth_frame) = match &auth {
         AuthRequest::Register {
             username,
             display_name,
@@ -327,14 +337,14 @@ pub async fn connect_client(
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("register:{lower}"));
             let public_keys = id.public_keys();
             let frame = ControlClientFrame::Register {
-                username,
-                display_name,
+                username: username.clone(),
+                display_name: display_name.clone(),
                 password: password.clone(),
-                duck_color,
+                duck_color: *duck_color,
                 public_keys,
                 auth_proof,
             };
-            (id, Some(Zeroizing::new(password)), frame)
+            (id, Some(Zeroizing::new(password.clone())), frame)
         }
         AuthRequest::Login { username, password } => {
             let Some(ref store) = tofu_store else {
@@ -354,8 +364,8 @@ pub async fn connect_client(
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("login:{lower}"));
             let frame = ControlClientFrame::Login {
-                username,
-                password,
+                username: username.clone(),
+                password: password.clone(),
                 auth_proof,
             };
             (id, None, frame)
@@ -375,10 +385,14 @@ pub async fn connect_client(
             .map_err(|e| format!("Session keystore worker error: {e}"))??;
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("token:{lower}"));
-            let frame = ControlClientFrame::LoginWithToken { token, auth_proof };
+            let frame = ControlClientFrame::LoginWithToken {
+                token: *token,
+                auth_proof,
+            };
             (id, None, frame)
         }
     };
+    drop(auth);
 
     tokio::time::timeout(connect_timeout, tcp_tx.send(&auth_frame))
         .await
@@ -475,13 +489,53 @@ pub async fn connect_client(
     let ka_notify = Arc::new(Notify::new());
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlClientFrame>(256);
-    let (upload_tx, mut upload_rx) = mpsc::channel::<ControlClientFrame>(16);
+    let (upload_frame_tx, mut upload_rx) = mpsc::channel::<ControlClientFrame>(16);
+    let (upload_job_tx, mut upload_job_rx) = mpsc::channel::<QueuedUploadJob>(16);
     let (voice_tx, voice_rx) = mpsc::channel::<VoicePayloadKind>(128);
+
+    // Serialize whole-file upload streaming cleanly through a single worker per session
+    // so concurrent uploads from the UI never interleave `Start` / `Chunk` frames.
+    let upload_worker_task = tokio::spawn(async move {
+        while let Some(job) = upload_job_rx.recv().await {
+            if upload_frame_tx
+                .send(ControlClientFrame::UploadAttachmentStart {
+                    channel_id: job.channel_id,
+                    transfer_id: job.transfer_id,
+                    filename: job.filename,
+                    mime: job.mime,
+                    total_bytes: job.cipher_bytes.len() as u64,
+                    expected_blake3: job.expected_blake3,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let mut broken = false;
+            for chunk in job.cipher_bytes.chunks(ATTACHMENT_CHUNK_SIZE) {
+                if upload_frame_tx
+                    .send(ControlClientFrame::UploadAttachmentChunk {
+                        transfer_id: job.transfer_id,
+                        data: chunk.to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    broken = true;
+                    break;
+                }
+            }
+            if broken {
+                break;
+            }
+        }
+    });
 
     // Track last sent ping seq & last verified pong arrival time (heartbeat watchdog).
     let heartbeat = Arc::new(StdMutex::new((0u64, Instant::now(), Instant::now())));
 
     let tx_event = event_tx.clone();
+    let tx_wake = wakeup.clone();
     let tx_hb = Arc::clone(&heartbeat);
     let tcp_tx_task = tokio::spawn(async move {
         let mut ping_seq: u64 = 1;
@@ -497,7 +551,7 @@ pub async fn connect_client(
                     }
                     if is_rekey {
                         tcp_tx.ratchet();
-                        let _ = tx_event.send(ClientEvent::RekeyEpoch(tcp_tx.epoch()));
+                        send_event_and_wake(&tx_event, &tx_wake, ClientEvent::RekeyEpoch(tcp_tx.epoch()));
                     }
                 }
                 maybe_up = upload_rx.recv() => {
@@ -512,9 +566,13 @@ pub async fn connect_client(
                         .map(|g| g.2.elapsed() > Duration::from_secs(15))
                         .unwrap_or(false);
                     if stale {
-                        let _ = tx_event.send(ClientEvent::Disconnected(
-                            "Koneksi timeout: server tidak merespons heartbeat 15 detik.".into(),
-                        ));
+                        send_event_and_wake(
+                            &tx_event,
+                            &tx_wake,
+                            ClientEvent::Disconnected(
+                                "Koneksi timeout: server tidak merespons heartbeat 15 detik.".into(),
+                            ),
+                        );
                         break;
                     }
                     let seq = ping_seq;
@@ -532,6 +590,7 @@ pub async fn connect_client(
     });
 
     let rx_event = event_tx.clone();
+    let rx_wake = wakeup.clone();
     let rx_hb = Arc::clone(&heartbeat);
     let tcp_rx_task = tokio::spawn(async move {
         let idle_limit = Duration::from_secs(20);
@@ -540,13 +599,17 @@ pub async fn connect_client(
             let raw = match recv_res {
                 Ok(Ok(r)) => r,
                 Ok(Err(err)) => {
-                    let _ = rx_event.send(ClientEvent::Disconnected(err));
+                    send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Disconnected(err));
                     break;
                 }
                 Err(_) => {
-                    let _ = rx_event.send(ClientEvent::Disconnected(
-                        "Koneksi TCP terputus diam-diam (idle timeout).".into(),
-                    ));
+                    send_event_and_wake(
+                        &rx_event,
+                        &rx_wake,
+                        ClientEvent::Disconnected(
+                            "Koneksi TCP terputus diam-diam (idle timeout).".into(),
+                        ),
+                    );
                     break;
                 }
             };
@@ -557,26 +620,30 @@ pub async fn connect_client(
                         if guard.0 == seq {
                             let ms = guard.1.elapsed().as_millis() as u64;
                             drop(guard);
-                            let _ = rx_event.send(ClientEvent::LatencyMs(ms));
+                            send_event_and_wake(&rx_event, &rx_wake, ClientEvent::LatencyMs(ms));
                         }
                     }
                 }
                 Ok(ControlServerFrame::RekeyAck) => {
                     tcp_rx.ratchet();
-                    let _ = rx_event.send(ClientEvent::RekeyEpoch(tcp_rx.epoch()));
+                    send_event_and_wake(
+                        &rx_event,
+                        &rx_wake,
+                        ClientEvent::RekeyEpoch(tcp_rx.epoch()),
+                    );
                 }
                 Ok(frame) => {
                     if let Ok(mut guard) = rx_hb.lock() {
                         guard.2 = Instant::now();
                     }
                     let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
-                    let _ = rx_event.send(ClientEvent::Server(frame));
+                    send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Server(frame));
                     if is_kicked {
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = rx_event.send(ClientEvent::Disconnected(e));
+                    send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Disconnected(e));
                     break;
                 }
             }
@@ -592,17 +659,17 @@ pub async fn connect_client(
         voice_rx,
         Arc::clone(&ka_notify),
         event_tx.clone(),
+        wakeup.clone(),
     );
+    handles.push(upload_worker_task);
     handles.push(tcp_tx_task);
     handles.push(tcp_rx_task);
 
     let tasks = Arc::new(SessionTaskGuard::new(handles));
-    let rt_handle = tokio::runtime::Handle::current();
 
     let conn = ClientConnection {
         cmd_tx: cmd_tx.clone(),
-        upload_tx: upload_tx.clone(),
-        rt_handle: rt_handle.clone(),
+        upload_job_tx: upload_job_tx.clone(),
         voice_tx: voice_tx.clone(),
         voice_crypto: Arc::clone(&voice_crypto),
         ka_notify: Arc::clone(&ka_notify),
@@ -610,25 +677,32 @@ pub async fn connect_client(
         _tasks: Arc::clone(&tasks),
     };
 
-    let _ = event_tx.send(ClientEvent::SessionContext {
-        identity: Box::new(user_identity),
-        pinned_peers,
-        verified_safety_peers,
-        persisted_epoch_hashes,
-        persisted_epoch_prev_hashes,
-        server_addr: addr_str.to_string(),
-    });
-    let _ = event_tx.send(ClientEvent::Connected(ClientConnection {
-        cmd_tx,
-        upload_tx,
-        rt_handle,
-        voice_tx,
-        voice_crypto,
-        ka_notify,
-        server_fingerprint: keys.server_fingerprint,
-        _tasks: tasks,
-    }));
-    let _ = event_tx.send(ClientEvent::Server(first_reply));
+    send_event_and_wake(
+        &event_tx,
+        &wakeup,
+        ClientEvent::SessionContext {
+            identity: Box::new(user_identity),
+            pinned_peers,
+            verified_safety_peers,
+            persisted_epoch_hashes,
+            persisted_epoch_prev_hashes,
+            server_addr: addr_str.to_string(),
+        },
+    );
+    send_event_and_wake(
+        &event_tx,
+        &wakeup,
+        ClientEvent::Connected(ClientConnection {
+            cmd_tx,
+            upload_job_tx,
+            voice_tx,
+            voice_crypto,
+            ka_notify,
+            server_fingerprint: keys.server_fingerprint,
+            _tasks: tasks,
+        }),
+    );
+    send_event_and_wake(&event_tx, &wakeup, ClientEvent::Server(first_reply));
 
     Ok(conn)
 }

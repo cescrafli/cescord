@@ -227,14 +227,29 @@ pub fn insert_or_buffer_message(sess: &mut ActiveSession, raw: EncryptedChatMess
     }
 }
 
+pub(crate) fn merge_message_slot(
+    existing: &mut DecryptedChatMessage,
+    incoming: DecryptedChatMessage,
+) {
+    let superseded_by_newer_edit = match (existing.edited_at_ms, incoming.edited_at_ms) {
+        (Some(prev), Some(inc)) => inc < prev,
+        (Some(_), None) => existing.locked_notice.is_none(),
+        _ => false,
+    };
+    if superseded_by_newer_edit {
+        return;
+    }
+    if incoming.locked_notice.is_none() || existing.locked_notice.is_some() {
+        *existing = incoming;
+    }
+}
+
 pub(crate) fn insert_sorted_unique_msg(
     list: &mut Vec<DecryptedChatMessage>,
     incoming: DecryptedChatMessage,
 ) {
     if let Some(existing) = list.iter_mut().find(|m| m.id == incoming.id) {
-        if incoming.locked_notice.is_none() || existing.locked_notice.is_some() {
-            *existing = incoming;
-        }
+        merge_message_slot(existing, incoming);
         return;
     }
     list.push(incoming);
@@ -253,8 +268,10 @@ fn queue_edit_retry(
         .iter_mut()
         .find(|e| e.channel_id == channel_id && e.message_id == message_id)
     {
-        slot.edited_at_ms = edited_at_ms;
-        slot.envelope = envelope;
+        if edited_at_ms >= slot.edited_at_ms {
+            slot.edited_at_ms = edited_at_ms;
+            slot.envelope = envelope;
+        }
         return;
     }
     if sess.pending_edit_retries.len() < MAX_PENDING_DECRYPT_QUEUE {
@@ -274,14 +291,17 @@ pub fn decrypt_edit_into_message(
     edited_at_ms: u64,
     envelope: EncryptedChatPayload,
 ) {
-    let Some(sender_id) = sess.messages.get(&channel_id).and_then(|list| {
+    let Some((sender_id, prev_edited_at_ms)) = sess.messages.get(&channel_id).and_then(|list| {
         list.iter()
             .find(|m| m.id == message_id)
-            .map(|m| m.sender_id)
+            .map(|m| (m.sender_id, m.edited_at_ms))
     }) else {
         queue_edit_retry(sess, channel_id, message_id, edited_at_ms, envelope);
         return;
     };
+    if prev_edited_at_ms.is_some_and(|prev| edited_at_ms < prev) {
+        return;
+    }
 
     if !sess
         .keyring
@@ -340,6 +360,7 @@ pub fn decrypt_edit_into_message(
             }
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                && msg.edited_at_ms.is_none_or(|prev| edited_at_ms >= prev)
             {
                 msg.edited_at_ms = Some(edited_at_ms);
                 msg.body = plain.body;
@@ -352,6 +373,7 @@ pub fn decrypt_edit_into_message(
             queue_edit_retry(sess, channel_id, message_id, edited_at_ms, envelope);
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                && msg.edited_at_ms.is_none_or(|prev| edited_at_ms >= prev)
             {
                 msg.edited_at_ms = Some(edited_at_ms);
                 msg.locked_notice = Some("Menunggu kunci epoch untuk dekripsi editan.".into());
@@ -360,6 +382,7 @@ pub fn decrypt_edit_into_message(
         Err(e) => {
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                && msg.edited_at_ms.is_none_or(|prev| edited_at_ms >= prev)
             {
                 msg.edited_at_ms = Some(edited_at_ms);
                 msg.locked_notice = Some(e);

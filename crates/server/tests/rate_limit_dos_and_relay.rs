@@ -705,3 +705,135 @@ async fn older_messages_caps_epochs_under_wire_budget() {
         "byte-bounded loader must prioritize newest requested epochs downward in ascending order"
     );
 }
+
+#[tokio::test]
+async fn concurrent_two_slot_uploads_on_single_connection_do_not_clobber() {
+    let dir = TempDir::new("multi_upload_slots");
+    let cfg = ServerConfig::local_default(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        dir.0.clone(),
+        "UploadSlotSrv".into(),
+    );
+    let mut handle = start_server(cfg).await.unwrap();
+    let (_, mut tx, mut rx, _, _, _, _, _) =
+        connect_and_register(handle.tcp_addr, "uploader").await;
+
+    let blob1 = vec![0x11u8; 4096];
+    let blob2 = vec![0x22u8; 4096];
+    let h1 = *blake3::hash(&blob1).as_bytes();
+    let h2 = *blake3::hash(&blob2).as_bytes();
+    let h3 = *blake3::hash(&[0x33u8; 64]).as_bytes();
+
+    tx.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 101,
+        filename: "one.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: blob1.len() as u64,
+        expected_blake3: h1,
+    })
+    .await
+    .unwrap();
+    tx.send(&ControlClientFrame::UploadAttachmentChunk {
+        transfer_id: 101,
+        data: blob1[..2048].to_vec(),
+    })
+    .await
+    .unwrap();
+
+    tx.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 102,
+        filename: "two.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: blob2.len() as u64,
+        expected_blake3: h2,
+    })
+    .await
+    .unwrap();
+    tx.send(&ControlClientFrame::UploadAttachmentChunk {
+        transfer_id: 102,
+        data: blob2.clone(),
+    })
+    .await
+    .unwrap();
+
+    // A 3rd simultaneous upload while 101 is still active (if 102 hasn't freed yet) or sequentially
+    // Wait: let's test starting 3 simultaneous BEFORE completing 101 and 102!
+    tx.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 103,
+        filename: "three.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 64,
+        expected_blake3: h3,
+    })
+    .await
+    .unwrap();
+    tx.send(&ControlClientFrame::UploadAttachmentChunk {
+        transfer_id: 101,
+        data: blob1[2048..].to_vec(),
+    })
+    .await
+    .unwrap();
+
+    let mut uploaded = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && uploaded.len() < 2 {
+        if let Ok(ControlServerFrame::AttachmentUploaded { transfer_id, meta }) = rx.recv().await {
+            uploaded.push((transfer_id, meta.hash));
+        }
+    }
+    assert!(uploaded.contains(&(102, h2)));
+    assert!(uploaded.contains(&(101, h1)));
+
+    // Verify 3 simultaneous open slots before finishing are rejected cleanly without clobbering 1 and 2.
+    tx.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 201,
+        filename: "s1.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 32,
+        expected_blake3: h3,
+    })
+    .await
+    .unwrap();
+    tx.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 202,
+        filename: "s2.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 32,
+        expected_blake3: h3,
+    })
+    .await
+    .unwrap();
+    tx.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 203,
+        filename: "s3.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 32,
+        expected_blake3: h3,
+    })
+    .await
+    .unwrap();
+
+    let mut rejected_third = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(ControlServerFrame::ActionError(err)) = rx.recv().await
+            && err.contains("Maksimal 2 unggahan")
+        {
+            rejected_third = true;
+            break;
+        }
+    }
+    assert!(
+        rejected_third,
+        "3rd simultaneous UploadAttachmentStart must be rejected cleanly"
+    );
+
+    handle.shutdown_graceful().await;
+}

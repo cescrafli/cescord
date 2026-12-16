@@ -6,7 +6,7 @@ use cescord_proto::{
     ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ChannelId, ControlClientFrame,
     ControlServerFrame, MAX_ATTACHMENT_BYTES, UserProfile,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -17,6 +17,7 @@ const BUCKET_CAP: f64 = 40.0;
 const BUCKET_REFILL: f64 = 15.0;
 const MAX_HISTORY_MESSAGES_BYTES: usize = 1_536 * 1024;
 const MAX_HISTORY_EPOCHS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_UPLOADS_PER_CONN: usize = 2;
 
 fn bound_messages_for_wire(
     messages: &mut Vec<cescord_proto::EncryptedChatMessage>,
@@ -120,17 +121,12 @@ pub async fn handle_text_plane_frame(
     user_profile: &UserProfile,
     state: &Arc<SharedState>,
     out_tx: &OutboundTx,
-    pending_upload: &mut Option<PendingUpload>,
+    pending_uploads: &mut HashMap<u64, PendingUpload>,
     bucket: &mut TokenBucket,
     download_tasks: &mut JoinSet<()>,
     download_semaphore: &Arc<Semaphore>,
 ) -> Result<(), Box<ControlClientFrame>> {
-    if pending_upload
-        .as_ref()
-        .is_some_and(|u| u.started_at.elapsed() > Duration::from_secs(120))
-    {
-        *pending_upload = None;
-    }
+    pending_uploads.retain(|_, u| u.started_at.elapsed() <= Duration::from_secs(120));
 
     match frame {
         ControlClientFrame::SendMessage {
@@ -523,17 +519,31 @@ pub async fn handle_text_plane_frame(
                 return Ok(());
             }
 
+            if !pending_uploads.contains_key(&transfer_id)
+                && pending_uploads.len() >= MAX_CONCURRENT_UPLOADS_PER_CONN
+            {
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Maksimal 2 unggahan lampiran berjalan bersamaan.".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
+
             let initial_cap = (total_bytes as usize).min(ATTACHMENT_CHUNK_SIZE);
-            *pending_upload = Some(PendingUpload {
-                channel_id,
+            pending_uploads.insert(
                 transfer_id,
-                filename,
-                mime,
-                total_bytes: total_bytes as usize,
-                expected_blake3,
-                buf: Vec::with_capacity(initial_cap),
-                started_at: Instant::now(),
-            });
+                PendingUpload {
+                    channel_id,
+                    transfer_id,
+                    filename,
+                    mime,
+                    total_bytes: total_bytes as usize,
+                    expected_blake3,
+                    buf: Vec::with_capacity(initial_cap),
+                    started_at: Instant::now(),
+                },
+            );
             let _ = out_tx
                 .send(ControlServerFrame::AttachmentUploadReady { transfer_id })
                 .await;
@@ -550,10 +560,10 @@ pub async fn handle_text_plane_frame(
             )
             .await
             {
-                *pending_upload = None;
+                pending_uploads.remove(&transfer_id);
                 return Ok(());
             }
-            let Some(mut up) = pending_upload.take() else {
+            let Some(mut up) = pending_uploads.remove(&transfer_id) else {
                 let _ = out_tx
                     .send(ControlServerFrame::ActionError(
                         "Tidak ada transfer aktif.".into(),
@@ -600,7 +610,7 @@ pub async fn handle_text_plane_frame(
                     }
                 }
             } else {
-                *pending_upload = Some(up);
+                pending_uploads.insert(transfer_id, up);
             }
             Ok(())
         }

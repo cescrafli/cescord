@@ -11,13 +11,14 @@ use cescord_proto::{
     ChannelId, ChannelInfo, ControlClientFrame, EpochId, MessageBody, PublicIdentityKeys, Role,
     SignedGroupEpoch, UserId, UserPublicBundle,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MAX_PENDING_EPOCHS: usize = 512;
 const EPOCH_SYNC_PACING: Duration = Duration::from_millis(200);
 const KICK_ROTATION_PACING: Duration = Duration::from_millis(350);
+const MAX_BRIDGE_STALLS: u8 = 2;
 
 pub fn send_epoch_sync_request(
     sess: &mut ActiveSession,
@@ -54,7 +55,7 @@ pub fn prioritize_channel_epoch_sync(sess: &mut ActiveSession, channel_id: Chann
         send_epoch_sync_request(sess, channel_id, ep);
     } else if let Some(&ep) = sess.known_server_epochs.get(&channel_id)
         && ep > 0
-        && !sess.epoch_hashes.contains_key(&(channel_id, ep))
+        && !sess.epoch_rosters.contains_key(&(channel_id, ep))
     {
         send_epoch_sync_request(sess, channel_id, ep);
     }
@@ -101,34 +102,43 @@ pub fn apply_signed_epoch(sess: &mut ActiveSession, signed: &SignedGroupEpoch) {
     apply_signed_epoch_with_mode(sess, signed, false);
 }
 
-pub fn apply_signed_epoch_with_mode(
+enum EpochApplyOutcome {
+    NoOp,
+    Applied {
+        cid: ChannelId,
+        ep: EpochId,
+        propagate_snapshot: bool,
+    },
+    AlreadyHydrated {
+        cid: ChannelId,
+        ep: EpochId,
+    },
+}
+
+fn apply_single_epoch_step(
     sess: &mut ActiveSession,
     signed: &SignedGroupEpoch,
     from_snapshot: bool,
-) {
+) -> EpochApplyOutcome {
     let cid = signed.proposal.channel_id;
     let ep = signed.proposal.new_epoch;
     if signed.proposal.expected_prev_epoch.checked_add(1) != Some(ep) {
-        return;
+        return EpochApplyOutcome::NoOp;
     }
 
     let this_hash = group_proposal_hash(&signed.proposal);
+    let mut hash_already_pinned = false;
     if let Some(existing_hash) = sess.epoch_hashes.get(&(cid, ep)) {
         if existing_hash != &this_hash {
             sess.equivocation_alerts.push(format!(
                 "PERINGATAN KEAMANAN: Server mengirim epoch berbeda (equivocation) pada channel #{cid} epoch #{ep}!"
             ));
-            return;
+            return EpochApplyOutcome::NoOp;
         }
         if sess.epoch_rosters.contains_key(&(cid, ep)) {
-            if ep > 1
-                && let Some(prev_ep) = ep.checked_sub(1)
-                && let Some(queued_prev) = sess.pending_epochs.remove(&(cid, prev_ep))
-            {
-                apply_signed_epoch_with_mode(sess, &queued_prev, false);
-            }
-            return;
+            return EpochApplyOutcome::AlreadyHydrated { cid, ep };
         }
+        hash_already_pinned = true;
     }
 
     // Forward linkage check: if `(cid, ep + 1)` is already known locally, require its `prev_epoch_hash == this_hash`.
@@ -139,7 +149,7 @@ pub fn apply_signed_epoch_with_mode(
             sess.equivocation_alerts.push(format!(
                 "PERINGATAN KEAMANAN: Server menyuntikkan epoch historis palsu/fork pada channel #{cid} epoch #{ep}!"
             ));
-            return;
+            return EpochApplyOutcome::NoOp;
         }
         true
     } else {
@@ -153,16 +163,17 @@ pub fn apply_signed_epoch_with_mode(
             sess.equivocation_alerts.push(format!(
                 "PERINGATAN KEAMANAN: Genesis epoch channel #{cid} memiliki prev_epoch_hash non-nol!"
             ));
-            return;
+            return EpochApplyOutcome::NoOp;
         }
     } else if let Some(expected_prev_hash) = sess.epoch_hashes.get(&(cid, ep - 1)) {
         if *expected_prev_hash != signed.proposal.prev_epoch_hash {
             sess.equivocation_alerts.push(format!(
                 "PERINGATAN KEAMANAN: Server fork/equivocation pada channel #{cid} epoch #{ep} (prev_epoch_hash tidak cocok)!"
             ));
-            return;
+            return EpochApplyOutcome::NoOp;
         }
-    } else if forward_proven || (from_snapshot && max_known_for_channel == 0) {
+    } else if forward_proven || hash_already_pinned || (from_snapshot && max_known_for_channel == 0)
+    {
     } else {
         // Refuse unlinked gaps (both future skips AND historical leaps): buffer & request bridge epochs.
         if sess.pending_epochs.len() < MAX_PENDING_EPOCHS {
@@ -190,7 +201,7 @@ pub fn apply_signed_epoch_with_mode(
             };
             send_epoch_sync_request(sess, cid, req_from);
         }
-        return;
+        return EpochApplyOutcome::NoOp;
     }
 
     let proposer_id = signed.proposal.proposer_id;
@@ -204,14 +215,14 @@ pub fn apply_signed_epoch_with_mode(
         if sess.pending_epochs.len() < MAX_PENDING_EPOCHS {
             sess.pending_epochs.insert((cid, ep), signed.clone());
         }
-        return;
+        return EpochApplyOutcome::NoOp;
     };
 
     if verify_epoch_proposal_signature(&signed.proposal, &pk).is_err() {
         sess.equivocation_alerts.push(format!(
             "PERINGATAN KEAMANAN: Tanda tangan proposal epoch channel #{cid} epoch #{ep} tidak valid!"
         ));
-        return;
+        return EpochApplyOutcome::NoOp;
     }
 
     let roster: HashSet<UserId> = signed
@@ -224,7 +235,7 @@ pub fn apply_signed_epoch_with_mode(
     sess.epoch_hashes.insert((cid, ep), this_hash);
     sess.epoch_prev_hashes
         .insert((cid, ep), signed.proposal.prev_epoch_hash);
-    if let Some(ref store) = sess.trust_store {
+    if !hash_already_pinned && let Some(ref store) = sess.trust_store {
         let _ = store.save_epoch_chain(
             &sess.server_scope,
             cid,
@@ -246,16 +257,55 @@ pub fn apply_signed_epoch_with_mode(
         sess.conn.voice_crypto.install_epoch_key(key);
     }
 
-    if let Some(next_ep) = ep.checked_add(1)
-        && let Some(queued_next) = sess.pending_epochs.remove(&(cid, next_ep))
-    {
-        apply_signed_epoch_with_mode(sess, &queued_next, from_snapshot);
+    EpochApplyOutcome::Applied {
+        cid,
+        ep,
+        propagate_snapshot: from_snapshot,
     }
-    if ep > 1
-        && let Some(prev_ep) = ep.checked_sub(1)
-        && let Some(queued_prev) = sess.pending_epochs.remove(&(cid, prev_ep))
-    {
-        apply_signed_epoch_with_mode(sess, &queued_prev, false);
+}
+
+/// Applies a signed epoch and iteratively drains adjacent linked epochs on a bounded queue,
+/// keeping Windows call stack depth O(1) even across 512+ chained pending epochs.
+pub fn apply_signed_epoch_with_mode(
+    sess: &mut ActiveSession,
+    signed: &SignedGroupEpoch,
+    from_snapshot: bool,
+) {
+    let mut worklist = VecDeque::from([(signed.clone(), from_snapshot)]);
+    let mut steps = 0usize;
+    while let Some((cur, snap)) = worklist.pop_front() {
+        if steps >= MAX_PENDING_EPOCHS + 8 {
+            break;
+        }
+        steps += 1;
+        match apply_single_epoch_step(sess, &cur, snap) {
+            EpochApplyOutcome::NoOp => {}
+            EpochApplyOutcome::AlreadyHydrated { cid, ep } => {
+                if ep > 1
+                    && let Some(prev_ep) = ep.checked_sub(1)
+                    && let Some(queued_prev) = sess.pending_epochs.remove(&(cid, prev_ep))
+                {
+                    worklist.push_back((queued_prev, false));
+                }
+            }
+            EpochApplyOutcome::Applied {
+                cid,
+                ep,
+                propagate_snapshot,
+            } => {
+                if let Some(next_ep) = ep.checked_add(1)
+                    && let Some(queued_next) = sess.pending_epochs.remove(&(cid, next_ep))
+                {
+                    worklist.push_back((queued_next, propagate_snapshot));
+                }
+                if ep > 1
+                    && let Some(prev_ep) = ep.checked_sub(1)
+                    && let Some(queued_prev) = sess.pending_epochs.remove(&(cid, prev_ep))
+                {
+                    worklist.push_back((queued_prev, false));
+                }
+            }
+        }
     }
 }
 
@@ -321,15 +371,9 @@ pub fn drain_pending_epochs(sess: &mut ActiveSession) {
     }
 }
 
-/// Computes the next missing epoch range to bridge (supporting top-down backward pagination
-/// across >256-epoch gaps without overflowing `pending_epochs`).
-pub fn request_next_epoch_page_if_needed(
-    sess: &mut ActiveSession,
-    cid: ChannelId,
-    received_non_empty: bool,
-) {
-    if !received_non_empty || sess.epoch_proposal_inflight.contains_key(&cid) {
-        return;
+fn compute_next_bridge_request(sess: &ActiveSession, cid: ChannelId) -> Option<EpochId> {
+    if sess.epoch_proposal_inflight.contains_key(&cid) {
+        return None;
     }
     let (min_known, max_known) = channel_epoch_bounds(sess, cid);
 
@@ -346,8 +390,7 @@ pub fn request_next_epoch_page_if_needed(
                 && !sess.pending_epochs.contains_key(&(cid, *e))
         })
     {
-        send_epoch_sync_request(sess, cid, gap);
-        return;
+        return Some(gap);
     }
 
     if min_known > 1 {
@@ -388,9 +431,59 @@ pub fn request_next_epoch_page_if_needed(
                 .saturating_add(1)
                 .saturating_sub(step)
                 .max(low);
-            send_epoch_sync_request(sess, cid, from_epoch);
+            return Some(from_epoch);
         }
     }
+
+    // Hydrate historical epochs that are hash-pinned in redb but not yet loaded into memory after restart.
+    sess.pending_history_raw
+        .get(&cid)
+        .into_iter()
+        .flat_map(|v| v.iter())
+        .filter_map(|m| match &m.payload {
+            MessageBody::E2ee(env)
+                if !sess.epoch_rosters.contains_key(&(cid, env.epoch))
+                    && !sess.pending_epochs.contains_key(&(cid, env.epoch)) =>
+            {
+                Some(env.epoch)
+            }
+            _ => None,
+        })
+        .min()
+}
+
+/// Computes the next missing epoch range to bridge (supporting top-down backward pagination
+/// across >256-epoch gaps without retrying empty/stalled bridges in an infinite loop).
+pub fn request_next_epoch_page_if_needed(
+    sess: &mut ActiveSession,
+    cid: ChannelId,
+    received_non_empty: bool,
+) {
+    let last_req_ep = sess.last_epoch_sync_req.get(&cid).map(|&(ep, _)| ep);
+    let Some(next_ep) = compute_next_bridge_request(sess, cid) else {
+        sess.stalled_epoch_bridges.remove(&cid);
+        return;
+    };
+    if !received_non_empty {
+        sess.stalled_epoch_bridges
+            .insert(cid, (last_req_ep.unwrap_or(next_ep), MAX_BRIDGE_STALLS));
+        return;
+    }
+    if last_req_ep == Some(next_ep) {
+        let count = sess
+            .stalled_epoch_bridges
+            .get(&cid)
+            .filter(|&&(ep, _)| ep == next_ep)
+            .map(|&(_, c)| c.saturating_add(1))
+            .unwrap_or(1);
+        sess.stalled_epoch_bridges.insert(cid, (next_ep, count));
+        if count >= MAX_BRIDGE_STALLS {
+            return;
+        }
+    } else {
+        sess.stalled_epoch_bridges.remove(&cid);
+    }
+    send_epoch_sync_request(sess, cid, next_ep);
 }
 
 pub fn authorized_verified_recipients(
@@ -458,6 +551,13 @@ pub fn ensure_channel_epoch(
     }
 
     let prev = server_latest_ep.max(cur_ep);
+    if prev == 0
+        && let Some(&known_ep) = sess.known_server_epochs.get(&channel_id)
+        && known_ep > 0
+    {
+        send_epoch_sync_request(sess, channel_id, known_ep);
+        return false;
+    }
     let prev_hash = if prev == 0 {
         [0u8; 32]
     } else if let Some(h) = sess.epoch_hashes.get(&(channel_id, prev)) {
@@ -745,7 +845,7 @@ pub fn drive_paced_e2ee_queues(sess: &mut ActiveSession) {
         && let Some((cid, from_ep)) = sess.queued_epoch_syncs.pop_front()
     {
         sess.last_paced_sync_at = Instant::now();
-        if !sess.epoch_hashes.contains_key(&(cid, from_ep)) {
+        if !sess.epoch_rosters.contains_key(&(cid, from_ep)) {
             send_epoch_sync_request(sess, cid, from_ep);
         }
     }
@@ -762,7 +862,7 @@ pub fn drive_paced_e2ee_queues(sess: &mut ActiveSession) {
         }
     }
 
-    // Re-drive any unresolved bridges if a prior request was cooled down by `last_epoch_sync_req`.
+    // Re-queue cooled-down unresolved bridges through `queued_epoch_syncs` without retrying stalled ranges.
     let bridge_cids: HashSet<ChannelId> = sess
         .pending_epochs
         .keys()
@@ -770,8 +870,16 @@ pub fn drive_paced_e2ee_queues(sess: &mut ActiveSession) {
         .chain(sess.pending_history_raw.keys().copied())
         .collect();
     for cid in bridge_cids {
-        if !sess.last_epoch_sync_req.contains_key(&cid) {
-            request_next_epoch_page_if_needed(sess, cid, true);
+        if !sess.last_epoch_sync_req.contains_key(&cid)
+            && let Some(next_ep) = compute_next_bridge_request(sess, cid)
+        {
+            let stalled = sess
+                .stalled_epoch_bridges
+                .get(&cid)
+                .is_some_and(|&(ep, count)| ep == next_ep && count >= MAX_BRIDGE_STALLS);
+            if !stalled && !sess.queued_epoch_syncs.iter().any(|&(c, _)| c == cid) {
+                sess.queued_epoch_syncs.push_back((cid, next_ep));
+            }
         }
     }
 
@@ -785,6 +893,7 @@ pub fn drive_paced_e2ee_queues(sess: &mut ActiveSession) {
 
 pub fn accept_peer_tofu_conflict(sess: &mut ActiveSession, data_root: &Path, user_id: UserId) {
     sess.verified_safety_peers.remove(&user_id);
+    sess.stalled_epoch_bridges.clear();
     if let Some(new_fp) = sess.peer_trust.accept_conflict(user_id) {
         if let Ok(pk) = sess.peer_trust.get_verified_keys(user_id) {
             sess.conn

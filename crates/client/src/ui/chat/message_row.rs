@@ -379,7 +379,6 @@ pub fn render_message_row(
     }
 }
 
-#[cfg(windows)]
 fn local_calendar(unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -415,11 +414,6 @@ fn local_calendar(unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
         local_st.wHour as i32,
         local_st.wMinute as i32,
     ))
-}
-
-#[cfg(not(windows))]
-fn local_calendar(_unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
-    None
 }
 
 fn format_local_hhmm(unix_ms: u64) -> String {

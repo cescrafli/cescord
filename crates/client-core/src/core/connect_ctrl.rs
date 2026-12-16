@@ -175,14 +175,14 @@ impl AppController {
                         let _ = tx.send(ClientEvent::Disconnected(format!(
                             "Gagal menyalakan server lokal: {e}"
                         )));
-                        Self::fire_wakeup(&wakeup);
+                        crate::notify_wakeup_slot(&wakeup);
                         return;
                     }
                     Err(e) => {
                         let _ = tx.send(ClientEvent::Disconnected(format!(
                             "Gagal join worker server lokal: {e}"
                         )));
-                        Self::fire_wakeup(&wakeup);
+                        crate::notify_wakeup_slot(&wakeup);
                         return;
                     }
                 }
@@ -194,22 +194,15 @@ impl AppController {
                 local_store,
                 accept_changed_tofu,
                 tx.clone(),
+                Some(Arc::clone(&wakeup)),
             )
             .await
             {
                 let _ = tx.send(ClientEvent::Disconnected(err));
             }
-            Self::fire_wakeup(&wakeup);
+            crate::notify_wakeup_slot(&wakeup);
         });
         self.pending_connect_task = Some(handle);
-    }
-
-    fn fire_wakeup(wakeup: &crate::core::state::WakeupSlot) {
-        if let Ok(g) = wakeup.read()
-            && let Some(cb) = g.as_ref()
-        {
-            cb();
-        }
     }
 
     /// Starts or reuses the managed local server asynchronously without stalling the GUI thread.
@@ -267,6 +260,8 @@ impl AppController {
         self.reconnect_attempts = 0;
         self.next_reconnect_at = None;
         self.clear_password_buffers();
+        self.pending_auth = None;
+        self.tofu_conflict = None;
         if let Some(prev) = self.pending_connect_task.take() {
             prev.abort();
         }

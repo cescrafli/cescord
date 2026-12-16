@@ -13,6 +13,9 @@ fn ensure_voice_engine_running(sess: &mut ActiveSession) {
             sess.selected_output_device.as_deref(),
         );
         sync_audio_params(sess, &engine);
+        sess.conn
+            .voice_crypto
+            .set_audio_sink(Some(engine.audio_sink()));
         sess.voice = Some(engine);
     }
 }
@@ -28,6 +31,7 @@ fn sync_audio_params(sess: &ActiveSession, engine: &VoiceEngine) {
 
 fn maybe_stop_voice_engine(sess: &mut ActiveSession) {
     if sess.me.voice_channel.is_none() && !sess.mic_test_active {
+        sess.conn.voice_crypto.set_audio_sink(None);
         sess.voice = None;
     }
 }
@@ -75,7 +79,9 @@ pub fn apply_voice_devices(
 ) {
     sess.selected_input_device = input;
     sess.selected_output_device = output;
-    if sess.voice.take().is_some() {
+    if sess.voice.is_some() {
+        sess.conn.voice_crypto.set_audio_sink(None);
+        sess.voice = None;
         ensure_voice_engine_running(sess);
     }
 }

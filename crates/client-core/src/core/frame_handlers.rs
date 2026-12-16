@@ -24,6 +24,8 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         ControlServerFrame::AuthOk { .. } => unreachable!("handled cleanly in dispatch"),
         ControlServerFrame::AuthError(err) => {
             ctrl.manual_disconnect = true;
+            ctrl.pending_auth = None;
+            ctrl.tofu_conflict = None;
             ctrl.banner_message = Some((err, true));
             ctrl.pending_connect_task = None;
             ctrl.session = SessionMode::Disconnected;
@@ -35,7 +37,6 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                 sess.self_pending_create_guild = false;
                 sess.self_pending_create_channel = false;
                 sess.self_initiated_dm = None;
-                sess.pending_save_dialog_hash = None;
                 let failed_loads: Vec<ChannelId> = sess
                     .history_load_inflight
                     .iter()
@@ -51,12 +52,15 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         ControlServerFrame::Kicked(reason) => {
             ctrl.manual_disconnect = true;
             ctrl.next_reconnect_at = None;
+            ctrl.pending_auth = None;
+            ctrl.tofu_conflict = None;
             ctrl.banner_message = Some((reason, true));
             ctrl.pending_connect_task = None;
             ctrl.session = SessionMode::Disconnected;
         }
         ControlServerFrame::PeerBundleUpdated(bundle) => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.stalled_epoch_bridges.clear();
                 let store = sess.trust_store.clone();
                 let scope = sess.server_scope.clone();
                 let vc = Arc::clone(&sess.conn.voice_crypto);
@@ -83,6 +87,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         ControlServerFrame::GroupEpochConfirmed(epoch) => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 let cid = epoch.proposal.channel_id;
+                sess.stalled_epoch_bridges.remove(&cid);
                 let ep_num = epoch.proposal.new_epoch;
                 sess.epoch_proposal_inflight.remove(&cid);
                 sess.known_server_epochs
@@ -101,6 +106,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 sess.epoch_proposal_inflight.remove(&channel_id);
+                sess.stalled_epoch_bridges.remove(&channel_id);
                 let ep_num = active_epoch.proposal.new_epoch;
                 sess.known_server_epochs
                     .entry(channel_id)
@@ -273,6 +279,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 sess.history_load_inflight.remove(&channel_id);
+                sess.stalled_epoch_bridges.remove(&channel_id);
                 let non_empty = !epochs.is_empty();
                 ingest_epoch_batch_smart(sess, channel_id, &epochs, false, None);
                 ingest_history_batch(sess, channel_id, messages);
@@ -367,6 +374,7 @@ fn handle_channel_deleted(sess: &mut ActiveSession, cid: ChannelId) {
     sess.loaded_history_channels.remove(&cid);
     sess.history_load_inflight.remove(&cid);
     sess.epoch_bridge_step.remove(&cid);
+    sess.stalled_epoch_bridges.remove(&cid);
     sess.queued_epoch_syncs.retain(|&(c, _)| c != cid);
     sess.queued_kick_rotations.retain(|&(c, _)| c != cid);
     sess.pending_outgoing.remove(&cid);

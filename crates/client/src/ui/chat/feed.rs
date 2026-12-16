@@ -162,7 +162,9 @@ pub fn render_message_feed(
         sess.ui.editing_draft.clear();
     }
     for req_hash in actions.download_hashes {
-        sess.ensure_inline_image_ready(req_hash);
+        if !sess.undecodable_images.contains(&req_hash) {
+            sess.ensure_inline_image_ready(req_hash);
+        }
     }
     if let Some((fname, data)) = actions.save_file_now {
         crate::ui::spawn_save_file_dialog(sess, fname, data);

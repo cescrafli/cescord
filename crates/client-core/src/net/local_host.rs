@@ -87,11 +87,7 @@ fn bind_kill_on_close_job(child: &Child) -> isize {
 }
 
 fn find_server_binary() -> Result<PathBuf, String> {
-    let bin_name = if cfg!(windows) {
-        "cescord-server.exe"
-    } else {
-        "cescord-server"
-    };
+    let bin_name = "cescord-server.exe";
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1).take(6) {
             let candidate = ancestor.join(bin_name);

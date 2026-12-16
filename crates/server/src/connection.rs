@@ -16,6 +16,7 @@ use cescord_proto::{
     ChannelKind, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
     Role,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -372,7 +373,7 @@ async fn handle_tcp_client(
     state.broadcast_presence_delta(user_profile.id).await;
 
     let mut bucket = TokenBucket::new(40.0);
-    let mut pending_upload: Option<PendingUpload> = None;
+    let mut pending_uploads: HashMap<u64, PendingUpload> = HashMap::new();
     let mut download_tasks: JoinSet<()> = JoinSet::new();
     let download_semaphore = Arc::new(Semaphore::new(2));
     let idle_dur = Duration::from_secs(state.limits.idle_timeout_secs);
@@ -411,7 +412,7 @@ async fn handle_tcp_client(
             &user_profile,
             &state,
             &out_tx,
-            &mut pending_upload,
+            &mut pending_uploads,
             &mut bucket,
             &mut download_tasks,
             &download_semaphore,

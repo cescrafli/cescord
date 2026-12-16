@@ -100,7 +100,8 @@ impl CesCordApp {
             SessionMode::Connecting(_) => true,
             SessionMode::Disconnected => self.controller.next_reconnect_at.is_some(),
             SessionMode::Connected(sess) => {
-                sess.ui.show_voice_stage
+                sess.me.voice_channel.is_some()
+                    || sess.ui.show_voice_stage
                     || sess.mic_test_active
                     || !sess.typing_users.is_empty()
                     || sess.ui.settings_tab.is_some()
@@ -175,11 +176,7 @@ pub(crate) fn spawn_save_file_dialog(sess: &ActiveSession, fname: String, data: 
             && let Err(e) = handle.write(&data).await
         {
             let _ = tx.send(BgOpResult::Error(format!("Gagal menyimpan file: {e}")));
-            if let Ok(g) = wakeup.read()
-                && let Some(cb) = g.as_ref()
-            {
-                cb();
-            }
+            cescord_client_core::notify_wakeup_slot(&wakeup);
         }
     });
 }

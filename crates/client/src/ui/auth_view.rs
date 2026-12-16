@@ -81,7 +81,9 @@ pub(crate) fn render_auth_screen(
                             ui.add_space(8.0);
                         }
 
-                        if let Some(conflict) = ctrl.tofu_conflict.clone() {
+                        let mut cancel_tofu = false;
+                        let mut trust_new_key = false;
+                        if let Some(ref conflict) = ctrl.tofu_conflict {
                             Frame::NONE
                                 .fill(STATUS_DND.linear_multiply(0.22))
                                 .corner_radius(8.0)
@@ -101,14 +103,22 @@ pub(crate) fn render_auth_screen(
                                     ));
                                     ui.horizontal(|ui| {
                                         if ui.button("Cancel").clicked() {
-                                            ctrl.tofu_conflict = None;
+                                            cancel_tofu = true;
                                         }
                                         if ui.button("Trust New Key").clicked() {
-                                            ctrl.begin_connect(conflict.pending_auth, true);
+                                            trust_new_key = true;
                                         }
                                     });
                                 });
                             ui.add_space(8.0);
+                        }
+                        if cancel_tofu {
+                            ctrl.tofu_conflict = None;
+                            ctrl.pending_auth = None;
+                        } else if trust_new_key
+                            && let Some(conflict) = ctrl.tofu_conflict.take()
+                        {
+                            ctrl.begin_connect(conflict.pending_auth, true);
                         }
 
                         if let Some((ref saved, _)) = ctrl.saved_session {

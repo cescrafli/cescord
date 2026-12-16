@@ -1,3 +1,4 @@
+pub use crate::WakeupSlot;
 use crate::audio::VoiceEngine;
 use crate::net::{
     AuthRequest, ClientConnection, ClientEvent, EncryptedUploadTicket, LocalServerProcess,
@@ -14,7 +15,7 @@ use cescord_proto::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -111,6 +112,9 @@ pub enum BgOpResult {
     AttachmentDecryptFailed {
         hash: [u8; 32],
         reason: String,
+    },
+    ImageDecodeFailed {
+        hash: [u8; 32],
     },
     ImageDecoded(DecodedImageReady),
     AudioDevicesListed {
@@ -209,8 +213,6 @@ pub enum SessionMode {
     Connected(Box<ActiveSession>),
 }
 
-pub type WakeupSlot = Arc<StdRwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
-
 pub struct ActiveSession {
     pub conn: ClientConnection,
     pub rt_handle: tokio::runtime::Handle,
@@ -231,6 +233,7 @@ pub struct ActiveSession {
     pub history_load_inflight: HashMap<ChannelId, Instant>,
     pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
     pub epoch_bridge_step: HashMap<ChannelId, u64>,
+    pub stalled_epoch_bridges: HashMap<ChannelId, (EpochId, u8)>,
     pub last_epoch_sync_req: HashMap<ChannelId, (EpochId, Instant)>,
     pub queued_epoch_syncs: VecDeque<(ChannelId, EpochId)>,
     pub last_paced_sync_at: Instant,
@@ -276,15 +279,16 @@ pub struct ActiveSession {
 
     pub next_transfer_id: u64,
     pub pending_attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
-    pub requested_attachments: HashMap<[u8; 32], bool>,
+    pub requested_attachments: HashSet<[u8; 32]>,
     pub wire_downloads_inflight: HashMap<[u8; 32], Instant>,
     pub download_queue: VecDeque<[u8; 32]>,
     pub failed_attachments: HashMap<[u8; 32], Instant>,
     pub decoding_images: HashSet<[u8; 32]>,
+    pub undecodable_images: HashSet<[u8; 32]>,
     pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>, Instant)>,
     pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
     pub file_download_order: VecDeque<[u8; 32]>,
-    pub pending_save_dialog_hash: Option<[u8; 32]>,
+    pub pending_save_dialogs: HashSet<[u8; 32]>,
     pub next_paced_wakeup_at: Option<Instant>,
 
     pub self_initiated_dm: Option<UserId>,
@@ -339,11 +343,7 @@ impl ActiveSession {
     }
 
     pub fn notify_wakeup(&self) {
-        if let Ok(guard) = self.wakeup.read()
-            && let Some(cb) = guard.as_ref()
-        {
-            cb();
-        }
+        crate::notify_wakeup_slot(&self.wakeup);
     }
 
     pub fn schedule_paced_wakeup(&mut self, delay: Duration) {
@@ -359,11 +359,7 @@ impl ActiveSession {
         let wakeup = Arc::clone(&self.wakeup);
         self.rt_handle.spawn(async move {
             tokio::time::sleep(delay).await;
-            if let Ok(guard) = wakeup.read()
-                && let Some(cb) = guard.as_ref()
-            {
-                cb();
-            }
+            crate::notify_wakeup_slot(&wakeup);
         });
     }
 
@@ -475,11 +471,7 @@ impl ActiveSession {
                 .and_then(Result::ok)
                 .unwrap_or_default();
             let _ = tx.send(BgOpResult::AudioDevicesListed { inputs, outputs });
-            if let Ok(g) = wakeup.read()
-                && let Some(cb) = g.as_ref()
-            {
-                cb();
-            }
+            crate::notify_wakeup_slot(&wakeup);
         });
     }
 }
@@ -492,10 +484,6 @@ impl AppController {
     }
 
     pub fn notify_wakeup(&self) {
-        if let Ok(guard) = self.wakeup.read()
-            && let Some(cb) = guard.as_ref()
-        {
-            cb();
-        }
+        crate::notify_wakeup_slot(&self.wakeup);
     }
 }

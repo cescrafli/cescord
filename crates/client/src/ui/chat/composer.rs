@@ -217,11 +217,7 @@ fn spawn_async_pick_and_upload(sess: &ActiveSession, tid: u64) {
                 }
                 Err(e) => {
                     let _ = tx.send(BgOpResult::Error(e));
-                    if let Ok(g) = wakeup.read()
-                        && let Some(cb) = g.as_ref()
-                    {
-                        cb();
-                    }
+                    cescord_client_core::notify_wakeup_slot(&wakeup);
                 }
             }
         })

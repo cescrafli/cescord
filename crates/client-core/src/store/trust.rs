@@ -61,7 +61,7 @@ impl TofuTrustStore {
                         .map_err(|e| format!("Gagal buka staging TOFU v6: {e}"))?;
                     ensure_client_migrated(&db)?;
                     drop(db);
-                    fs::rename(&staging, &v6_path)
+                    atomic_replace_file(&staging, &v6_path)
                         .map_err(|e| format!("Gagal finalisasi TOFU v6: {e}"))?;
                     Ok(())
                 })();
@@ -412,6 +412,37 @@ impl TofuTrustStore {
             tbl.remove("last").map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Atomically replaces `dst` with `tmp` on Windows without leaving a missing-file window.
+fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let src_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Both `src_w` and `dst_w` are valid null-terminated UTF-16 buffers.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
         Ok(())
     }
 }

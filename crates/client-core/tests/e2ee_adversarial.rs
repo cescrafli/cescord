@@ -1,8 +1,11 @@
 use cescord_client_core::audio::codec::{AdpcmEncoder, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE};
+use cescord_client_core::core::chat_ctrl::decrypt_edit_into_message;
 use cescord_client_core::core::e2ee_ctrl::{
-    apply_signed_epoch, peer_safety_number, verify_peer_safety_number,
+    apply_signed_epoch, drive_paced_e2ee_queues, peer_safety_number, verify_peer_safety_number,
 };
+use cescord_client_core::core::frame_handlers::handle_server_frame;
 use cescord_client_core::core::state::{AppController, AuthTab, DecodedImageReady, SessionMode};
+use cescord_client_core::core::transfer_ctrl::detect_mime;
 use cescord_client_core::core::{
     ensure_channel_epoch, join_voice_channel, leave_voice_channel, send_active_message,
 };
@@ -18,6 +21,7 @@ use cescord_proto::{
 use cescord_server::{ServerConfig, start_server};
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -68,6 +72,20 @@ where
         ),
     };
     panic!("pump_until timed out waiting for condition: {state_desc}");
+}
+
+fn temp_test_root(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cescord_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[test]
@@ -551,6 +569,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                     Some(tofu3),
                     false,
                     eve_tx,
+                    None,
                 )
                 .await
                 .is_err(),
@@ -571,6 +590,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 Some(tofu2),
                 false,
                 raw_tx,
+                None,
             )
             .await
             .unwrap()
@@ -736,6 +756,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 Some(tofu2),
                 false,
                 mitm_tx,
+                None,
             )
             .await
         };
@@ -1582,6 +1603,547 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
 
         br_srv2.shutdown_graceful().await;
         drop(alice_re);
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_owned = Arc::new(rt);
+
+    rt_owned.block_on(async {
+        let root = temp_test_root("wakeup_voice_save_edit");
+        let srv_dir = root.join("srv");
+        let cfg = ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            srv_dir,
+            "Wakeup & Audio Lab".into(),
+        );
+        let mut srv = start_server(cfg).await.unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        // 1. AuthRequest::Debug redacts credentials & `pending_auth` clears after AuthError/AuthOk/logout.
+        let dbg_req = format!(
+            "{:?}",
+            AuthRequest::Login {
+                username: "alice_w".into(),
+                password: "super-secret-password-999".into(),
+            }
+        );
+        assert!(dbg_req.contains("[REDACTED]"));
+        assert!(!dbg_req.contains("super-secret-password-999"));
+        assert_eq!(detect_mime("sticker.webp"), "application/octet-stream");
+
+        let mut app1 = AppController::new(Arc::clone(&rt_owned), root.join("c1"));
+        app1.server_addr_input = addr.clone();
+        app1.auth_tab = AuthTab::Login;
+        app1.username_input = "nonexistent_duck".into();
+        app1.password_input = "wrong-pw-123".into();
+        let bad_req = app1.build_auth_request().unwrap();
+        app1.begin_connect(bad_req, false);
+        assert!(app1.pending_auth.is_some());
+        pump_until(&mut app1, |a| {
+            matches!(a.session, SessionMode::Disconnected) && a.banner_message.is_some()
+        })
+        .await;
+        assert!(
+            app1.pending_auth.is_none(),
+            "pending_auth must be cleared when authentication fails or disconnects"
+        );
+
+        let wake1 = Arc::new(AtomicUsize::new(0));
+        let wake1_c = Arc::clone(&wake1);
+        app1.install_wakeup_callback(Arc::new(move || {
+            wake1_c.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        app1.auth_tab = AuthTab::Register;
+        app1.username_input = "alice_w".into();
+        app1.password_input = "alice-pass-1".into();
+        app1.password_confirm_input = "alice-pass-1".into();
+        let req1 = app1.build_auth_request().unwrap();
+        app1.begin_connect(req1, false);
+        pump_until(&mut app1, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        assert!(
+            app1.pending_auth.is_none(),
+            "pending_auth must be wiped immediately after AuthOk"
+        );
+        assert!(
+            wake1.load(Ordering::Relaxed) >= 1,
+            "TCP connection events must invoke WakeupSlot"
+        );
+
+        let mut app2 = AppController::new(Arc::clone(&rt_owned), root.join("c2"));
+        let wake2 = Arc::new(AtomicUsize::new(0));
+        let wake2_c = Arc::clone(&wake2);
+        app2.install_wakeup_callback(Arc::new(move || {
+            wake2_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        app2.server_addr_input = addr.clone();
+        app2.auth_tab = AuthTab::Register;
+        app2.username_input = "bob_w".into();
+        app2.password_input = "bob-pass-1".into();
+        app2.password_confirm_input = "bob-pass-1".into();
+        let req2 = app2.build_auth_request().unwrap();
+        app2.begin_connect(req2, false);
+        pump_until(&mut app2, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        assert!(app2.pending_auth.is_none());
+
+        // 2. TCP Wakeup notification when peer sends a message without polling UI first.
+        pump_until(&mut app1, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.users.len() >= 2 && s.peer_trust.get_verified_keys(2).is_ok()
+            )
+        })
+        .await;
+        if let SessionMode::Connected(ref mut s1) = app1.session {
+            ensure_channel_epoch(s1, 2, false);
+        }
+        pump_until(&mut app1, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1 && s.epoch_rosters.get(&(2, s.keyring.active_epoch(2))).is_some_and(|r| r.contains(&2)))
+        })
+        .await;
+        let ch2_shared_ep = match &app1.session {
+            SessionMode::Connected(s) => s.keyring.active_epoch(2),
+            _ => unreachable!(),
+        };
+        pump_until(&mut app2, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= ch2_shared_ep)
+        })
+        .await;
+        let before_tcp_wake = wake2.load(Ordering::Relaxed);
+        if let SessionMode::Connected(ref mut s1) = app1.session {
+            s1.ui.draft = "Ping membangunkan GUI".into();
+            send_active_message(s1);
+        }
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < wake_deadline {
+            if wake2.load(Ordering::Relaxed) > before_tcp_wake {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            wake2.load(Ordering::Relaxed) > before_tcp_wake,
+            "tcp_rx_task MUST wake the egui loop immediately when chat messages arrive"
+        );
+        pump_until(&mut app2, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| !v.is_empty()))
+        })
+        .await;
+
+        // 3. Real-time UDP voice reaches VoiceEngine WITHOUT calling `app2.process_events()`!
+        if let SessionMode::Connected(ref mut s1) = app1.session {
+            join_voice_channel(s1, 5);
+        }
+        pump_until(&mut app1, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(5) >= 1)
+        })
+        .await;
+        pump_until(&mut app2, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(5) >= 1)
+        })
+        .await;
+        if let SessionMode::Connected(ref mut s2) = app2.session {
+            join_voice_channel(s2, 5);
+            // Simulate user clicking "Back to Text Chat" while staying in voice!
+            s2.ui.show_voice_stage = false;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let before_udp_wake = wake2.load(Ordering::Relaxed);
+        if let SessionMode::Connected(ref s1) = app1.session {
+            let mut adpcm = AdpcmEncoder::default();
+            let pcm: Vec<i16> = (0..VOICE_FRAME_SAMPLES)
+                .map(|i| ((i * 300) % 10_000) as i16)
+                .collect();
+            let (pred_sample, step_index, data) = adpcm.encode_frame(&pcm);
+            s1.conn.send_voice(VoicePayloadKind::AdpcmFrame {
+                sample_rate: VOICE_SAMPLE_RATE,
+                pred_sample,
+                step_index,
+                data,
+            });
+        }
+        let voice_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut heard_directly = false;
+        while tokio::time::Instant::now() < voice_deadline {
+            // Deliberately DO NOT call `app2.process_events()` here!
+            if let SessionMode::Connected(ref s2) = app2.session
+                && s2.voice.as_ref().is_some_and(|v| v.is_user_speaking(1))
+            {
+                heard_directly = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            heard_directly,
+            "UDP voice must bypass egui process_events() and reach VoiceEngine mixer directly"
+        );
+        assert!(
+            wake2.load(Ordering::Relaxed) > before_udp_wake,
+            "UDP audio arrival must wake UI speaking indicator cleanly"
+        );
+
+        // 4. Corrupt PNG undecodable_images guard & multi-file Save dialog preservation + monotonic edits.
+        let p_bad = root.join("corrupt.png");
+        let p_bin1 = root.join("a.bin");
+        let p_bin2 = root.join("b.bin");
+        fs::write(&p_bad, b"NOT_A_REAL_PNG_HEADER_60FPS_LOOP_TEST").unwrap();
+        fs::write(&p_bin1, vec![0x41u8; 4096]).unwrap();
+        fs::write(&p_bin2, vec![0x42u8; 4096]).unwrap();
+        for (path, label) in [(&p_bad, "corrupt"), (&p_bin1, "bin1"), (&p_bin2, "bin2")] {
+            if let SessionMode::Connected(ref mut s1) = app1.session {
+                cescord_client_core::core::upload_file_for_session(s1, path);
+            }
+            pump_until(&mut app1, |a| {
+                matches!(a.session, SessionMode::Connected(ref s) if s.pending_attachment_for_active().is_some())
+            })
+            .await;
+            if let SessionMode::Connected(ref mut s1) = app1.session {
+                s1.ui.draft = format!("lampiran {label}");
+                send_active_message(s1);
+            }
+        }
+        pump_until(&mut app2, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().filter(|m| m.attachment.is_some()).count() == 3))
+        })
+        .await;
+
+        let (bad_hash, h1, h2, target_mid, ep2_key, s1_uid, s1_inst, next_seq1, next_seq2) = {
+            let SessionMode::Connected(ref s2) = app2.session else {
+                panic!();
+            };
+            let msgs = s2.messages.get(&2).unwrap();
+            let hashes: Vec<[u8; 32]> = msgs
+                .iter()
+                .filter_map(|m| m.attachment.as_ref().map(|a| a.meta.hash))
+                .collect();
+            assert_eq!(hashes.len(), 3);
+            let mid = msgs
+                .iter()
+                .find(|m| m.sender_id == 1 && m.attachment.is_some())
+                .unwrap()
+                .id;
+            let SessionMode::Connected(ref mut s1) = app1.session else {
+                panic!();
+            };
+            let ep = s1.keyring.active_epoch(2);
+            let ek = s1.keyring.get_key(2, ep).unwrap().clone();
+            let uid = s1.me.id;
+            let inst = s1.keyring.sender_instance_id();
+            let sq1 = s1.keyring.next_text_seq(2, ep).unwrap();
+            let sq2 = s1.keyring.next_text_seq(2, ep).unwrap();
+            (hashes[0], hashes[1], hashes[2], mid, ek, uid, inst, sq1, sq2)
+        };
+
+        let mut total_saves = Vec::new();
+        if let SessionMode::Connected(ref mut s2) = app2.session {
+            assert_eq!(s1_uid, 1);
+            s2.ensure_inline_image_ready(bad_hash);
+            s2.request_attachment_download(h1, true);
+            s2.request_attachment_download(h2, true);
+        }
+        let dl_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < dl_deadline {
+            let (_imgs, saves) = app2.process_events();
+            total_saves.extend(saves);
+            if total_saves.len() == 2
+                && matches!(app2.session, SessionMode::Connected(ref s) if s.undecodable_images.contains(&bad_hash))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            total_saves.len(),
+            2,
+            "Sequential Save clicks must BOTH emit save dialogs without cancelling the first"
+        );
+        if let SessionMode::Connected(ref mut s2) = app2.session {
+            assert!(
+                s2.undecodable_images.contains(&bad_hash),
+                "Corrupt PNG must be recorded in undecodable_images"
+            );
+            s2.ensure_inline_image_ready(bad_hash);
+            assert!(
+                !s2.decoding_images.contains(&bad_hash),
+                "Repeated ensure_inline_image_ready must NOT re-decode corrupt PNG every frame"
+            );
+
+            // Monotonic edit ordering: newer edit_ms=2000 cannot be overwritten by older edit_ms=1000.
+            let SessionMode::Connected(ref s1) = app1.session else {
+                panic!();
+            };
+            let new_edit = seal_chat_payload(
+                &ep2_key,
+                &s1.user_identity,
+                s1_uid,
+                s1_inst,
+                next_seq1,
+                ChatOpContext::Edit {
+                    message_id: target_mid,
+                },
+                &PlainChatContent {
+                    body: "Versi Terbaru".into(),
+                    reply_to: None,
+                    reply_preview: None,
+                    attachment: None,
+                },
+            )
+            .unwrap();
+            let old_edit = seal_chat_payload(
+                &ep2_key,
+                &s1.user_identity,
+                s1_uid,
+                s1_inst,
+                next_seq2,
+                ChatOpContext::Edit {
+                    message_id: target_mid,
+                },
+                &PlainChatContent {
+                    body: "Versi Lama".into(),
+                    reply_to: None,
+                    reply_preview: None,
+                    attachment: None,
+                },
+            )
+            .unwrap();
+            decrypt_edit_into_message(s2, 2, target_mid, 2000, new_edit);
+            decrypt_edit_into_message(s2, 2, target_mid, 1000, old_edit);
+            let target = s2
+                .messages
+                .get(&2)
+                .unwrap()
+                .iter()
+                .find(|m| m.id == target_mid)
+                .unwrap();
+            assert_eq!(target.body, "Versi Terbaru");
+            assert_eq!(target.edited_at_ms, Some(2000));
+        }
+
+        app2.logout();
+        assert!(app2.pending_auth.is_none());
+        assert!(app2.tofu_conflict.is_none());
+
+        srv.shutdown_graceful().await;
+        drop(app1);
+        drop(app2);
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_owned = Arc::new(rt);
+
+    rt_owned.block_on(async {
+        let root = temp_test_root("restart_hydration_and_iter");
+        let srv_dir = root.join("srv");
+        let cfg = ServerConfig::local_default(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            srv_dir,
+            "Restart Lab".into(),
+        );
+        let mut srv = start_server(cfg).await.unwrap();
+        let addr = srv.tcp_addr.to_string();
+
+        let mut owner = AppController::new(Arc::clone(&rt_owned), root.join("owner"));
+        owner.server_addr_input = addr.clone();
+        owner.auth_tab = AuthTab::Register;
+        owner.username_input = "owner_r".into();
+        owner.password_input = "pw-owner-1".into();
+        owner.password_confirm_input = "pw-owner-1".into();
+        let req_o = owner.build_auth_request().unwrap();
+        owner.begin_connect(req_o, false);
+        pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        let mut peer = AppController::new(Arc::clone(&rt_owned), root.join("peer"));
+        peer.server_addr_input = addr.clone();
+        peer.auth_tab = AuthTab::Register;
+        peer.username_input = "peer_r".into();
+        peer.password_input = "pw-peer-1".into();
+        peer.password_confirm_input = "pw-peer-1".into();
+        let req_p = peer.build_auth_request().unwrap();
+        peer.begin_connect(req_p, false);
+        pump_until(&mut peer, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        let mut bad_user = AppController::new(Arc::clone(&rt_owned), root.join("bad_u"));
+        bad_user.server_addr_input = addr.clone();
+        bad_user.auth_tab = AuthTab::Register;
+        bad_user.username_input = "bad_r".into();
+        bad_user.password_input = "pw-bad-1".into();
+        bad_user.password_confirm_input = "pw-bad-1".into();
+        let req_b = bad_user.build_auth_request().unwrap();
+        bad_user.begin_connect(req_b, false);
+        pump_until(&mut bad_user, |a| matches!(a.session, SessionMode::Connected(_))).await;
+
+        // Owner waits until peer & bad_user bundles are synced before activating shared epochs on ch 2 & ch 3.
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.users.len() >= 3
+                        && s.peer_trust.get_verified_keys(2).is_ok()
+                        && s.peer_trust.get_verified_keys(3).is_ok()
+            )
+        })
+        .await;
+        let ch3 = 3u64;
+        if let SessionMode::Connected(ref mut so) = owner.session {
+            ensure_channel_epoch(so, 2, false);
+            ensure_channel_epoch(so, ch3, false);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(2) >= 1
+                        && s.keyring.active_epoch(ch3) >= 1
+                        && s.epoch_rosters
+                            .get(&(2, s.keyring.active_epoch(2)))
+                            .is_some_and(|r| r.contains(&3))
+                        && s.epoch_rosters
+                            .get(&(ch3, s.keyring.active_epoch(ch3)))
+                            .is_some_and(|r| r.contains(&3))
+            )
+        })
+        .await;
+        let (ep2_pre_kick, ep3_pre_kick) = match &owner.session {
+            SessionMode::Connected(s) => (s.keyring.active_epoch(2), s.keyring.active_epoch(ch3)),
+            _ => unreachable!(),
+        };
+        pump_until(&mut peer, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.epoch_rosters.contains_key(&(ch3, ep3_pre_kick))
+                        && s.epoch_rosters.contains_key(&(2, ep2_pre_kick))
+            )
+        })
+        .await;
+
+        // Simulate full client restart (`owner_re`) reusing the same client trust DB where `epoch_hashes`
+        // already has `(ch3, ep3_pre_kick)` persisted!
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut owner_re = AppController::new(Arc::clone(&rt_owned), root.join("owner"));
+        owner_re.server_addr_input = addr.clone();
+        owner_re.auth_tab = AuthTab::Login;
+        owner_re.username_input = "owner_r".into();
+        owner_re.password_input = "pw-owner-1".into();
+        let req_re = owner_re.build_auth_request().unwrap();
+        owner_re.begin_connect(req_re, false);
+
+        pump_until(&mut owner_re, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.epoch_rosters.contains_key(&(ch3, ep3_pre_kick))
+                        && s.keyring.active_epoch(ch3) >= ep3_pre_kick
+                        && s.keyring.active_epoch(2) >= ep2_pre_kick
+            )
+        })
+        .await;
+
+        if let SessionMode::Connected(ref s) = owner_re.session {
+            assert!(
+                s.epoch_rosters.contains_key(&(ch3, ep3_pre_kick)),
+                "Post-restart client MUST hydrate non-active channel epoch_rosters even when epoch_hashes already persisted it"
+            );
+        } else {
+            panic!();
+        }
+
+        // Kick `bad_r` AFTER restart & verify BOTH `ch2` and non-active channel `ch3` rotate cleanly!
+        if let SessionMode::Connected(ref mut s) = owner_re.session {
+            s.conn.send(ControlClientFrame::KickUser {
+                user_id: 3,
+                reason: "uji rotasi restart".into(),
+            });
+        }
+        pump_until(&mut owner_re, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.keyring.active_epoch(ch3) > ep3_pre_kick
+                        && s.keyring.active_epoch(2) > ep2_pre_kick
+            )
+        })
+        .await;
+
+        // Iterative 420-epoch pending chain drain (no recursion / stack overflow on Windows 1 MiB stack)
+        // + stalled empty ChannelEpochs stopping infinite retry storms.
+        if let SessionMode::Connected(ref mut s) = owner_re.session {
+            let synthetic_ch = 999u64;
+            let mut prev_h = [0u8; 32];
+            let recips = vec![(s.me.id, s.user_identity.public_keys())];
+            let mut chain = Vec::with_capacity(420);
+            for ep in 1..=420u64 {
+                let (_, prop) = create_epoch_proposal(
+                    &s.user_identity,
+                    s.me.id,
+                    synthetic_ch,
+                    ep - 1,
+                    prev_h,
+                    ep,
+                    &recips,
+                )
+                .unwrap();
+                prev_h = group_proposal_hash(&prop);
+                chain.push(SignedGroupEpoch {
+                    proposal: prop,
+                    confirmed_at_ms: ep,
+                });
+            }
+            for item in chain.iter().skip(1) {
+                apply_signed_epoch(s, item);
+            }
+            assert!(s.pending_epochs.len() >= 400);
+            apply_signed_epoch(s, &chain[0]);
+            assert_eq!(
+                s.keyring.active_epoch(synthetic_ch),
+                420,
+                "All 420 chained pending epochs must drain iteratively without stack overflow"
+            );
+
+            // Empty `ChannelEpochs` for an unresolved channel marks `stalled_epoch_bridges` so `drive_paced_e2ee_queues` stops retrying.
+            let stalled_ch = 888u64;
+            s.pending_epochs.insert((stalled_ch, 5), chain[4].clone());
+        }
+        handle_server_frame(
+            &mut owner_re,
+            ControlServerFrame::ChannelEpochs {
+                channel_id: 888,
+                epochs: Vec::new(),
+            },
+        );
+        if let SessionMode::Connected(ref mut s) = owner_re.session {
+            s.last_epoch_sync_req.clear();
+            s.queued_epoch_syncs.clear();
+            drive_paced_e2ee_queues(s);
+            assert!(
+                !s.queued_epoch_syncs.iter().any(|&(c, _)| c == 888),
+                "Empty ChannelEpochs bridge must not keep queueing infinite 1 Hz retries"
+            );
+        }
+
+        srv.shutdown_graceful().await;
+        drop(owner_re);
+        drop(peer);
+        drop(bad_user);
         let _ = fs::remove_dir_all(&root);
     });
 }

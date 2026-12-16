@@ -1,5 +1,6 @@
-use crate::audio::DecodedVoiceEvent;
+use crate::audio::{DecodedVoiceEvent, VoiceAudioSink};
 use crate::net::ClientEvent;
+use crate::{WakeupSlot, notify_wakeup_slot};
 use cescord_crypto::auth::random_bytes;
 use cescord_crypto::e2ee_voice::{
     UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee_stateless, seal_voice_e2ee,
@@ -13,7 +14,7 @@ use cescord_proto::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -32,6 +33,7 @@ pub struct SharedVoiceCrypto {
     min_live_epoch: StdRwLock<HashMap<ChannelId, EpochId>>,
     tx_seq: StdMutex<HashMap<(ChannelId, EpochId), u64>>,
     rx_replay: StdMutex<ReplayMap>,
+    audio_sink: StdRwLock<Option<VoiceAudioSink>>,
 }
 
 impl SharedVoiceCrypto {
@@ -48,7 +50,24 @@ impl SharedVoiceCrypto {
             min_live_epoch: StdRwLock::new(HashMap::new()),
             tx_seq: StdMutex::new(HashMap::new()),
             rx_replay: StdMutex::new(HashMap::new()),
+            audio_sink: StdRwLock::new(None),
         })
+    }
+
+    pub fn set_audio_sink(&self, sink: Option<VoiceAudioSink>) {
+        if let Ok(mut guard) = self.audio_sink.write() {
+            *guard = sink;
+        }
+    }
+
+    fn deliver_or_return(&self, payload: DecodedVoiceEvent) -> Option<DecodedVoiceEvent> {
+        let sink = self.audio_sink.read().ok().and_then(|g| g.clone());
+        if let Some(s) = sink {
+            s.push(payload);
+            None
+        } else {
+            Some(payload)
+        }
     }
 
     pub fn set_peer_ed25519_key(&self, user_id: UserId, ed25519_vk: [u8; 32]) {
@@ -217,6 +236,7 @@ pub fn spawn_udp_voice_loops(
     mut voice_rx: mpsc::Receiver<VoicePayloadKind>,
     keepalive_notify: Arc<Notify>,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
+    wakeup: Option<WakeupSlot>,
 ) -> Vec<JoinHandle<()>> {
     let tx_sock = Arc::clone(&udp_sock);
     let tx_vc = Arc::clone(&voice_crypto);
@@ -256,12 +276,23 @@ pub fn spawn_udp_voice_loops(
     let rx_vc = voice_crypto;
     let h2 = tokio::spawn(async move {
         let mut buf = [0u8; 1500];
+        let mut last_ui_wake = Instant::now() - Duration::from_secs(1);
         while let Ok(len) = rx_sock.recv(&mut buf).await {
             if let Ok(bytes) = s2c_rx_cipher.open_packet(udp_session_id, &buf[..len])
                 && let Ok(wire) = decode_voice_wire(&bytes)
                 && let Some(decoded) = rx_vc.open_incoming(wire)
             {
-                let _ = event_tx.send(ClientEvent::Voice(decoded));
+                if let Some(fallback_ev) = rx_vc.deliver_or_return(decoded) {
+                    let _ = event_tx.send(ClientEvent::Voice(fallback_ev));
+                    if let Some(ref w) = wakeup {
+                        notify_wakeup_slot(w);
+                    }
+                } else if last_ui_wake.elapsed() >= Duration::from_millis(80)
+                    && let Some(ref w) = wakeup
+                {
+                    last_ui_wake = Instant::now();
+                    notify_wakeup_slot(w);
+                }
             }
         }
     });

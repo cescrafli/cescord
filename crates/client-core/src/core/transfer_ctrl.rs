@@ -24,8 +24,6 @@ pub fn detect_mime(fname: &str) -> String {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
     } else {
         "application/octet-stream"
     }
@@ -87,11 +85,7 @@ pub fn seal_and_send_upload_op(
         Ok(res) => bg_tx.send(res),
         Err(e) => bg_tx.send(BgOpResult::Error(e)),
     };
-    if let Ok(g) = wakeup.read()
-        && let Some(cb) = g.as_ref()
-    {
-        cb();
-    }
+    crate::notify_wakeup_slot(wakeup);
 }
 
 /// Offloads bounded file I/O + E2EE ChaCha20-Poly1305 encryption (`CCORDATT4`) onto the worker pool.
@@ -117,11 +111,7 @@ pub fn upload_file_for_session(sess: &mut ActiveSession, path: &Path) {
             }
             Err(e) => {
                 let _ = tx.send(BgOpResult::Error(e));
-                if let Ok(g) = wakeup.read()
-                    && let Some(cb) = g.as_ref()
-                {
-                    cb();
-                }
+                crate::notify_wakeup_slot(&wakeup);
             }
         }
     });
@@ -169,9 +159,7 @@ pub fn prune_stale_downloads(sess: &mut ActiveSession) {
         .retain(|_, ts| ts.elapsed() < DOWNLOAD_RETRY_COOLDOWN);
     for h in &expired {
         sess.requested_attachments.remove(h);
-        if sess.pending_save_dialog_hash == Some(*h) {
-            sess.pending_save_dialog_hash = None;
-        }
+        sess.pending_save_dialogs.remove(h);
     }
     if !expired.is_empty() {
         pump_download_queue(sess);
@@ -180,7 +168,7 @@ pub fn prune_stale_downloads(sess: &mut ActiveSession) {
 
 pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], save_dialog: bool) {
     if save_dialog {
-        sess.pending_save_dialog_hash = Some(hash);
+        sess.pending_save_dialogs.insert(hash);
         sess.failed_attachments.remove(&hash);
     } else if sess
         .failed_attachments
@@ -192,14 +180,12 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
 
     let already_active = sess.wire_downloads_inflight.contains_key(&hash)
         || sess.inflight_downloads.contains_key(&hash);
-    let was_requested = sess
-        .requested_attachments
-        .insert(hash, save_dialog)
-        .is_some();
-    if !already_active && !was_requested {
+    let newly_requested = sess.requested_attachments.insert(hash);
+    if !already_active {
         if save_dialog {
+            sess.download_queue.retain(|&h| h != hash);
             sess.download_queue.push_front(hash);
-        } else {
+        } else if newly_requested {
             sess.download_queue.push_back(hash);
         }
     }
@@ -207,7 +193,7 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
 }
 
 pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
-    if sess.decoding_images.contains(&hash) {
+    if sess.decoding_images.contains(&hash) || sess.undecodable_images.contains(&hash) {
         return;
     }
     if let Some((_, plain_bytes)) = sess.file_downloads.get(&hash) {
@@ -219,20 +205,13 @@ pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
             if let Some(decoded) = decode_guarded_image(hash, &data) {
                 let _ = tx.send(BgOpResult::ImageDecoded(decoded));
             } else {
-                let _ = tx.send(BgOpResult::AttachmentDecryptFailed {
-                    hash,
-                    reason: "Dekode gambar lampiran gagal atau melebihi batas dimensi.".into(),
-                });
+                let _ = tx.send(BgOpResult::ImageDecodeFailed { hash });
             }
-            if let Ok(g) = wakeup.read()
-                && let Some(cb) = g.as_ref()
-            {
-                cb();
-            }
+            crate::notify_wakeup_slot(&wakeup);
         });
         return;
     }
-    if sess.requested_attachments.contains_key(&hash)
+    if sess.requested_attachments.contains(&hash)
         || sess.wire_downloads_inflight.contains_key(&hash)
         || sess.inflight_downloads.contains_key(&hash)
         || sess
@@ -250,7 +229,7 @@ pub fn pump_download_queue(sess: &mut ActiveSession) {
         let Some(next_hash) = sess.download_queue.pop_front() else {
             break;
         };
-        if !sess.requested_attachments.contains_key(&next_hash)
+        if !sess.requested_attachments.contains(&next_hash)
             || sess.wire_downloads_inflight.contains_key(&next_hash)
         {
             continue;
@@ -264,8 +243,8 @@ pub fn pump_download_queue(sess: &mut ActiveSession) {
 
 pub fn handle_download_start(sess: &mut ActiveSession, hash: [u8; 32], total_bytes: u64) {
     prune_stale_downloads(sess);
-    let authorized = sess.requested_attachments.contains_key(&hash)
-        || sess.pending_save_dialog_hash == Some(hash);
+    let authorized =
+        sess.requested_attachments.contains(&hash) || sess.pending_save_dialogs.contains(&hash);
     if !authorized {
         return;
     }
@@ -274,9 +253,7 @@ pub fn handle_download_start(sess: &mut ActiveSession, hash: [u8; 32], total_byt
     {
         sess.wire_downloads_inflight.remove(&hash);
         sess.requested_attachments.remove(&hash);
-        if sess.pending_save_dialog_hash == Some(hash) {
-            sess.pending_save_dialog_hash = None;
-        }
+        sess.pending_save_dialogs.remove(&hash);
         pump_download_queue(sess);
         return;
     }
@@ -284,9 +261,7 @@ pub fn handle_download_start(sess: &mut ActiveSession, hash: [u8; 32], total_byt
         sess.wire_downloads_inflight.remove(&hash);
         sess.requested_attachments.remove(&hash);
         sess.failed_attachments.insert(hash, Instant::now());
-        if sess.pending_save_dialog_hash == Some(hash) {
-            sess.pending_save_dialog_hash = None;
-        }
+        sess.pending_save_dialogs.remove(&hash);
         pump_download_queue(sess);
         return;
     }
@@ -314,9 +289,7 @@ pub fn handle_download_chunk(sess: &mut ActiveSession, hash: [u8; 32], data: Vec
             sess.wire_downloads_inflight.remove(&hash);
             sess.requested_attachments.remove(&hash);
             sess.failed_attachments.insert(hash, Instant::now());
-            if sess.pending_save_dialog_hash == Some(hash) {
-                sess.pending_save_dialog_hash = None;
-            }
+            sess.pending_save_dialogs.remove(&hash);
             pump_download_queue(sess);
         }
     }
@@ -334,19 +307,14 @@ pub fn handle_download_failed(
     sess.decoding_images.remove(&hash);
     sess.failed_attachments.insert(hash, Instant::now());
     sess.schedule_paced_wakeup(DOWNLOAD_RETRY_COOLDOWN);
-    if sess.pending_save_dialog_hash == Some(hash) {
-        sess.pending_save_dialog_hash = None;
-    }
+    sess.pending_save_dialogs.remove(&hash);
     *banner = Some((reason, true));
     pump_download_queue(sess);
 }
 
 pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
     sess.wire_downloads_inflight.remove(&hash);
-    let want_save = sess.pending_save_dialog_hash == Some(hash);
-    if want_save {
-        sess.pending_save_dialog_hash = None;
-    }
+    let want_save = sess.pending_save_dialogs.remove(&hash);
 
     let Some((expected, cipher_bytes, _)) = sess.inflight_downloads.remove(&hash) else {
         sess.requested_attachments.remove(&hash);
@@ -401,11 +369,7 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
                 let _ = tx.send(BgOpResult::AttachmentDecryptFailed { hash, reason });
             }
         }
-        if let Ok(g) = wakeup.read()
-            && let Some(cb) = g.as_ref()
-        {
-            cb();
-        }
+        crate::notify_wakeup_slot(&wakeup);
     });
     pump_download_queue(sess);
 }
@@ -473,6 +437,12 @@ pub fn handle_bg_op_result(
             sess.insert_downloaded_file(hash, filename, plain_bytes);
             if let Some(img) = decoded_image {
                 images.push(img);
+            } else if sess
+                .attachment_keys
+                .get(&hash)
+                .is_some_and(|att| att.meta.mime.starts_with("image/"))
+            {
+                sess.undecodable_images.insert(hash);
             }
         }
         BgOpResult::AttachmentDecryptFailed { hash, reason } => {
@@ -480,6 +450,10 @@ pub fn handle_bg_op_result(
             sess.decoding_images.remove(&hash);
             sess.failed_attachments.insert(hash, Instant::now());
             bg_errors.push(reason);
+        }
+        BgOpResult::ImageDecodeFailed { hash } => {
+            sess.decoding_images.remove(&hash);
+            sess.undecodable_images.insert(hash);
         }
         BgOpResult::ImageDecoded(img) => {
             sess.decoding_images.remove(&img.hash);

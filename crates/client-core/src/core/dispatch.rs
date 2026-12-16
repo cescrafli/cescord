@@ -63,7 +63,7 @@ impl AppController {
                 ClientEvent::HandshakeInfo { .. } => {}
                 ClientEvent::TofuMismatch { expected, received } => {
                     self.next_reconnect_at = None;
-                    if let Some(auth) = self.pending_auth.clone() {
+                    if let Some(auth) = self.pending_auth.take() {
                         self.tofu_conflict = Some(TofuConflict {
                             addr: self.server_addr_input.clone(),
                             expected,
@@ -112,6 +112,7 @@ impl AppController {
                             true,
                         ));
                     } else if self.tofu_conflict.is_none() {
+                        self.pending_auth = None;
                         self.banner_message = Some((reason, true));
                     }
                 }
@@ -149,6 +150,8 @@ impl AppController {
     }
 
     fn handle_auth_ok(&mut self, user: UserProfile, snapshot: ServerSnapshot) {
+        self.pending_auth = None;
+        self.tofu_conflict = None;
         let (Some(conn), Some(user_identity)) =
             (self.pending_conn.take(), self.pending_identity.take())
         else {
@@ -236,6 +239,7 @@ impl AppController {
             history_load_inflight: HashMap::new(),
             pending_epochs: HashMap::new(),
             epoch_bridge_step: HashMap::new(),
+            stalled_epoch_bridges: HashMap::new(),
             last_epoch_sync_req: HashMap::new(),
             queued_epoch_syncs: VecDeque::new(),
             last_paced_sync_at: now - Duration::from_secs(1),
@@ -277,15 +281,16 @@ impl AppController {
             voice: None,
             next_transfer_id: 1,
             pending_attachment: None,
-            requested_attachments: HashMap::new(),
+            requested_attachments: HashSet::new(),
             wire_downloads_inflight: HashMap::new(),
             download_queue: VecDeque::new(),
             failed_attachments: HashMap::new(),
             decoding_images: HashSet::new(),
+            undecodable_images: HashSet::new(),
             inflight_downloads: HashMap::new(),
             file_downloads: HashMap::new(),
             file_download_order: VecDeque::new(),
-            pending_save_dialog_hash: None,
+            pending_save_dialogs: HashSet::new(),
             next_paced_wakeup_at: None,
             self_initiated_dm: None,
             self_pending_create_guild: false,

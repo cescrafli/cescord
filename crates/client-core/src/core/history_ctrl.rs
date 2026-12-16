@@ -1,7 +1,7 @@
 use crate::core::chat_ctrl::{
     MAX_CHANNEL_MESSAGES, MAX_PENDING_DECRYPT_QUEUE, build_decrypted_msg,
-    decrypt_edit_into_message, decrypt_live_msg, insert_sorted_unique_msg, validated_attachment,
-    verified_sender_keys,
+    decrypt_edit_into_message, decrypt_live_msg, insert_sorted_unique_msg, merge_message_slot,
+    validated_attachment, verified_sender_keys,
 };
 use crate::core::state::{ActiveSession, BgOpResult, DecryptedHistoryItem};
 use cescord_crypto::e2ee_text::{ChatOpContext, open_chat_payload_stateless};
@@ -169,11 +169,7 @@ pub fn ingest_history_batch(
                 items,
                 unlocked_attachments,
             });
-            if let Ok(g) = wakeup.read()
-                && let Some(cb) = g.as_ref()
-            {
-                cb();
-            }
+            crate::notify_wakeup_slot(&wakeup);
         });
     }
 }
@@ -232,10 +228,8 @@ pub fn merge_decrypted_history_batch(
     let mut existing_ids: HashSet<MessageId> = list.iter().map(|m| m.id).collect();
     for msg in verified_msgs {
         if existing_ids.contains(&msg.id) {
-            if let Some(slot) = list.iter_mut().find(|m| m.id == msg.id)
-                && (msg.locked_notice.is_none() || slot.locked_notice.is_some())
-            {
-                *slot = msg;
+            if let Some(slot) = list.iter_mut().find(|m| m.id == msg.id) {
+                merge_message_slot(slot, msg);
             }
         } else {
             existing_ids.insert(msg.id);

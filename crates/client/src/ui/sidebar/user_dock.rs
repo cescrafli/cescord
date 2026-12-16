@@ -5,13 +5,16 @@ use crate::ui::icons::{
 use crate::ui::mascot::{draw_duck_avatar_with_status, draw_presence_dot};
 use crate::ui::theme::{
     ACCENT_DUCK_GOLD, BG_DOCK, BG_FLOATING, BG_MODIFIER_HOVER, BG_MODIFIER_SELECTED, STATUS_DND,
-    STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
+    STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY, paint_clipped_text,
 };
+use cescord_client_core::core::leave_voice_channel;
 use cescord_client_core::core::state::{ActiveSession, SettingsTab};
 use cescord_proto::{ControlClientFrame, PresenceStatus, SoundEffect, VoicePayloadKind};
-use egui::{Align, Button, Color32, Frame, Layout, Panel, Pos2, RichText, Sense, Vec2};
+use egui::{Align, Button, Color32, Frame, Layout, Panel, Pos2, Rect, RichText, Sense, Vec2};
 
 pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
+    let mut do_hangup = false;
+
     Panel::bottom("user_voice_dock")
         .frame(Frame::NONE.fill(BG_DOCK))
         .show(ui, |ui| {
@@ -51,7 +54,7 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     .frame(false),
                                 );
                                 if clickable_name.clicked() {
-                                    sess.show_voice_stage = !sess.show_voice_stage;
+                                    sess.ui.show_voice_stage = !sess.ui.show_voice_stage;
                                 }
                             });
 
@@ -66,14 +69,13 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     STATUS_DND,
                                 );
                                 if hangup.clicked() {
-                                    sess.conn.send(ControlClientFrame::LeaveVoice);
-                                    sess.show_voice_stage = false;
+                                    do_hangup = true;
                                 }
 
                                 let sb = icon_button(
                                     ui,
                                     Vec2::splat(28.0),
-                                    if sess.show_soundboard_bar {
+                                    if sess.ui.show_soundboard_bar {
                                         Some(BG_MODIFIER_SELECTED)
                                     } else {
                                         None
@@ -84,16 +86,25 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     ACCENT_DUCK_GOLD,
                                 );
                                 if sb.clicked() {
-                                    sess.show_soundboard_bar = !sess.show_soundboard_bar;
+                                    sess.ui.show_soundboard_bar = !sess.ui.show_soundboard_bar;
                                 }
                             });
                         });
 
-                        if sess.show_soundboard_bar {
+                        if sess.ui.show_soundboard_bar {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 for eff in SoundEffect::ALL {
-                                    if ui.small_button(eff.label()).clicked() {
+                                    if ui
+                                        .add_enabled(
+                                            !sess.me.muted,
+                                            egui::Button::new(
+                                                RichText::new(eff.label()).size(11.0),
+                                            ),
+                                        )
+                                        .on_disabled_hover_text("Unmute untuk soundboard")
+                                        .clicked()
+                                    {
                                         if let Some(ref voice) = sess.voice {
                                             voice.play_local_soundboard(eff);
                                         }
@@ -136,7 +147,13 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 false,
                                 Some((sess.me.presence, BG_DOCK)),
                             );
-                            ui.painter().text(
+                            let name_clip = Rect::from_min_max(
+                                Pos2::new(prof_rect.left() + 38.0, prof_rect.top()),
+                                Pos2::new(prof_rect.right() - 2.0, prof_rect.bottom()),
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                name_clip,
                                 Pos2::new(prof_rect.left() + 40.0, prof_rect.center().y - 7.0),
                                 egui::Align2::LEFT_CENTER,
                                 &sess.me.display_name,
@@ -148,7 +165,9 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             } else {
                                 sess.me.status_line.as_str()
                             };
-                            ui.painter().text(
+                            paint_clipped_text(
+                                ui.painter(),
+                                name_clip,
                                 Pos2::new(prof_rect.left() + 40.0, prof_rect.center().y + 7.0),
                                 egui::Align2::LEFT_CENTER,
                                 sub,
@@ -157,7 +176,7 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             );
                         }
                         if prof_resp.clicked() {
-                            sess.show_self_status_menu = !sess.show_self_status_menu;
+                            sess.ui.show_self_status_menu = !sess.ui.show_self_status_menu;
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -171,7 +190,7 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 TEXT_PRIMARY,
                             );
                             if gear.clicked() {
-                                sess.settings_tab = Some(SettingsTab::Account);
+                                sess.ui.settings_tab = Some(SettingsTab::Account);
                             }
 
                             let deaf = icon_button(
@@ -234,8 +253,12 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                 });
         });
 
-    if sess.show_self_status_menu {
-        let mut open = sess.show_self_status_menu;
+    if do_hangup {
+        leave_voice_channel(sess);
+    }
+
+    if sess.ui.show_self_status_menu {
+        let mut open = sess.ui.show_self_status_menu;
         egui::Window::new("Set Presence & Status")
             .open(&mut open)
             .collapsible(false)
@@ -274,15 +297,15 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         .color(TEXT_MUTED),
                 );
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut sess.status_draft);
+                    ui.text_edit_singleline(&mut sess.ui.status_draft);
                     if ui.button("Save").clicked() {
                         sess.conn.send(ControlClientFrame::UpdateStatus {
-                            status_line: sess.status_draft.clone(),
+                            status_line: sess.ui.status_draft.clone(),
                         });
-                        sess.show_self_status_menu = false;
+                        sess.ui.show_self_status_menu = false;
                     }
                 });
             });
-        sess.show_self_status_menu = open;
+        sess.ui.show_self_status_menu = open;
     }
 }

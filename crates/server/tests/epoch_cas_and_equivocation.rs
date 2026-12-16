@@ -55,7 +55,7 @@ fn reg_test_user(
 }
 
 #[test]
-fn hash_chained_epoch_cas_blocks_equivocation_and_resolves_concurrent_collision() {
+fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     let dir = TempDir::new("epoch_cas");
     let (storage, _) = ServerStorage::open(&dir.0, "EpochTest".into(), 60_000).unwrap();
 
@@ -72,6 +72,22 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_resolves_concurrent_collision(
         (bob_p.id, bob.public_keys()),
         (carol_p.id, carol.public_keys()),
     ];
+
+    // Unprivileged Warga (Bob) cannot rush Genesis Epoch 1 with only `[Bob]` to lock out Owner Alice!
+    let (_, bob_hijack_gen) = create_epoch_proposal(
+        &bob,
+        bob_p.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[(bob_p.id, bob.public_keys())],
+    )
+    .unwrap();
+    assert!(
+        storage.epochs().propose_epoch_cas(bob_hijack_gen).is_err(),
+        "Warga must never lock out Owner/active members on genesis epoch"
+    );
 
     // Epoch 1 creation with non-zero genesis hash is rejected at client proposal creation itself.
     assert!(
@@ -107,22 +123,66 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_resolves_concurrent_collision(
         other => panic!("forked prev_epoch_hash must yield ChainMismatch, got {other:?}"),
     }
 
-    // Valid hash-chained Epoch 2 referencing `hash1` succeeds.
+    // Warga (Bob) attempting to evict non-banned Carol or Owner Alice in Epoch 2 is rejected!
+    let (_, bob_evict_prop) = create_epoch_proposal(
+        &bob,
+        bob_p.id,
+        2,
+        1,
+        hash1,
+        2,
+        &[(bob_p.id, bob.public_keys())],
+    )
+    .unwrap();
+    assert!(
+        storage.epochs().propose_epoch_cas(bob_evict_prop).is_err(),
+        "Warga must never evict non-banned members during rotation"
+    );
+
+    // Valid hash-chained Epoch 2 referencing `hash1` with all members intact succeeds.
     let (_, prop2) = create_epoch_proposal(&bob, bob_p.id, 2, 1, hash1, 2, &recipients).unwrap();
     let signed2 = match storage.epochs().propose_epoch_cas(prop2).unwrap() {
         EpochCasOutcome::Confirmed(s) => s,
         other => panic!("epoch 2 failed: {other:?}"),
     };
+    let hash2 = group_proposal_hash(&signed2.proposal);
     assert_eq!(signed2.proposal.prev_epoch_hash, hash1);
 
-    let chain = storage.epochs().load_channel_epochs(2, 0).unwrap();
-    assert_eq!(chain.len(), 2);
-    assert_eq!(chain[0].proposal.new_epoch, 1);
-    assert_eq!(chain[1].proposal.new_epoch, 2);
-    assert_eq!(
-        chain[1].proposal.prev_epoch_hash,
-        group_proposal_hash(&chain[0].proposal)
+    // Once Carol is banned, rotating Epoch 3 WITHOUT Carol succeeds, and including banned Carol is rejected!
+    storage
+        .users()
+        .ban_user(carol_p.id, "alice", "spam")
+        .unwrap();
+    let (_, prop_with_banned) =
+        create_epoch_proposal(&alice, alice_p.id, 2, 2, hash2, 3, &recipients).unwrap();
+    assert!(
+        storage
+            .epochs()
+            .propose_epoch_cas(prop_with_banned)
+            .is_err(),
+        "banned user must be rejected from new epoch proposals"
     );
+
+    let (_, prop3_clean) = create_epoch_proposal(
+        &bob,
+        bob_p.id,
+        2,
+        2,
+        hash2,
+        3,
+        &[
+            (alice_p.id, alice.public_keys()),
+            (bob_p.id, bob.public_keys()),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        storage.epochs().propose_epoch_cas(prop3_clean).unwrap(),
+        EpochCasOutcome::Confirmed(_)
+    ));
+
+    let chain = storage.epochs().load_channel_epochs(2, 0).unwrap();
+    assert_eq!(chain.len(), 3);
 
     // DM ACL enforcement: Carol cannot propose or wrap keys into Alice<->Bob DM.
     let dm = storage

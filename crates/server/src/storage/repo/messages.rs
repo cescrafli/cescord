@@ -1,5 +1,6 @@
 use crate::storage::schema::{
-    CHANNELS_TABLE, MESSAGES_TABLE, MSG_BLOBS_TABLE, alloc_id, now_unix_ms,
+    BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, MESSAGES_TABLE,
+    MSG_BLOBS_TABLE, alloc_id, encode_row, now_unix_ms,
 };
 use cescord_proto::{
     ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EncryptedChatPayload,
@@ -43,6 +44,33 @@ impl<'a> MessagesRepo<'a> {
         if !ch.allows_user(sender.id) {
             return Err("Anda bukan anggota percakapan DM ini.".into());
         }
+        {
+            let epochs = write_txn
+                .open_table(CHANNEL_EPOCHS_TABLE)
+                .map_err(|e| e.to_string())?;
+            if epochs
+                .get((channel_id, envelope.epoch))
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err("Epoch kunci pesan belum terdaftar di channel ini.".into());
+            }
+            if !blob_hashes.is_empty() {
+                let bch = write_txn
+                    .open_table(BLOB_CHANNELS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                for h in &blob_hashes {
+                    if bch
+                        .get((h, channel_id))
+                        .map_err(|e| e.to_string())?
+                        .is_none()
+                    {
+                        return Err("Lampiran pesan belum diunggah ke channel ini.".into());
+                    }
+                }
+            }
+        }
+
         let msg_id = alloc_id(&write_txn, "next_message_id")?;
         let msg = EncryptedChatMessage {
             id: msg_id,
@@ -56,25 +84,29 @@ impl<'a> MessagesRepo<'a> {
             payload: MessageBody::E2ee(envelope),
             reactions: Vec::new(),
         };
+        let encoded_msg = encode_row(&msg)?;
         {
             let mut msgs = write_txn
                 .open_table(MESSAGES_TABLE)
                 .map_err(|e| e.to_string())?;
-            msgs.insert(
-                (channel_id, msg_id),
-                postcard::to_allocvec(&msg).unwrap().as_slice(),
-            )
-            .map_err(|e| e.to_string())?;
+            msgs.insert((channel_id, msg_id), encoded_msg.as_slice())
+                .map_err(|e| e.to_string())?;
             if !blob_hashes.is_empty() {
+                let encoded_blobs = encode_row(&blob_hashes)?;
                 let mut mblobs = write_txn
                     .open_table(MSG_BLOBS_TABLE)
                     .map_err(|e| e.to_string())?;
                 mblobs
-                    .insert(
-                        (channel_id, msg_id),
-                        postcard::to_allocvec(&blob_hashes).unwrap().as_slice(),
-                    )
+                    .insert((channel_id, msg_id), encoded_blobs.as_slice())
                     .map_err(|e| e.to_string())?;
+                let mut brefs = write_txn
+                    .open_table(BLOB_REFS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                for h in &blob_hashes {
+                    brefs
+                        .insert((h, channel_id, msg_id), ())
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -90,6 +122,9 @@ impl<'a> MessagesRepo<'a> {
     ) -> Result<(ChannelInfo, u64), String> {
         if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN {
             return Err("Ukuran ciphertext edit tidak valid.".into());
+        }
+        if envelope.epoch == 0 {
+            return Err("Edit pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
         }
         let edited_at = now_unix_ms();
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -107,6 +142,18 @@ impl<'a> MessagesRepo<'a> {
             return Err("Tidak punya akses ke channel ini.".into());
         }
         {
+            let epochs = write_txn
+                .open_table(CHANNEL_EPOCHS_TABLE)
+                .map_err(|e| e.to_string())?;
+            if epochs
+                .get((channel_id, envelope.epoch))
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err("Epoch kunci edit belum terdaftar di channel ini.".into());
+            }
+        }
+        {
             let mut msgs = write_txn
                 .open_table(MESSAGES_TABLE)
                 .map_err(|e| e.to_string())?;
@@ -117,16 +164,14 @@ impl<'a> MessagesRepo<'a> {
             let mut msg: EncryptedChatMessage =
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
-            if msg.sender_id != actor.id {
+            if msg.sender_id != actor.id || msg.sender_id == 0 {
                 return Err("Hanya pengirim asli yang dapat mengedit pesan.".into());
             }
             msg.payload = MessageBody::E2ee(envelope);
             msg.edited_at_ms = Some(edited_at);
-            msgs.insert(
-                (channel_id, message_id),
-                postcard::to_allocvec(&msg).unwrap().as_slice(),
-            )
-            .map_err(|e| e.to_string())?;
+            let encoded = encode_row(&msg)?;
+            msgs.insert((channel_id, message_id), encoded.as_slice())
+                .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok((ch, edited_at))
@@ -171,18 +216,16 @@ impl<'a> MessagesRepo<'a> {
             }
             msg.pinned = !msg.pinned;
             let p = msg.pinned;
-            msgs.insert(
-                (channel_id, message_id),
-                postcard::to_allocvec(&msg).unwrap().as_slice(),
-            )
-            .map_err(|e| e.to_string())?;
+            let encoded = encode_row(&msg)?;
+            msgs.insert((channel_id, message_id), encoded.as_slice())
+                .map_err(|e| e.to_string())?;
             p
         };
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok((ch, new_pinned))
     }
 
-    /// Deletes a message and returns any blob hashes it referenced for immediate orphan cleanup.
+    /// Deletes a message, clears its `BLOB_REFS_TABLE` entries, and returns any blob hashes for immediate cleanup.
     pub fn delete_message(
         &self,
         channel_id: ChannelId,
@@ -226,11 +269,20 @@ impl<'a> MessagesRepo<'a> {
             let mut mblobs = write_txn
                 .open_table(MSG_BLOBS_TABLE)
                 .map_err(|e| e.to_string())?;
-            mblobs
+            let hashes = mblobs
                 .remove((channel_id, message_id))
                 .map_err(|e| e.to_string())?
                 .and_then(|g| postcard::from_bytes::<Vec<[u8; 32]>>(g.value()).ok())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if !hashes.is_empty() {
+                let mut brefs = write_txn
+                    .open_table(BLOB_REFS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                for h in &hashes {
+                    let _ = brefs.remove((h, channel_id, message_id));
+                }
+            }
+            hashes
         };
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok((ch, removed_blobs))
@@ -284,11 +336,9 @@ impl<'a> MessagesRepo<'a> {
             }
             msg.reactions.retain(|r| !r.users.is_empty());
             let out = msg.reactions.clone();
-            msgs.insert(
-                (channel_id, message_id),
-                postcard::to_allocvec(&msg).unwrap().as_slice(),
-            )
-            .map_err(|e| e.to_string())?;
+            let encoded = encode_row(&msg)?;
+            msgs.insert((channel_id, message_id), encoded.as_slice())
+                .map_err(|e| e.to_string())?;
             out
         };
         write_txn.commit().map_err(|e| e.to_string())?;

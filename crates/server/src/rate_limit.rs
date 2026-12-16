@@ -1,7 +1,11 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
+use std::sync::Mutex;
 use std::time::Instant;
-use tokio::sync::Mutex;
+
+const SHARD_COUNT: usize = 16;
 
 pub struct TokenBucket {
     tokens: f64,
@@ -21,8 +25,9 @@ impl TokenBucket {
     }
 
     pub fn allow_cost(&mut self, capacity: f64, refill_per_sec: f64, cost: f64) -> bool {
-        let elapsed = self.last.elapsed().as_secs_f64();
-        self.last = Instant::now();
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
         self.tokens = (self.tokens + elapsed * refill_per_sec).min(capacity);
         if self.tokens >= cost {
             self.tokens -= cost;
@@ -31,27 +36,35 @@ impl TokenBucket {
             false
         }
     }
+
+    pub fn last_active(&self) -> Instant {
+        self.last
+    }
 }
 
-/// Bounded per-IP handshake rate limiter preventing unbounded HashMap OOM or CPU floods.
+/// Sharded, bounded per-IP handshake rate limiter avoiding global lock contention under IP floods.
 pub struct HandshakeRateLimiter {
-    max_entries: usize,
-    buckets: Mutex<HashMap<IpAddr, TokenBucket>>,
+    per_shard_max: usize,
+    shards: [Mutex<HashMap<IpAddr, TokenBucket>>; SHARD_COUNT],
 }
 
 impl HandshakeRateLimiter {
     pub fn new(max_entries: usize) -> Self {
+        let per_shard_max = (max_entries.max(64) / SHARD_COUNT).max(4);
         Self {
-            max_entries: max_entries.max(64),
-            buckets: Mutex::new(HashMap::new()),
+            per_shard_max,
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         }
     }
 
     pub async fn check(&self, ip: IpAddr) -> bool {
-        let mut guard = self.buckets.lock().await;
-        if guard.len() >= self.max_entries && !guard.contains_key(&ip) {
+        let idx = shard_index(&ip);
+        let mut guard = self.shards[idx]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= self.per_shard_max && !guard.contains_key(&ip) {
             guard.retain(|_, b| b.last.elapsed().as_secs() < 90);
-            if guard.len() >= self.max_entries
+            if guard.len() >= self.per_shard_max
                 && let Some(oldest_ip) = guard
                     .iter()
                     .max_by_key(|(_, b)| b.last.elapsed())
@@ -63,4 +76,10 @@ impl HandshakeRateLimiter {
         let entry = guard.entry(ip).or_insert_with(|| TokenBucket::new(16.0));
         entry.allow(16.0, 6.0)
     }
+}
+
+fn shard_index(ip: &IpAddr) -> usize {
+    let mut hasher = DefaultHasher::new();
+    ip.hash(&mut hasher);
+    (hasher.finish() as usize) & (SHARD_COUNT - 1)
 }

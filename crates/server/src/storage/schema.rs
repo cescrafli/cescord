@@ -3,12 +3,13 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION_CURRENT: u32 = 4;
+pub const SCHEMA_VERSION_CURRENT: u32 = 5;
 
 pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("users");
 pub const USERNAMES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("usernames");
 pub const USER_BUNDLES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("user_bundles");
+pub const BANNED_USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("banned_users");
 pub const SESSIONS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("sessions");
 pub const GUILDS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("guilds");
 pub const CHANNELS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("channels");
@@ -17,6 +18,10 @@ pub const MESSAGES_TABLE: TableDefinition<(u64, u64), &[u8]> = TableDefinition::
 pub const MSG_BLOBS_TABLE: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("msg_blobs");
 pub const ATTACHMENTS_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("attachments");
+pub const BLOB_CHANNELS_TABLE: TableDefinition<(&[u8; 32], u64), u64> =
+    TableDefinition::new("blob_channels");
+pub const BLOB_REFS_TABLE: TableDefinition<(&[u8; 32], u64, u64), ()> =
+    TableDefinition::new("blob_refs");
 pub const CHANNEL_EPOCHS_TABLE: TableDefinition<(u64, u64), &[u8]> =
     TableDefinition::new("channel_epochs");
 pub const CHANNEL_ACTIVE_EPOCH_TABLE: TableDefinition<u64, u64> =
@@ -53,6 +58,14 @@ impl StoredUser {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredBanRecord {
+    pub user_id: UserId,
+    pub banned_by: String,
+    pub reason: String,
+    pub banned_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredSession {
     pub user_id: UserId,
     pub expires_unix_ms: u64,
@@ -64,6 +77,10 @@ pub struct StoredBlobRecord {
     pub channel_id: ChannelId,
     pub uploader_id: UserId,
     pub created_unix_ms: u64,
+}
+
+pub fn encode_row<T: Serialize>(val: &T) -> Result<Vec<u8>, String> {
+    postcard::to_allocvec(val).map_err(|e| format!("Gagal serialisasi row DB: {e}"))
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -84,13 +101,19 @@ pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, St
     let current = meta
         .get(key)
         .map_err(|e| e.to_string())?
-        .map(|g| {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&g.value()[..8]);
-            u64::from_le_bytes(arr)
+        .and_then(|g| {
+            let bytes = g.value();
+            (bytes.len() >= 8).then(|| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&bytes[..8]);
+                u64::from_le_bytes(arr)
+            })
         })
         .unwrap_or(1);
-    meta.insert(key, (current + 1).to_le_bytes().as_slice())
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| format!("Overflow ID counter '{key}'."))?;
+    meta.insert(key, next.to_le_bytes().as_slice())
         .map_err(|e| e.to_string())?;
     Ok(current)
 }

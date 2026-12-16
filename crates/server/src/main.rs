@@ -1,7 +1,9 @@
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
-use cescord_server::{ServerConfig, start_server};
-use std::io::Write;
+use cescord_server::{ServerConfig, ServerLimits, start_server};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use tokio::sync::oneshot;
 
 #[tokio::main]
 async fn main() {
@@ -10,6 +12,10 @@ async fn main() {
     let mut data_dir = PathBuf::from("cescord_data").join("server");
     let mut server_name = "Tongkrongan Lokal CesCord".to_string();
     let mut fallback_port = false;
+    let mut parent_stdin_watchdog = false;
+    let mut has_tcp_flag = false;
+    let mut has_data_flag = false;
+    let mut limits = ServerLimits::default();
 
     let mut pos = Vec::new();
     let mut i = 1;
@@ -17,18 +23,54 @@ async fn main() {
         match args[i].as_str() {
             "--tcp" if i + 1 < args.len() => {
                 bind_addr = args[i + 1].clone();
+                has_tcp_flag = true;
                 i += 2;
             }
             "--data" if i + 1 < args.len() => {
                 data_dir = PathBuf::from(&args[i + 1]);
+                has_data_flag = true;
                 i += 2;
             }
             "--name" if i + 1 < args.len() => {
                 server_name = args[i + 1].clone();
                 i += 2;
             }
+            "--max-connections" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    limits.max_connections = v.max(1);
+                }
+                i += 2;
+            }
+            "--max-argon2" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    limits.max_argon2_concurrent = v.max(1);
+                }
+                i += 2;
+            }
+            "--max-rate-limit-ips" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    limits.max_rate_limit_ips = v.max(64);
+                }
+                i += 2;
+            }
+            "--udp-timeout-secs" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    limits.udp_stale_timeout_secs = v.max(5);
+                }
+                i += 2;
+            }
+            "--orphan-ttl-ms" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    limits.orphan_blob_ttl_ms = v.max(10_000);
+                }
+                i += 2;
+            }
             "--fallback-port" => {
                 fallback_port = true;
+                i += 1;
+            }
+            "--parent-stdin-watchdog" => {
+                parent_stdin_watchdog = true;
                 i += 1;
             }
             other => {
@@ -37,60 +79,108 @@ async fn main() {
             }
         }
     }
-    if let Some(a) = pos.first() {
+    if !has_tcp_flag && let Some(a) = pos.first() {
         bind_addr = a.clone();
     }
-    if let Some(d) = pos.get(1) {
+    if !has_data_flag && let Some(d) = pos.get(1) {
         data_dir = PathBuf::from(d);
     }
 
-    let tcp_bind: std::net::SocketAddr = bind_addr
-        .parse()
-        .expect("Alamat bind TCP harus format IP:PORT");
-    let udp_bind: std::net::SocketAddr = format!("{}:0", tcp_bind.ip()).parse().unwrap();
+    let tcp_bind: SocketAddr = match bind_addr.parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Alamat bind TCP tidak valid ('{bind_addr}'): {e}"
+            );
+            std::process::exit(1);
+        }
+    };
+    let udp_bind = SocketAddr::new(tcp_bind.ip(), 0);
 
-    let handle = match start_server(ServerConfig::local_default(
+    let cfg = ServerConfig {
         tcp_bind,
         udp_bind,
-        data_dir.clone(),
-        server_name.clone(),
-    ))
-    .await
-    {
-        Ok(h) => h,
-        Err(err) if fallback_port => {
-            let fallback_bind: std::net::SocketAddr =
-                format!("{}:0", tcp_bind.ip()).parse().unwrap();
-            start_server(ServerConfig::local_default(
-                fallback_bind,
-                udp_bind,
-                data_dir.clone(),
-                server_name,
-            ))
-            .await
-            .unwrap_or_else(|e| panic!("Gagal menjalankan cescord-server: {err} / {e}"))
-        }
-        Err(err) => panic!("Gagal menjalankan cescord-server: {err}"),
+        data_dir: data_dir.clone(),
+        server_name: server_name.clone(),
+        limits: limits.clone(),
     };
 
-    println!(
+    let mut handle = match start_server(cfg).await {
+        Ok(h) => h,
+        Err(err) if fallback_port => {
+            let fallback_bind = SocketAddr::new(tcp_bind.ip(), 0);
+            let fallback_cfg = ServerConfig {
+                tcp_bind: fallback_bind,
+                udp_bind,
+                data_dir: data_dir.clone(),
+                server_name,
+                limits,
+            };
+            match start_server(fallback_cfg).await {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Gagal menjalankan cescord-server: {err} / {e}"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "Gagal menjalankan cescord-server: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    // Never use `println!` so closing parent stdout pipe never triggers a BrokenPipe panic.
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(
+        stdout,
         "CESCORD_READY tcp={} udp={} fp={}",
         handle.tcp_addr,
         handle.udp_port,
         format_fingerprint_hex(&handle.fingerprint)
     );
-    let _ = std::io::stdout().flush();
+    let _ = stdout.flush();
 
-    println!("=== CesCord Server (100% Rust | True E2EE v4 Hybrid PQC) ===");
-    println!("TCP Control : {}", handle.tcp_addr);
-    println!("UDP Voice   : {}", handle.udp_port);
-    println!("Data Folder : {}", data_dir.display());
-    println!(
+    let _ = writeln!(
+        stdout,
+        "=== CesCord Server (100% Rust | True E2EE v5 Hybrid PQC) ==="
+    );
+    let _ = writeln!(stdout, "TCP Control : {}", handle.tcp_addr);
+    let _ = writeln!(stdout, "UDP Voice   : {}", handle.udp_port);
+    let _ = writeln!(stdout, "Data Folder : {}", data_dir.display());
+    let _ = writeln!(
+        stdout,
         "Fingerprint : {} (Ed25519 + NIST ML-DSA-65)",
         format_fingerprint_short(&handle.fingerprint)
     );
-    println!("Tekan Ctrl+C untuk mematikan server.");
+    let _ = writeln!(stdout, "Tekan Ctrl+C untuk mematikan server.");
+    let _ = stdout.flush();
 
-    let _ = tokio::signal::ctrl_c().await;
-    drop(handle);
+    let (stdin_eof_tx, stdin_eof_rx) = oneshot::channel::<()>();
+    if parent_stdin_watchdog {
+        std::thread::Builder::new()
+            .name("cescord-stdin-watchdog".into())
+            .spawn(move || {
+                let mut stdin = std::io::stdin();
+                let mut scratch = [0u8; 64];
+                while let Ok(n) = stdin.read(&mut scratch) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = stdin_eof_tx.send(());
+            })
+            .ok();
+    }
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = stdin_eof_rx, if parent_stdin_watchdog => {}
+    }
+
+    handle.shutdown_graceful().await;
 }

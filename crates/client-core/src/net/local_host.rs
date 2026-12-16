@@ -1,21 +1,36 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// Manages an external `cescord-server` child process when the user hosts locally.
-/// Uses a Windows Job Object with `KILL_ON_JOB_CLOSE` so crashes or force-kills never orphan child servers.
+/// Uses both a Win32 Job Object (`KILL_ON_JOB_CLOSE`) and a cross-platform stdin EOF watchdog
+/// so crashes or force-kills never leave orphaned child servers.
 pub struct LocalServerProcess {
     pub tcp_addr: String,
     pub udp_port: u16,
+    pub expected_fingerprint: Option<[u8; 32]>,
     child: Child,
+    _stdin_keepalive: Option<ChildStdin>,
+    recent_stderr: Arc<Mutex<VecDeque<String>>>,
     #[cfg(windows)]
     job_handle: isize,
 }
 
+impl LocalServerProcess {
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.recent_stderr
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 impl Drop for LocalServerProcess {
     fn drop(&mut self) {
+        self._stdin_keepalive.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
         #[cfg(windows)]
@@ -70,40 +85,60 @@ fn bind_kill_on_close_job(child: &Child) -> isize {
     }
 }
 
-fn find_server_binary() -> PathBuf {
+fn find_server_binary() -> Result<PathBuf, String> {
     let bin_name = if cfg!(windows) {
         "cescord-server.exe"
     } else {
         "cescord-server"
     };
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin_name);
-        if sibling.exists() {
-            return sibling;
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            let candidate = ancestor.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
-    PathBuf::from(bin_name)
+    Err(format!(
+        "Binary '{bin_name}' tidak ditemukan di folder aplikasi atau target build. Bangun dengan `cargo build --workspace` terlebih dahulu."
+    ))
+}
+
+fn parse_hex_fp(hex_str: &str) -> Option<[u8; 32]> {
+    if hex_str.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (chunks, rem) = hex_str.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for (i, chunk) in chunks.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
 }
 
 pub fn spawn_local_server(
     data_dir: &Path,
     server_name: &str,
 ) -> Result<LocalServerProcess, String> {
-    let bin = find_server_binary();
+    let bin = find_server_binary()?;
     let mut cmd = Command::new(&bin);
     cmd.args([
         "--tcp",
         "127.0.0.1:4242",
         "--fallback-port",
+        "--parent-stdin-watchdog",
         "--data",
         &data_dir.to_string_lossy(),
         "--name",
         server_name,
     ])
+    .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -114,7 +149,7 @@ pub fn spawn_local_server(
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "Gagal menjalankan proses server lokal '{}': {e}. Pastikan cescord-server sudah dibangun di folder yang sama.",
+            "Gagal menjalankan proses server lokal '{}': {e}",
             bin.display()
         )
     })?;
@@ -122,52 +157,87 @@ pub fn spawn_local_server(
     #[cfg(windows)]
     let job_handle = bind_kill_on_close_job(&child);
 
+    let stdin_keepalive = child.stdin.take();
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "Gagal membaca stdout server lokal.".to_string())?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Some(rest) = line.strip_prefix("CESCORD_READY ") {
-                let mut tcp = None;
-                let mut udp = None;
-                for part in rest.split_whitespace() {
-                    if let Some(v) = part.strip_prefix("tcp=") {
-                        tcp = Some(v.to_string());
-                    } else if let Some(v) = part.strip_prefix("udp=") {
-                        udp = v.parse::<u16>().ok();
+    let stderr = child.stderr.take();
+
+    let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+    if let Some(err_stream) = stderr {
+        let ring_clone = Arc::clone(&stderr_ring);
+        std::thread::Builder::new()
+            .name("cescord-srv-stderr".into())
+            .spawn(move || {
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut g) = ring_clone.lock() {
+                        if g.len() >= 32 {
+                            g.pop_front();
+                        }
+                        g.push_back(line);
                     }
                 }
-                if let (Some(t), Some(u)) = (tcp, udp) {
-                    let _ = tx.send((t, u));
-                    return;
+            })
+            .ok();
+    }
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("cescord-srv-stdout".into())
+        .spawn(move || {
+            let reader = BufReader::new(stdout);
+            let mut signaled = false;
+            // Drain stdout continuously to EOF so child server never hits BrokenPipe.
+            for line in reader.lines().map_while(Result::ok) {
+                if !signaled && let Some(rest) = line.strip_prefix("CESCORD_READY ") {
+                    let mut tcp = None;
+                    let mut udp = None;
+                    let mut fp = None;
+                    for part in rest.split_whitespace() {
+                        if let Some(v) = part.strip_prefix("tcp=") {
+                            tcp = Some(v.to_string());
+                        } else if let Some(v) = part.strip_prefix("udp=") {
+                            udp = v.parse::<u16>().ok();
+                        } else if let Some(v) = part.strip_prefix("fp=") {
+                            fp = parse_hex_fp(v);
+                        }
+                    }
+                    if let (Some(t), Some(u)) = (tcp, udp) {
+                        signaled = true;
+                        let _ = tx.send((t, u, fp));
+                    }
                 }
             }
-        }
-    });
+        })
+        .map_err(|e| format!("Gagal spawn stdout reader: {e}"))?;
 
-    match rx.recv_timeout(Duration::from_secs(6)) {
-        Ok((tcp_addr, udp_port)) => Ok(LocalServerProcess {
+    match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok((tcp_addr, udp_port, expected_fingerprint)) => Ok(LocalServerProcess {
             tcp_addr,
             udp_port,
+            expected_fingerprint,
             child,
+            _stdin_keepalive: stdin_keepalive,
+            recent_stderr: stderr_ring,
             #[cfg(windows)]
             job_handle,
         }),
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            #[cfg(windows)]
-            if job_handle != 0 {
-                unsafe {
-                    let _ = windows_sys::Win32::Foundation::CloseHandle(
-                        job_handle as windows_sys::Win32::Foundation::HANDLE,
-                    );
-                }
+            let tail = stderr_ring
+                .lock()
+                .map(|g| g.iter().cloned().collect::<Vec<_>>().join(" | "))
+                .unwrap_or_default();
+            if tail.is_empty() {
+                Err("Timeout menunggu sinyal CESCORD_READY dari server lokal.".into())
+            } else {
+                Err(format!(
+                    "Timeout menunggu CESCORD_READY dari server lokal ({tail})."
+                ))
             }
-            Err("Timeout menunggu server lokal siap menerima koneksi.".into())
         }
     }
 }

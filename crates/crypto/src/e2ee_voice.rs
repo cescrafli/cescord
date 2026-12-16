@@ -1,4 +1,5 @@
 use crate::group_keys::{ChannelEpochKey, ReplayWindow};
+use cescord_proto::codec::{decode_voice_payload, encode_bounded};
 use cescord_proto::{
     ChannelId, EpochId, MAX_UDP_PACKET_LEN, UserId, VoiceE2eePacket, VoicePayloadKind,
 };
@@ -6,38 +7,62 @@ use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
+use zeroize::Zeroizing;
 
-const DOMAIN_GROUP_VOICE_KEY: &str = "CesCord-v3-GroupVoiceSenderKey";
+const DOMAIN_GROUP_VOICE_KEY: &str = "CesCord-v5-GroupVoiceSenderKey";
+pub const UDP_DIR_C2S: [u8; 8] = *b"CCUDPC2S";
+pub const UDP_DIR_S2C: [u8; 8] = *b"CCUDPS2C";
 
-/// UDP transport AEAD cipher between a client and the blind UDP relay server (prevents LAN spoofing).
-pub struct UdpVoiceCipher {
-    cipher: ChaCha20Poly1305,
-    send_counter: u64,
-    replay: ReplayWindow,
+const UDP_HEADER_LEN: usize = 16; // session_id(8B) || seq(8B)
+
+fn udp_nonce(session_id: u64, seq: u64) -> Nonce {
+    let mut b = [0u8; 12];
+    b[..4].copy_from_slice(&(session_id as u32).to_le_bytes());
+    b[4..12].copy_from_slice(&seq.to_le_bytes());
+    Nonce::from(b)
 }
 
-impl UdpVoiceCipher {
-    pub fn new(cipher: ChaCha20Poly1305) -> Self {
+fn udp_aad(dir_tag: &[u8; 8], session_id: u64, seq: u64) -> [u8; 24] {
+    let mut aad = [0u8; 24];
+    aad[..8].copy_from_slice(dir_tag);
+    aad[8..16].copy_from_slice(&session_id.to_le_bytes());
+    aad[16..24].copy_from_slice(&seq.to_le_bytes());
+    aad
+}
+
+/// Unidirectional outgoing UDP transport AEAD cipher bound to `dir_tag` (zero nonce reuse / zero reflection).
+pub struct UdpVoiceSender {
+    cipher: ChaCha20Poly1305,
+    dir_tag: [u8; 8],
+    send_counter: u64,
+}
+
+impl UdpVoiceSender {
+    pub fn new(cipher: ChaCha20Poly1305, dir_tag: [u8; 8]) -> Self {
         Self {
             cipher,
+            dir_tag,
             send_counter: 0,
-            replay: ReplayWindow::default(),
         }
     }
 
-    /// Encodes `session_id (8B) || counter (8B) || AEAD(payload)`.
+    pub fn peek_session_id(packet: &[u8]) -> Option<u64> {
+        if packet.len() < 32 || packet.len() > MAX_UDP_PACKET_LEN {
+            return None;
+        }
+        Some(u64::from_le_bytes(packet[..8].try_into().ok()?))
+    }
+
+    /// Encodes `session_id (8B) || counter (8B) || AEAD(payload)` authenticated with `dir_tag`.
     pub fn seal_packet(&mut self, session_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let next_seq = self
+            .send_counter
+            .checked_add(1)
+            .ok_or_else(|| "Counter UDP transport mencapai batas u64.".to_string())?;
         let seq = self.send_counter;
-        self.send_counter += 1;
 
-        let mut aad = [0u8; 16];
-        aad[..8].copy_from_slice(&session_id.to_le_bytes());
-        aad[8..16].copy_from_slice(&seq.to_le_bytes());
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..4].copy_from_slice(&(session_id as u32).to_le_bytes());
-        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-        let nonce = Nonce::from(nonce_bytes);
+        let aad = udp_aad(&self.dir_tag, session_id, seq);
+        let nonce = udp_nonce(session_id, seq);
 
         let ct = self
             .cipher
@@ -50,20 +75,32 @@ impl UdpVoiceCipher {
             )
             .map_err(|_| "Enkripsi UDP transport gagal.".to_string())?;
 
-        let mut packet = Vec::with_capacity(16 + ct.len());
-        packet.extend_from_slice(&aad);
-        packet.extend_from_slice(&ct);
-        if packet.len() > MAX_UDP_PACKET_LEN {
+        if UDP_HEADER_LEN + ct.len() > MAX_UDP_PACKET_LEN {
             return Err("Paket suara UDP melebihi batas MTU 1200 byte.".into());
         }
+
+        self.send_counter = next_seq;
+        let mut packet = Vec::with_capacity(UDP_HEADER_LEN + ct.len());
+        packet.extend_from_slice(&aad[8..24]); // session_id || seq
+        packet.extend_from_slice(&ct);
         Ok(packet)
     }
+}
 
-    pub fn peek_session_id(packet: &[u8]) -> Option<u64> {
-        if packet.len() < 32 || packet.len() > MAX_UDP_PACKET_LEN {
-            return None;
+/// Unidirectional incoming UDP transport AEAD verifier bound to `dir_tag` and 128-packet replay window.
+pub struct UdpVoiceReceiver {
+    cipher: ChaCha20Poly1305,
+    dir_tag: [u8; 8],
+    replay: ReplayWindow,
+}
+
+impl UdpVoiceReceiver {
+    pub fn new(cipher: ChaCha20Poly1305, dir_tag: [u8; 8]) -> Self {
+        Self {
+            cipher,
+            dir_tag,
+            replay: ReplayWindow::default(),
         }
-        Some(u64::from_le_bytes(packet[..8].try_into().ok()?))
     }
 
     pub fn open_packet(
@@ -84,10 +121,8 @@ impl UdpVoiceCipher {
             return Err("Paket UDP duplikat atau kedaluwarsa ditolak (anti-replay).".into());
         }
 
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..4].copy_from_slice(&(session_id as u32).to_le_bytes());
-        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-        let nonce = Nonce::from(nonce_bytes);
+        let aad = udp_aad(&self.dir_tag, session_id, seq);
+        let nonce = udp_nonce(session_id, seq);
 
         let plaintext = self
             .cipher
@@ -95,10 +130,10 @@ impl UdpVoiceCipher {
                 &nonce,
                 Payload {
                     msg: &packet[16..],
-                    aad: &packet[..16],
+                    aad: &aad,
                 },
             )
-            .map_err(|_| "Autentikasi paket AEAD UDP gagal.".to_string())?;
+            .map_err(|_| "Autentikasi paket AEAD UDP gagal (wrong dir/tampered).".to_string())?;
 
         self.replay.commit(seq);
         Ok(plaintext)
@@ -112,13 +147,20 @@ fn voice_nonce(epoch: EpochId, seq: u64) -> Nonce {
     Nonce::from(b)
 }
 
-fn voice_aad(channel_id: ChannelId, epoch: EpochId, sender_id: UserId, seq: u64) -> [u8; 40] {
-    let mut aad = [0u8; 40];
-    aad[..8].copy_from_slice(b"CCORDV3A");
+fn voice_aad(
+    channel_id: ChannelId,
+    epoch: EpochId,
+    sender_id: UserId,
+    sender_instance_id: u64,
+    seq: u64,
+) -> [u8; 48] {
+    let mut aad = [0u8; 48];
+    aad[..8].copy_from_slice(b"CCORDV5!");
     aad[8..16].copy_from_slice(&channel_id.to_le_bytes());
     aad[16..24].copy_from_slice(&epoch.to_le_bytes());
     aad[24..32].copy_from_slice(&sender_id.to_le_bytes());
-    aad[32..40].copy_from_slice(&seq.to_le_bytes());
+    aad[32..40].copy_from_slice(&sender_instance_id.to_le_bytes());
+    aad[40..48].copy_from_slice(&seq.to_le_bytes());
     aad
 }
 
@@ -126,14 +168,22 @@ fn voice_aad(channel_id: ChannelId, epoch: EpochId, sender_id: UserId, seq: u64)
 pub fn seal_voice_e2ee(
     epoch_key: &ChannelEpochKey,
     sender_id: UserId,
+    sender_instance_id: u64,
     seq: u64,
     kind: &VoicePayloadKind,
 ) -> Result<VoiceE2eePacket, String> {
-    let sender_key = epoch_key.derive_sender_key(DOMAIN_GROUP_VOICE_KEY, sender_id);
+    let sender_key =
+        epoch_key.derive_sender_key(DOMAIN_GROUP_VOICE_KEY, sender_id, sender_instance_id);
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
-    let plain = postcard::to_allocvec(kind).map_err(|e| format!("Serialize voice E2EE: {e}"))?;
+    let plain = Zeroizing::new(encode_bounded(kind, MAX_UDP_PACKET_LEN - 64)?);
     let nonce = voice_nonce(epoch_key.epoch, seq);
-    let aad = voice_aad(epoch_key.channel_id, epoch_key.epoch, sender_id, seq);
+    let aad = voice_aad(
+        epoch_key.channel_id,
+        epoch_key.epoch,
+        sender_id,
+        sender_instance_id,
+        seq,
+    );
     let ciphertext = cipher
         .encrypt(
             &nonce,
@@ -147,12 +197,13 @@ pub fn seal_voice_e2ee(
         channel_id: epoch_key.channel_id,
         sender_id,
         epoch: epoch_key.epoch,
+        sender_instance_id,
         seq,
         ciphertext,
     })
 }
 
-/// Decrypts an incoming E2EE audio frame and advances the per-sender replay window ONLY after AEAD passes.
+/// Decrypts an incoming E2EE audio frame and advances the per-sender replay window ONLY after AEAD & payload bounds pass.
 pub fn open_voice_e2ee(
     epoch_key: &ChannelEpochKey,
     packet: &VoiceE2eePacket,
@@ -164,24 +215,32 @@ pub fn open_voice_e2ee(
     if !replay_guard.check_candidate(packet.seq) {
         return Err("Paket suara E2EE duplikat/kedaluwarsa ditolak.".into());
     }
-    let sender_key = epoch_key.derive_sender_key(DOMAIN_GROUP_VOICE_KEY, packet.sender_id);
+    let sender_key = epoch_key.derive_sender_key(
+        DOMAIN_GROUP_VOICE_KEY,
+        packet.sender_id,
+        packet.sender_instance_id,
+    );
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
     let nonce = voice_nonce(packet.epoch, packet.seq);
     let aad = voice_aad(
         packet.channel_id,
         packet.epoch,
         packet.sender_id,
+        packet.sender_instance_id,
         packet.seq,
     );
-    let plain = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: &packet.ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| "Autentikasi/dekripsi audio E2EE gagal.".to_string())?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &packet.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "Dekripsi paket suara E2EE gagal (tampering/kunci salah).".to_string())?,
+    );
+    let payload = decode_voice_payload(&plain)?;
     replay_guard.commit(packet.seq);
-    postcard::from_bytes(&plain).map_err(|e| format!("Decode audio E2EE rusak: {e}"))
+    Ok(payload)
 }

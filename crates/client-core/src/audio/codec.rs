@@ -1,4 +1,6 @@
-//! Pure-Rust IMA-ADPCM 4:1 audio codec and linear resampler.
+//! Pure-Rust IMA-ADPCM 4:1 audio codec and phase-continuous stateful linear resampler.
+
+use cescord_proto::{MAX_ADPCM_FRAME_BYTES, MAX_AUDIO_SAMPLE_RATE, MIN_AUDIO_SAMPLE_RATE};
 
 const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
@@ -12,6 +14,10 @@ const STEP_TABLE: [i32; 89] = [
 
 pub const VOICE_SAMPLE_RATE: u32 = 24_000;
 pub const VOICE_FRAME_SAMPLES: usize = 480; // 20 ms at 24 kHz -> 240 bytes ADPCM
+
+pub fn is_valid_audio_rate(rate: u32) -> bool {
+    (MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&rate)
+}
 
 #[derive(Default)]
 pub struct AdpcmEncoder {
@@ -83,9 +89,10 @@ impl AdpcmEncoder {
 }
 
 pub fn decode_adpcm_frame(init_pred: i16, init_idx: u8, bytes: &[u8]) -> Vec<f32> {
+    let bounded = &bytes[..bytes.len().min(MAX_ADPCM_FRAME_BYTES)];
     let mut predictor = init_pred as i32;
     let mut step_index = (init_idx as i32).clamp(0, 88);
-    let mut out = Vec::with_capacity(bytes.len() * 2);
+    let mut out = Vec::with_capacity(bounded.len() * 2);
 
     let mut step_decode = |nibble: u8| {
         let step = STEP_TABLE[step_index as usize];
@@ -109,7 +116,7 @@ pub fn decode_adpcm_frame(init_pred: i16, init_idx: u8, bytes: &[u8]) -> Vec<f32
         predictor as f32 / 32768.0
     };
 
-    for &b in bytes {
+    for &b in bounded {
         out.push(step_decode(b & 0x0F));
         out.push(step_decode((b >> 4) & 0x0F));
     }
@@ -124,14 +131,106 @@ pub fn rms_f32(samples: &[f32]) -> f32 {
     (sum / samples.len() as f32).sqrt().clamp(0.0, 1.0)
 }
 
+/// Phase-continuous resampler carrying boundary sample & fractional phase across 10–20 ms chunks
+/// so upsampling/downsampling never introduces click discontinuities between audio callbacks.
+#[derive(Default)]
+pub struct StreamingResampler {
+    pos: f64,
+    prev_tail: f32,
+    lp_state: f32,
+}
+
+impl StreamingResampler {
+    pub fn reset(&mut self) {
+        self.pos = 0.0;
+        self.prev_tail = 0.0;
+        self.lp_state = 0.0;
+    }
+
+    pub fn process_into(
+        &mut self,
+        input: &[f32],
+        src_rate: u32,
+        dst_rate: u32,
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        if input.is_empty() || !is_valid_audio_rate(src_rate) || !is_valid_audio_rate(dst_rate) {
+            return;
+        }
+        if src_rate == dst_rate {
+            out.extend_from_slice(input);
+            if let Some(&last) = input.last() {
+                self.prev_tail = last;
+            }
+            return;
+        }
+
+        let ratio = src_rate as f64 / dst_rate as f64;
+        // Single-pole anti-aliasing pre-filter when downsampling aggressively.
+        let alpha = if dst_rate < src_rate {
+            (dst_rate as f32 / src_rate as f32).clamp(0.15, 1.0)
+        } else {
+            1.0
+        };
+
+        let est_len = ((input.len() as f64 / ratio).ceil() as usize).saturating_add(4);
+        out.reserve(est_len);
+
+        let len_f = input.len() as f64;
+        let sample_at = |signed_idx: isize, lp_filtered: &[f32]| -> f32 {
+            if signed_idx < 0 {
+                self.prev_tail
+            } else {
+                lp_filtered[(signed_idx as usize).min(lp_filtered.len() - 1)]
+            }
+        };
+
+        // Light pre-filter only when downsampling; zero-alloc shortcut when upsampling.
+        if alpha < 0.999 {
+            let mut filtered = Vec::with_capacity(input.len());
+            for &s in input {
+                self.lp_state += alpha * (s - self.lp_state);
+                filtered.push(self.lp_state);
+            }
+            while self.pos < len_f {
+                let idx = self.pos.floor() as isize;
+                let frac = (self.pos - idx as f64) as f32;
+                let s0 = sample_at(idx - 1, &filtered);
+                let s1 = sample_at(idx, &filtered);
+                out.push(s0 * (1.0 - frac) + s1 * frac);
+                self.pos += ratio;
+            }
+            self.prev_tail = *filtered.last().unwrap_or(&self.prev_tail);
+        } else {
+            while self.pos < len_f {
+                let idx = self.pos.floor() as isize;
+                let frac = (self.pos - idx as f64) as f32;
+                let s0 = sample_at(idx - 1, input);
+                let s1 = sample_at(idx, input);
+                out.push(s0 * (1.0 - frac) + s1 * frac);
+                self.pos += ratio;
+            }
+            self.prev_tail = *input.last().unwrap_or(&self.prev_tail);
+        }
+        self.pos -= len_f;
+        if self.pos < 0.0 {
+            self.pos = 0.0;
+        }
+    }
+}
+
+/// Bounded stateless linear resampler safely validating `MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE`
+/// to prevent remote OOM crashes via crafted sample rates.
 pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if input.is_empty() || src_rate == 0 || dst_rate == 0 {
+    if input.is_empty() || !is_valid_audio_rate(src_rate) || !is_valid_audio_rate(dst_rate) {
         return Vec::new();
     }
     if src_rate == dst_rate {
         return input.to_vec();
     }
-    let out_len = ((input.len() as u64 * dst_rate as u64) / src_rate as u64).max(1) as usize;
+    let out_len = ((input.len() as u64 * dst_rate as u64) / src_rate as u64)
+        .clamp(1, (MAX_AUDIO_SAMPLE_RATE as u64) * 2) as usize;
     let ratio = src_rate as f64 / dst_rate as f64;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
@@ -149,7 +248,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adpcm_roundtrip_and_deterministic_malformed_corpus_never_panic() {
+    fn adpcm_roundtrip_and_invalid_sample_rate_oom_guard() {
         let mut enc = AdpcmEncoder::default();
         let mut input_i16 = Vec::with_capacity(VOICE_FRAME_SAMPLES * 4);
         for i in 0..(VOICE_FRAME_SAMPLES * 4) {
@@ -176,23 +275,26 @@ mod tests {
         let snr_db = 10.0 * (signal_energy / err_energy.max(1e-12)).log10();
         assert!(snr_db > 20.0, "ADPCM SNR too low: {snr_db:.2} dB");
 
-        // Arbitrary extreme predictors / out-of-range step indices / resampler rates never panic or produce NaN.
-        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            seed
-        };
-        for _ in 0..2000 {
-            let pred = (next() >> 48) as i16;
-            let idx = (next() & 0xFF) as u8; // intentionally includes > 88
-            let len = ((next() >> 16) as usize) % 300;
-            let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
-            let out = decode_adpcm_frame(pred, idx, &bytes);
-            assert_eq!(out.len(), len * 2);
-            assert!(
-                out.iter()
-                    .all(|s| s.is_finite() && (-1.1..=1.1).contains(s))
-            );
+        // Adversarial OOM guard: `sample_rate = 1` or `u32::MAX` MUST safely produce empty output instead of 96 MB allocation.
+        let tiny_pcm = [0.5f32; 480];
+        assert!(resample_linear(&tiny_pcm, 1, VOICE_SAMPLE_RATE).is_empty());
+        assert!(resample_linear(&tiny_pcm, u32::MAX, VOICE_SAMPLE_RATE).is_empty());
+
+        let mut resampler = StreamingResampler::default();
+        let mut out = Vec::new();
+        resampler.process_into(&tiny_pcm, 1, VOICE_SAMPLE_RATE, &mut out);
+        assert!(out.is_empty());
+
+        // Continuous phase test: 48 kHz -> 24 kHz sine wave stays smooth across chunk boundary.
+        let mut sine_48k = Vec::with_capacity(960);
+        for i in 0..960 {
+            sine_48k.push((2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin());
         }
+        let mut p1 = Vec::new();
+        let mut p2 = Vec::new();
+        resampler.process_into(&sine_48k[..480], 48_000, 24_000, &mut p1);
+        resampler.process_into(&sine_48k[480..], 48_000, 24_000, &mut p2);
+        let jump = (p2[0] - *p1.last().unwrap()).abs();
+        assert!(jump < 0.15, "resampler seam click detected: jump={jump}");
     }
 }

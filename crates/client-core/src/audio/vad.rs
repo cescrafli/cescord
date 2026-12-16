@@ -1,4 +1,4 @@
-//! Voice Activity Detector with RMS measurement and hangover tail smoothing.
+//! Voice Activity Detector with adaptive noise-floor tracking and hangover smoothing.
 
 use crate::audio::codec::rms_f32;
 
@@ -7,24 +7,35 @@ const HANGOVER_FRAMES: u8 = 12; // ~240 ms at 20 ms frame cadence
 #[derive(Default)]
 pub struct VadDetector {
     hangover_left: u8,
+    noise_floor: f32,
 }
 
 impl VadDetector {
     pub fn reset(&mut self) {
         self.hangover_left = 0;
+        self.noise_floor = 0.0;
     }
 
-    /// Evaluates one frame against `threshold`, returning `(rms_level, should_transmit)`.
+    /// Evaluates one frame against `max(threshold, adaptive_noise_floor * 2.2)`.
     pub fn process_frame(&mut self, frame: &[f32], threshold: f32) -> (f32, bool) {
         let level = rms_f32(frame);
-        if level >= threshold {
+        let gate = threshold.max(self.noise_floor * 2.2);
+        if level >= gate {
             self.hangover_left = HANGOVER_FRAMES;
             (level, true)
-        } else if self.hangover_left > 0 {
-            self.hangover_left -= 1;
-            (level, true)
         } else {
-            (level, false)
+            // Track stationary background hum slowly only while gate is closed.
+            self.noise_floor = if self.noise_floor == 0.0 {
+                level * 0.5
+            } else {
+                (self.noise_floor * 0.96 + level * 0.04).min(0.08)
+            };
+            if self.hangover_left > 0 {
+                self.hangover_left -= 1;
+                (level, true)
+            } else {
+                (level, false)
+            }
         }
     }
 }

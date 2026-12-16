@@ -2,11 +2,12 @@ use crate::ui::icons::{draw_search_icon, icon_button};
 use crate::ui::mascot::draw_duck_avatar_with_status;
 use crate::ui::theme::{
     BG_MODIFIER_HOVER, BG_MODIFIER_SELECTED, BG_SECONDARY, STATUS_DND, TEXT_MUTED, TEXT_PRIMARY,
+    paint_clipped_text,
 };
 use cescord_client_core::core::state::ActiveSession;
 use cescord_client_core::core::switch_text_or_dm_channel;
-use cescord_proto::{ChannelKind, ControlClientFrame};
-use egui::{Align, Button, Color32, Layout, Pos2, RichText, Sense, Vec2};
+use cescord_proto::{ChannelId, ChannelKind, ControlClientFrame, UserId};
+use egui::{Align, Button, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 
 pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
@@ -29,30 +30,27 @@ pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                 TEXT_PRIMARY,
             );
             if r.clicked() {
-                sess.show_quick_switcher = true;
+                sess.ui.show_quick_switcher = true;
             }
         });
     });
     ui.add_space(4.0);
 
-    let dm_channels: Vec<_> = sess
+    let mut switch_dm: Option<ChannelId> = None;
+    for ch in sess
         .channels
         .iter()
         .filter(|c| c.kind == ChannelKind::DirectMessage)
-        .cloned()
-        .collect();
-
-    for ch in &dm_channels {
+    {
         let peer_id = ch
             .dm_participants
             .map(|(a, b)| if a == sess.me.id { b } else { a })
             .unwrap_or(0);
-        let peer = sess.users.iter().find(|u| u.id == peer_id).cloned();
+        let peer = sess.users.iter().find(|u| u.id == peer_id);
         let peer_name = peer
-            .as_ref()
-            .map(|u| u.display_name.clone())
-            .unwrap_or_else(|| ch.name.clone());
-        let active = sess.selected_channel == ch.id && !sess.show_voice_stage;
+            .map(|u| u.display_name.as_str())
+            .unwrap_or(ch.name.as_str());
+        let active = sess.selected_channel == ch.id && !sess.ui.show_voice_stage;
         let unread = sess.unread_counts.get(&ch.id).copied().unwrap_or(0);
 
         let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(224.0, 42.0), Sense::click());
@@ -69,7 +67,7 @@ pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(row_rect, 6.0, bg);
             }
             let av_center = Pos2::new(row_rect.left() + 20.0, row_rect.center().y);
-            if let Some(ref u) = peer {
+            if let Some(u) = peer {
                 draw_duck_avatar_with_status(
                     ui.painter(),
                     av_center,
@@ -86,17 +84,26 @@ pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
             } else {
                 TEXT_MUTED
             };
-            ui.painter().text(
+            let right_reserve = if unread > 0 { 26.0 } else { 8.0 };
+            let text_clip = Rect::from_min_max(
+                Pos2::new(row_rect.left() + 40.0, row_rect.top()),
+                Pos2::new(row_rect.right() - right_reserve, row_rect.bottom()),
+            );
+            paint_clipped_text(
+                ui.painter(),
+                text_clip,
                 Pos2::new(row_rect.left() + 42.0, row_rect.center().y - 6.0),
                 egui::Align2::LEFT_CENTER,
-                &peer_name,
+                peer_name,
                 egui::FontId::proportional(13.5),
                 text_col,
             );
-            if let Some(ref u) = peer
+            if let Some(u) = peer
                 && !u.status_line.is_empty()
             {
-                ui.painter().text(
+                paint_clipped_text(
+                    ui.painter(),
+                    text_clip,
                     Pos2::new(row_rect.left() + 42.0, row_rect.center().y + 8.0),
                     egui::Align2::LEFT_CENTER,
                     &u.status_line,
@@ -117,8 +124,12 @@ pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
             }
         }
         if resp.clicked() {
-            switch_text_or_dm_channel(sess, ch.id, true);
+            switch_dm = Some(ch.id);
         }
+    }
+
+    if let Some(dm_id) = switch_dm {
+        switch_text_or_dm_channel(sess, dm_id, true);
     }
 
     ui.add_space(10.0);
@@ -133,23 +144,24 @@ pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
     });
     ui.add_space(4.0);
 
-    let others: Vec<_> = sess
-        .users
-        .iter()
-        .filter(|u| u.id != sess.me.id)
-        .cloned()
-        .collect();
-    for u in others {
+    let mut open_dm_uid: Option<UserId> = None;
+    for u in sess.users.iter().filter(|u| u.id != sess.me.id) {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
             let resp = ui.add_sized(
                 [218.0, 28.0],
-                Button::new(format!("@ {}", u.display_name)).fill(Color32::TRANSPARENT),
+                Button::new(format!("@ {}", u.display_name))
+                    .truncate()
+                    .fill(Color32::TRANSPARENT),
             );
             if resp.clicked() {
-                sess.conn
-                    .send(ControlClientFrame::OpenDm { peer_user_id: u.id });
+                open_dm_uid = Some(u.id);
             }
         });
+    }
+    if let Some(pid) = open_dm_uid {
+        sess.self_initiated_dm = Some(pid);
+        sess.conn
+            .send(ControlClientFrame::OpenDm { peer_user_id: pid });
     }
 }

@@ -4,6 +4,7 @@ use crate::identity::{
     verify_user_hybrid_signature,
 };
 use blake3::Hasher;
+use cescord_proto::codec::validate_epoch_proposal;
 use cescord_proto::{
     ChannelId, EpochId, GroupEpochProposal, MAX_MEMBERS_PER_EPOCH, PublicIdentityKeys, UserId,
     WrappedMemberKey,
@@ -50,13 +51,19 @@ impl ChannelEpochKey {
         *h.finalize().as_bytes()
     }
 
-    /// Derives isolated 256-bit sender key for either the Text or Voice E2EE plane.
-    pub fn derive_sender_key(&self, domain: &str, sender_id: UserId) -> Zeroizing<[u8; 32]> {
+    /// Derives isolated 256-bit sender key bound strictly to `(epoch_key, sender_id, sender_instance_id)`.
+    pub fn derive_sender_key(
+        &self,
+        domain: &str,
+        sender_id: UserId,
+        sender_instance_id: u64,
+    ) -> Zeroizing<[u8; 32]> {
         let mut h = Hasher::new_derive_key(domain);
         h.update(&self.secret);
         h.update(&self.channel_id.to_le_bytes());
         h.update(&self.epoch.to_le_bytes());
         h.update(&sender_id.to_le_bytes());
+        h.update(&sender_instance_id.to_le_bytes());
         Zeroizing::new(*h.finalize().as_bytes())
     }
 }
@@ -158,8 +165,8 @@ pub fn create_epoch_proposal(
     new_epoch: EpochId,
     recipients: &[(UserId, PublicIdentityKeys)],
 ) -> Result<(ChannelEpochKey, GroupEpochProposal), String> {
-    if new_epoch != expected_prev_epoch + 1 {
-        return Err("Epoch baru harus berurutan (+1 dari epoch sebelumnya).".into());
+    if expected_prev_epoch.checked_add(1) != Some(new_epoch) {
+        return Err("Epoch baru harus berurutan (+1 dari epoch sebelumnya tanpa overflow).".into());
     }
     if (expected_prev_epoch == 0 && prev_epoch_hash != [0u8; 32])
         || (expected_prev_epoch > 0 && prev_epoch_hash == [0u8; 32])
@@ -188,10 +195,11 @@ pub fn create_epoch_proposal(
         let sender_epk_sk = EphemeralSecret::random();
         let sender_epk = X25519PublicKey::from(&sender_epk_sk).to_bytes();
         let recv_x25519_pk = X25519PublicKey::from(r_keys.x25519_pk);
-        let ss_classic = Zeroizing::new(*sender_epk_sk.diffie_hellman(&recv_x25519_pk).as_bytes());
-        if ss_classic.iter().all(|&b| b == 0) {
+        let shared = sender_epk_sk.diffie_hellman(&recv_x25519_pk);
+        if !shared.was_contributory() {
             return Err(format!("X25519 shared secret nol untuk penerima #{uid}."));
         }
+        let ss_classic = Zeroizing::new(*shared.as_bytes());
 
         let ek_arr =
             ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(r_keys.mlkem768_ek.as_slice())
@@ -244,14 +252,12 @@ pub fn create_epoch_proposal(
     Ok((epoch_key, proposal))
 }
 
-/// Validates proposal dual-signature, chain linkage invariant, + roster binding without decrypting private envelopes.
+/// Validates proposal dual-signature, chain linkage invariant, envelope uniqueness, & roster binding.
 pub fn verify_epoch_proposal_signature(
     proposal: &GroupEpochProposal,
     proposer_keys: &PublicIdentityKeys,
 ) -> Result<(), String> {
-    if proposal.new_epoch != proposal.expected_prev_epoch.saturating_add(1) {
-        return Err("Nomor epoch proposal tidak berurutan.".into());
-    }
+    validate_epoch_proposal(proposal)?;
     if (proposal.expected_prev_epoch == 0 && proposal.prev_epoch_hash != [0u8; 32])
         || (proposal.expected_prev_epoch > 0 && proposal.prev_epoch_hash == [0u8; 32])
     {
@@ -298,10 +304,11 @@ pub fn open_epoch_proposal(
 
     let static_x = recipient.x25519_secret();
     let sender_epk = X25519PublicKey::from(env.sender_x25519_epk);
-    let ss_classic = Zeroizing::new(*static_x.diffie_hellman(&sender_epk).as_bytes());
-    if ss_classic.iter().all(|&b| b == 0) {
+    let shared = static_x.diffie_hellman(&sender_epk);
+    if !shared.was_contributory() {
         return Err("X25519 shared secret nol saat membuka kunci epoch.".into());
     }
+    let ss_classic = Zeroizing::new(*shared.as_bytes());
 
     let ct = Ciphertext::<MlKem768>::try_from(env.mlkem768_ct.as_slice())
         .map_err(|_| "Panjang ciphertext ML-KEM-768 amplop tidak valid.".to_string())?;
@@ -347,11 +354,11 @@ pub fn open_epoch_proposal(
     ))
 }
 
-/// Sliding 64-sequence bitmap replay detector committed only after AEAD verification.
+/// Sliding 128-sequence bitmap replay detector committed only after AEAD verification.
 #[derive(Clone, Default)]
 pub struct ReplayWindow {
     max_seq: u64,
-    bitmap: u64,
+    bitmap: u128,
     initialized: bool,
 }
 
@@ -361,10 +368,10 @@ impl ReplayWindow {
             return true;
         }
         let diff = self.max_seq - seq;
-        if diff >= 64 {
+        if diff >= 128 {
             return false;
         }
-        (self.bitmap & (1u64 << diff)) == 0
+        (self.bitmap & (1u128 << diff)) == 0
     }
 
     pub fn commit(&mut self, seq: u64) {
@@ -376,7 +383,7 @@ impl ReplayWindow {
         }
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
-            self.bitmap = if shift >= 64 {
+            self.bitmap = if shift >= 128 {
                 1
             } else {
                 (self.bitmap << shift) | 1
@@ -384,26 +391,50 @@ impl ReplayWindow {
             self.max_seq = seq;
         } else {
             let diff = self.max_seq - seq;
-            if diff < 64 {
-                self.bitmap |= 1u64 << diff;
+            if diff < 128 {
+                self.bitmap |= 1u128 << diff;
             }
         }
     }
 }
 
-/// Client-side E2EE keyring managing active & historical `ChannelEpochKey`s, post-kick epoch floors, and monotonic counters.
-#[derive(Default)]
+/// Client-side E2EE keyring managing active & historical `ChannelEpochKey`s, post-kick epoch floors,
+/// fresh per-session `sender_instance_id`, and replay windows.
 pub struct ChannelKeyring {
+    sender_instance_id: u64,
     keys: HashMap<(ChannelId, EpochId), ChannelEpochKey>,
     active_epoch: HashMap<ChannelId, EpochId>,
     min_live_epoch: HashMap<ChannelId, EpochId>,
     tx_text_seq: HashMap<(ChannelId, EpochId), u64>,
     tx_voice_seq: HashMap<(ChannelId, EpochId), u64>,
-    live_text_replay: HashMap<(ChannelId, EpochId, UserId), ReplayWindow>,
-    live_voice_replay: HashMap<(ChannelId, EpochId, UserId), ReplayWindow>,
+    live_text_replay: HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>,
+    live_voice_replay: HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>,
+}
+
+impl Default for ChannelKeyring {
+    fn default() -> Self {
+        let mut buf = [0u8; 8];
+        if getrandom::fill(&mut buf).is_err() {
+            buf = 0x517C_C1B7_2722_0A95u64.to_le_bytes();
+        }
+        Self {
+            sender_instance_id: u64::from_le_bytes(buf),
+            keys: HashMap::new(),
+            active_epoch: HashMap::new(),
+            min_live_epoch: HashMap::new(),
+            tx_text_seq: HashMap::new(),
+            tx_voice_seq: HashMap::new(),
+            live_text_replay: HashMap::new(),
+            live_voice_replay: HashMap::new(),
+        }
+    }
 }
 
 impl ChannelKeyring {
+    pub fn sender_instance_id(&self) -> u64 {
+        self.sender_instance_id
+    }
+
     pub fn insert_epoch(&mut self, key: ChannelEpochKey) {
         let cid = key.channel_id;
         let ep = key.epoch;
@@ -416,9 +447,20 @@ impl ChannelKeyring {
 
     pub fn raise_min_live_epoch(&mut self, channel_id: ChannelId, min_epoch: EpochId) {
         let entry = self.min_live_epoch.entry(channel_id).or_insert(0);
-        if min_epoch > *entry {
-            *entry = min_epoch;
-        }
+        let updated = (*entry).max(min_epoch);
+        *entry = updated;
+        self.prune_replay_below(channel_id, updated);
+    }
+
+    pub fn prune_replay_below(&mut self, channel_id: ChannelId, min_keep_epoch: EpochId) {
+        self.live_text_replay
+            .retain(|(cid, ep, _, _), _| *cid != channel_id || *ep >= min_keep_epoch);
+        self.live_voice_replay
+            .retain(|(cid, ep, _, _), _| *cid != channel_id || *ep >= min_keep_epoch);
+        self.tx_text_seq
+            .retain(|(cid, ep), _| *cid != channel_id || *ep >= min_keep_epoch);
+        self.tx_voice_seq
+            .retain(|(cid, ep), _| *cid != channel_id || *ep >= min_keep_epoch);
     }
 
     pub fn min_live_epoch(&self, channel_id: ChannelId) -> EpochId {
@@ -448,14 +490,14 @@ impl ChannelKeyring {
     pub fn next_text_seq(&mut self, channel_id: ChannelId, epoch: EpochId) -> u64 {
         let entry = self.tx_text_seq.entry((channel_id, epoch)).or_insert(0);
         let seq = *entry;
-        *entry += 1;
+        *entry = entry.saturating_add(1);
         seq
     }
 
     pub fn next_voice_seq(&mut self, channel_id: ChannelId, epoch: EpochId) -> u64 {
         let entry = self.tx_voice_seq.entry((channel_id, epoch)).or_insert(0);
         let seq = *entry;
-        *entry += 1;
+        *entry = entry.saturating_add(1);
         seq
     }
 
@@ -464,9 +506,10 @@ impl ChannelKeyring {
         channel_id: ChannelId,
         epoch: EpochId,
         sender_id: UserId,
+        sender_instance_id: u64,
     ) -> &mut ReplayWindow {
         self.live_text_replay
-            .entry((channel_id, epoch, sender_id))
+            .entry((channel_id, epoch, sender_id, sender_instance_id))
             .or_default()
     }
 
@@ -475,9 +518,10 @@ impl ChannelKeyring {
         channel_id: ChannelId,
         epoch: EpochId,
         sender_id: UserId,
+        sender_instance_id: u64,
     ) -> &mut ReplayWindow {
         self.live_voice_replay
-            .entry((channel_id, epoch, sender_id))
+            .entry((channel_id, epoch, sender_id, sender_instance_id))
             .or_default()
     }
 }

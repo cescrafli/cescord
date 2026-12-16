@@ -1,54 +1,81 @@
-use crate::store::keystore::{protect_secret, unprotect_secret};
+use crate::store::keystore::{protect_secret_in, unprotect_secret_in};
 use crate::store::migrations::{
-    CLIENT_SESSION_TABLE, TRUSTED_PEERS_TABLE, TRUSTED_SERVERS_TABLE, USER_VAULT_TABLE,
-    VERIFIED_SAFETY_TABLE, ensure_client_migrated,
+    CLIENT_SESSION_TABLE, EPOCH_HASHES_TABLE, TRUSTED_PEERS_TABLE, TRUSTED_SERVERS_TABLE,
+    USER_VAULT_TABLE, VERIFIED_SAFETY_TABLE, ensure_client_migrated,
 };
 use cescord_crypto::auth::{
     EncryptedIdentityVault, open_identity_vault, open_vault_with_raw_key, random_bytes,
     seal_identity_vault, seal_vault_with_raw_key,
 };
-use cescord_crypto::identity::HybridUserIdentity;
-use cescord_proto::UserId;
+use cescord_crypto::identity::{HybridUserIdentity, format_fingerprint_hex};
+use cescord_proto::{ChannelId, EpochId, UserId};
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedClientSession {
     pub server_addr: String,
+    pub server_fp: Option<[u8; 32]>,
     pub username: String,
-    pub token: [u8; 32],
+    /// Sealed by OS keystore (`protect_secret_in`) so auto-login session token never sits plaintext in `redb`.
+    pub sealed_token: Vec<u8>,
     pub auto_vault: EncryptedIdentityVault,
-    /// Protected by OS keystore (Windows DPAPI) rather than stored as raw key bytes.
+    /// Protected by OS keystore rather than stored as raw key bytes.
     pub sealed_auto_key: Vec<u8>,
 }
 
-/// Client-local ACID trust, out-of-band Safety Number registry, and DPAPI-backed identity vault store.
+/// Client-local ACID trust, persisted epoch hash chain log, Safety Number registry, and sealed identity vaults.
 pub struct TofuTrustStore {
     db: Database,
+    store_dir: PathBuf,
+}
+
+pub fn fp_scope_key(server_fp: &[u8; 32]) -> String {
+    format!("fp:{}", format_fingerprint_hex(server_fp))
 }
 
 impl TofuTrustStore {
     pub fn open(client_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(client_dir).map_err(|e| format!("Gagal buat dir client: {e}"))?;
-        let v4_path = client_dir.join("client_trust_v4.redb");
-        let v3_path = client_dir.join("client_trust_v3.redb");
-        let v2_path = client_dir.join("trusted_servers_v2.redb");
-        if !v4_path.exists() {
-            if v3_path.exists() {
-                fs::copy(&v3_path, &v4_path)
-                    .map_err(|e| format!("Gagal migrasi store client v3->v4: {e}"))?;
-            } else if v2_path.exists() {
-                fs::copy(&v2_path, &v4_path)
-                    .map_err(|e| format!("Gagal migrasi store client v2->v4: {e}"))?;
+        let v5_path = client_dir.join("client_trust_v5.redb");
+        if !v5_path.exists() {
+            let legacy_source = [
+                client_dir.join("client_trust_v4.redb"),
+                client_dir.join("client_trust_v3.redb"),
+                client_dir.join("trusted_servers_v2.redb"),
+            ]
+            .into_iter()
+            .find(|p| p.exists());
+            if let Some(src) = legacy_source {
+                let staging = client_dir.join("client_trust_v5.redb.migrating");
+                let _ = fs::remove_file(&staging);
+                fs::copy(&src, &staging)
+                    .map_err(|e| format!("Gagal salin store client lama ke v5: {e}"))?;
+                let mig_res = (|| -> Result<(), String> {
+                    let db = Database::create(&staging)
+                        .map_err(|e| format!("Gagal buka staging TOFU v5: {e}"))?;
+                    ensure_client_migrated(&db)?;
+                    drop(db);
+                    fs::rename(&staging, &v5_path)
+                        .map_err(|e| format!("Gagal finalisasi TOFU v5: {e}"))?;
+                    Ok(())
+                })();
+                if let Err(err) = mig_res {
+                    let _ = fs::remove_file(&staging);
+                    return Err(err);
+                }
             }
         }
-        let db = Database::create(&v4_path).map_err(|e| format!("Gagal buka TOFU store: {e}"))?;
+        let db = Database::create(&v5_path).map_err(|e| format!("Gagal buka TOFU store: {e}"))?;
         ensure_client_migrated(&db)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            store_dir: client_dir.to_path_buf(),
+        })
     }
 
     pub fn get_pinned(&self, server_addr: &str) -> Result<Option<[u8; 32]>, String> {
@@ -78,7 +105,7 @@ impl TofuTrustStore {
 
     pub fn get_pinned_peer(
         &self,
-        server_addr: &str,
+        server_scope: &str,
         user_id: UserId,
     ) -> Result<Option<[u8; 32]>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
@@ -86,7 +113,7 @@ impl TofuTrustStore {
             .open_table(TRUSTED_PEERS_TABLE)
             .map_err(|e| e.to_string())?;
         let res = tbl
-            .get((server_addr, user_id))
+            .get((server_scope, user_id))
             .map_err(|e| e.to_string())?
             .map(|g| *g.value());
         Ok(res)
@@ -94,7 +121,7 @@ impl TofuTrustStore {
 
     pub fn pin_peer(
         &self,
-        server_addr: &str,
+        server_scope: &str,
         user_id: UserId,
         fp: &[u8; 32],
     ) -> Result<(), String> {
@@ -103,13 +130,13 @@ impl TofuTrustStore {
             let mut tbl = write_txn
                 .open_table(TRUSTED_PEERS_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert((server_addr, user_id), fp)
+            tbl.insert((server_scope, user_id), fp)
                 .map_err(|e| e.to_string())?;
             // Updating a peer identity key clears prior out-of-band Safety Number verification until re-verified.
             let mut safety = write_txn
                 .open_table(VERIFIED_SAFETY_TABLE)
                 .map_err(|e| e.to_string())?;
-            let _ = safety.remove((server_addr, user_id));
+            let _ = safety.remove((server_scope, user_id));
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -117,14 +144,14 @@ impl TofuTrustStore {
 
     pub fn load_all_pinned_peers(
         &self,
-        server_addr: &str,
+        server_scope: &str,
     ) -> Result<Vec<(UserId, [u8; 32])>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let tbl = read_txn
             .open_table(TRUSTED_PEERS_TABLE)
             .map_err(|e| e.to_string())?;
         let range = tbl
-            .range((server_addr, 0)..=(server_addr, u64::MAX))
+            .range((server_scope, 0)..=(server_scope, u64::MAX))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for entry in range {
@@ -136,7 +163,7 @@ impl TofuTrustStore {
 
     pub fn mark_safety_verified(
         &self,
-        server_addr: &str,
+        server_scope: &str,
         user_id: UserId,
         peer_fp: &[u8; 32],
     ) -> Result<(), String> {
@@ -145,7 +172,7 @@ impl TofuTrustStore {
             let mut tbl = write_txn
                 .open_table(VERIFIED_SAFETY_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert((server_addr, user_id), peer_fp)
+            tbl.insert((server_scope, user_id), peer_fp)
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -154,7 +181,7 @@ impl TofuTrustStore {
 
     pub fn load_verified_safety_peers(
         &self,
-        server_addr: &str,
+        server_scope: &str,
         pinned_peers: &[(UserId, [u8; 32])],
     ) -> Result<HashSet<UserId>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
@@ -163,7 +190,7 @@ impl TofuTrustStore {
             .map_err(|e| e.to_string())?;
         let mut verified = HashSet::new();
         for (uid, current_fp) in pinned_peers {
-            if let Some(stored) = tbl.get((server_addr, *uid)).map_err(|e| e.to_string())?
+            if let Some(stored) = tbl.get((server_scope, *uid)).map_err(|e| e.to_string())?
                 && stored.value() == current_fp
             {
                 verified.insert(*uid);
@@ -172,35 +199,82 @@ impl TofuTrustStore {
         Ok(verified)
     }
 
-    /// Saves a password-encrypted `HybridUserIdentity` vault for `(server_addr, username)`.
+    /// Persists confirmed epoch hash chain checkpoints across restarts so server restart equivocation is detected.
+    pub fn save_epoch_hash(
+        &self,
+        server_scope: &str,
+        channel_id: ChannelId,
+        epoch_id: EpochId,
+        proposal_hash: &[u8; 32],
+    ) -> Result<(), String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut tbl = write_txn
+                .open_table(EPOCH_HASHES_TABLE)
+                .map_err(|e| e.to_string())?;
+            tbl.insert((server_scope, channel_id, epoch_id), proposal_hash)
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_epoch_hashes(
+        &self,
+        server_scope: &str,
+    ) -> Result<HashMap<(ChannelId, EpochId), [u8; 32]>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let tbl = read_txn
+            .open_table(EPOCH_HASHES_TABLE)
+            .map_err(|e| e.to_string())?;
+        let range = tbl
+            .range((server_scope, 0, 0)..=(server_scope, u64::MAX, u64::MAX))
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::new();
+        for entry in range {
+            let (k, v) = entry.map_err(|e| e.to_string())?;
+            let (_, cid, ep) = k.value();
+            map.insert((cid, ep), *v.value());
+        }
+        Ok(map)
+    }
+
+    /// Saves a password-encrypted `HybridUserIdentity` vault under both address and server fingerprint scope
+    /// (allowing seamless login even when `--fallback-port` changes the local server port).
     pub fn save_user_vault(
         &self,
         server_addr: &str,
+        server_fp: Option<&[u8; 32]>,
         username: &str,
         password: &str,
         identity: &HybridUserIdentity,
     ) -> Result<(), String> {
         let lower = username.trim().to_ascii_lowercase();
         let vault = seal_identity_vault(identity, password.as_bytes())?;
+        let encoded =
+            postcard::to_allocvec(&vault).map_err(|e| format!("Serialisasi vault gagal: {e}"))?;
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut tbl = write_txn
                 .open_table(USER_VAULT_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert(
-                (server_addr, lower.as_str()),
-                postcard::to_allocvec(&vault).unwrap().as_slice(),
-            )
-            .map_err(|e| e.to_string())?;
+            tbl.insert((server_addr, lower.as_str()), encoded.as_slice())
+                .map_err(|e| e.to_string())?;
+            if let Some(fp) = server_fp {
+                let fp_key = fp_scope_key(fp);
+                tbl.insert((fp_key.as_str(), lower.as_str()), encoded.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    /// Decrypts a stored `HybridUserIdentity` vault for `(server_addr, username)` using `password`.
+    /// Decrypts a stored `HybridUserIdentity` vault, preferring verified server fingerprint scope first.
     pub fn load_user_vault(
         &self,
         server_addr: &str,
+        server_fp: Option<&[u8; 32]>,
         username: &str,
         password: &str,
     ) -> Result<HybridUserIdentity, String> {
@@ -209,12 +283,21 @@ impl TofuTrustStore {
         let tbl = read_txn
             .open_table(USER_VAULT_TABLE)
             .map_err(|e| e.to_string())?;
-        let raw = tbl
-            .get((server_addr, lower.as_str()))
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                format!("Vault kunci E2EE lokal untuk @{lower} di {server_addr} belum ada.")
-            })?;
+
+        let raw = if let Some(fp) = server_fp
+            && let Some(r) = tbl
+                .get((fp_scope_key(fp).as_str(), lower.as_str()))
+                .map_err(|e| e.to_string())?
+        {
+            Some(r)
+        } else {
+            tbl.get((server_addr, lower.as_str()))
+                .map_err(|e| e.to_string())?
+        };
+
+        let raw = raw.ok_or_else(|| {
+            format!("Vault kunci E2EE lokal untuk @{lower} di {server_addr} belum ada.")
+        })?;
         let vault: EncryptedIdentityVault =
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
         open_identity_vault(&vault, password.as_bytes())
@@ -223,33 +306,38 @@ impl TofuTrustStore {
     pub fn save_last_session(
         &self,
         server_addr: &str,
+        server_fp: Option<[u8; 32]>,
         username: &str,
         token: [u8; 32],
         identity: &HybridUserIdentity,
     ) -> Result<(), String> {
         let raw_auto_key = Zeroizing::new(random_bytes::<32>()?);
         let auto_vault = seal_vault_with_raw_key(identity, &raw_auto_key)?;
-        let sealed_auto_key = protect_secret(&*raw_auto_key)?;
+        let sealed_auto_key = protect_secret_in(&self.store_dir, &*raw_auto_key)?;
+        let sealed_token = protect_secret_in(&self.store_dir, &token)?;
         let sess = SavedClientSession {
             server_addr: server_addr.to_string(),
+            server_fp,
             username: username.to_string(),
-            token,
+            sealed_token,
             auto_vault,
             sealed_auto_key,
         };
+        let encoded = postcard::to_allocvec(&sess)
+            .map_err(|e| format!("Serialisasi sesi client gagal: {e}"))?;
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut tbl = write_txn
                 .open_table(CLIENT_SESSION_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert("last", postcard::to_allocvec(&sess).unwrap().as_slice())
+            tbl.insert("last", encoded.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn load_last_session(&self) -> Result<Option<SavedClientSession>, String> {
+    pub fn load_last_session(&self) -> Result<Option<(SavedClientSession, [u8; 32])>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let tbl = read_txn
             .open_table(CLIENT_SESSION_TABLE)
@@ -257,17 +345,26 @@ impl TofuTrustStore {
         let Some(raw) = tbl.get("last").map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let sess = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
-        Ok(Some(sess))
+        let sess: SavedClientSession =
+            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+        let token_vec = Zeroizing::new(unprotect_secret_in(&self.store_dir, &sess.sealed_token)?);
+        let token: [u8; 32] = token_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Panjang token sesi keystore tidak valid.".to_string())?;
+        Ok(Some((sess, token)))
     }
 
-    pub fn unlock_saved_identity(sess: &SavedClientSession) -> Result<HybridUserIdentity, String> {
-        let key_vec = Zeroizing::new(unprotect_secret(&sess.sealed_auto_key)?);
+    pub fn unlock_saved_identity(
+        &self,
+        sess: &SavedClientSession,
+    ) -> Result<HybridUserIdentity, String> {
+        let key_vec = Zeroizing::new(unprotect_secret_in(&self.store_dir, &sess.sealed_auto_key)?);
         let arr: Zeroizing<[u8; 32]> = Zeroizing::new(
             key_vec
                 .as_slice()
                 .try_into()
-                .map_err(|_| "Panjang kunci DPAPI tidak valid.".to_string())?,
+                .map_err(|_| "Panjang kunci keystore tidak valid.".to_string())?,
         );
         open_vault_with_raw_key(&sess.auto_vault, &arr)
     }

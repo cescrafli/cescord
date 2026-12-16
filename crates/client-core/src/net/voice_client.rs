@@ -1,6 +1,9 @@
 use crate::audio::DecodedVoiceEvent;
 use crate::net::ClientEvent;
-use cescord_crypto::e2ee_voice::{UdpVoiceCipher, open_voice_e2ee, seal_voice_e2ee};
+use cescord_crypto::auth::random_bytes;
+use cescord_crypto::e2ee_voice::{
+    UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee, seal_voice_e2ee,
+};
 use cescord_crypto::group_keys::{ChannelEpochKey, ReplayWindow};
 use cescord_proto::codec::{decode_voice_wire, encode_bounded};
 use cescord_proto::{
@@ -9,38 +12,49 @@ use cescord_proto::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-/// Client-side separated UDP voice E2EE state enforcing monotonic post-kick epoch floors.
+/// Client-side separated UDP voice E2EE state enforcing unique `sender_instance_id`,
+/// directional UDP ciphers, and monotonic post-kick epoch floors.
 pub struct SharedVoiceCrypto {
     my_user_id: UserId,
+    sender_instance_id: u64,
     active_channel: AtomicU64,
     active_epoch: AtomicU64,
     keys: StdRwLock<HashMap<(ChannelId, EpochId), ChannelEpochKey>>,
     min_live_epoch: StdRwLock<HashMap<ChannelId, EpochId>>,
     tx_seq: StdMutex<HashMap<(ChannelId, EpochId), u64>>,
-    rx_replay: StdMutex<HashMap<(ChannelId, EpochId, UserId), ReplayWindow>>,
+    rx_replay: StdMutex<HashMap<(ChannelId, EpochId, UserId, u64), ReplayWindow>>,
 }
 
 impl SharedVoiceCrypto {
-    pub fn new(my_user_id: UserId) -> Self {
-        Self {
+    pub fn new(my_user_id: UserId) -> Result<Self, String> {
+        let sender_instance_id = u64::from_le_bytes(random_bytes::<8>()?);
+        Ok(Self {
             my_user_id,
+            sender_instance_id,
             active_channel: AtomicU64::new(0),
             active_epoch: AtomicU64::new(0),
             keys: StdRwLock::new(HashMap::new()),
             min_live_epoch: StdRwLock::new(HashMap::new()),
             tx_seq: StdMutex::new(HashMap::new()),
             rx_replay: StdMutex::new(HashMap::new()),
-        }
+        })
     }
 
     pub fn raise_min_live_epoch(&self, channel_id: ChannelId, min_epoch: EpochId) {
         if let Ok(mut guard) = self.min_live_epoch.write() {
             let entry = guard.entry(channel_id).or_insert(0);
             *entry = (*entry).max(min_epoch);
+        }
+        if let Ok(mut replay) = self.rx_replay.lock() {
+            replay.retain(|&(cid, ep, _, _), _| cid != channel_id || ep >= min_epoch);
+        }
+        if let Ok(mut seqs) = self.tx_seq.lock() {
+            seqs.retain(|&(cid, ep), _| cid != channel_id || ep >= min_epoch);
         }
     }
 
@@ -91,10 +105,11 @@ impl SharedVoiceCrypto {
             let mut seq_map = self.tx_seq.lock().ok()?;
             let entry = seq_map.entry((ch, ep)).or_insert(0);
             let s = *entry;
-            *entry += 1;
+            *entry = s.checked_add(1)?;
             s
         };
-        let pkt = seal_voice_e2ee(&key, self.my_user_id, seq, kind).ok()?;
+        let pkt =
+            seal_voice_e2ee(&key, self.my_user_id, self.sender_instance_id, seq, kind).ok()?;
         Some(UdpVoiceWire::E2eeFrame(pkt))
     }
 
@@ -117,56 +132,75 @@ impl SharedVoiceCrypto {
             .clone();
         let mut replay_map = self.rx_replay.lock().ok()?;
         let guard = replay_map
-            .entry((pkt.channel_id, pkt.epoch, pkt.sender_id))
+            .entry((
+                pkt.channel_id,
+                pkt.epoch,
+                pkt.sender_id,
+                pkt.sender_instance_id,
+            ))
             .or_default();
         let kind = open_voice_e2ee(&key, &pkt, guard).ok()?;
         Some(DecodedVoiceEvent {
             sender_id: pkt.sender_id,
+            sender_instance_id: pkt.sender_instance_id,
             channel_id: pkt.channel_id,
+            seq: pkt.seq,
             kind,
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_udp_voice_loops(
     udp_sock: Arc<UdpSocket>,
-    udp_cipher: Arc<Mutex<UdpVoiceCipher>>,
+    mut c2s_tx_cipher: UdpVoiceSender,
+    mut s2c_rx_cipher: UdpVoiceReceiver,
     udp_session_id: u64,
     voice_crypto: Arc<SharedVoiceCrypto>,
     mut voice_rx: mpsc::Receiver<VoicePayloadKind>,
+    keepalive_notify: Arc<Notify>,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
 ) -> Vec<JoinHandle<()>> {
     let tx_sock = Arc::clone(&udp_sock);
-    let tx_cipher = Arc::clone(&udp_cipher);
     let tx_vc = Arc::clone(&voice_crypto);
     let h1 = tokio::spawn(async move {
-        while let Some(kind) = voice_rx.recv().await {
-            let Some(wire) = tx_vc.seal_outgoing(&kind) else {
-                continue;
-            };
-            if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32) {
-                let pkt = {
-                    let mut c = tx_cipher.lock().await;
-                    c.seal_packet(udp_session_id, &plain)
-                };
-                if let Ok(bytes) = pkt {
-                    let _ = tx_sock.send(&bytes).await;
+        let mut ka_ticker = tokio::time::interval(Duration::from_secs(10));
+        ka_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                maybe_kind = voice_rx.recv() => {
+                    let Some(kind) = maybe_kind else { break };
+                    let Some(wire) = tx_vc.seal_outgoing(&kind) else {
+                        continue;
+                    };
+                    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32)
+                        && let Ok(bytes) = c2s_tx_cipher.seal_packet(udp_session_id, &plain)
+                    {
+                        let _ = tx_sock.send(&bytes).await;
+                    }
+                }
+                _ = keepalive_notify.notified() => {
+                    let ch = tx_vc.active_channel();
+                    if ch != 0 {
+                        send_udp_keepalive(&tx_sock, &mut c2s_tx_cipher, udp_session_id, ch).await;
+                    }
+                }
+                _ = ka_ticker.tick() => {
+                    let ch = tx_vc.active_channel();
+                    if ch != 0 {
+                        send_udp_keepalive(&tx_sock, &mut c2s_tx_cipher, udp_session_id, ch).await;
+                    }
                 }
             }
         }
     });
 
     let rx_sock = udp_sock;
-    let rx_cipher = udp_cipher;
     let rx_vc = voice_crypto;
     let h2 = tokio::spawn(async move {
         let mut buf = [0u8; 1500];
         while let Ok(len) = rx_sock.recv(&mut buf).await {
-            let plain = {
-                let mut c = rx_cipher.lock().await;
-                c.open_packet(udp_session_id, &buf[..len])
-            };
-            if let Ok(bytes) = plain
+            if let Ok(bytes) = s2c_rx_cipher.open_packet(udp_session_id, &buf[..len])
                 && let Ok(wire) = decode_voice_wire(&bytes)
                 && let Some(decoded) = rx_vc.open_incoming(wire)
             {
@@ -178,20 +212,16 @@ pub fn spawn_udp_voice_loops(
     vec![h1, h2]
 }
 
-pub async fn send_udp_keepalive(
+async fn send_udp_keepalive(
     sock: &UdpSocket,
-    cipher: &Mutex<UdpVoiceCipher>,
+    cipher: &mut UdpVoiceSender,
     session_id: u64,
     channel_id: ChannelId,
 ) {
     let wire = UdpVoiceWire::KeepAlive { channel_id };
-    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32) {
-        let pkt = {
-            let mut guard = cipher.lock().await;
-            guard.seal_packet(session_id, &plain)
-        };
-        if let Ok(bytes) = pkt {
-            let _ = sock.send(&bytes).await;
-        }
+    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32)
+        && let Ok(bytes) = cipher.seal_packet(session_id, &plain)
+    {
+        let _ = sock.send(&bytes).await;
     }
 }

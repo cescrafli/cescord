@@ -2,11 +2,11 @@ use crate::identity::{
     HybridUserIdentity, csprng_bytes, user_bundle_fingerprint, verify_user_hybrid_signature,
 };
 use argon2::{
-    Argon2,
+    Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use blake3::Hasher;
-use cescord_proto::{AuthProof, PublicIdentityKeys};
+use cescord_proto::{AuthProof, MAX_PASSWORD_LEN, PublicIdentityKeys};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -16,16 +16,17 @@ use zeroize::Zeroizing;
 
 const DOMAIN_AUTH_BIND: &str = "CesCord-v3-AuthBind";
 const DOMAIN_TOKEN_DIGEST: &str = "CesCord-v1-SessionTokenDigest";
-const DOMAIN_VAULT_AAD: &[u8] = b"CesCord-v3-IdentityVault";
+const DOMAIN_PASSWORD_VAULT_AAD: &[u8] = b"CesCord-v5-IdentityVault-PW";
+const DOMAIN_SESSION_VAULT_AAD: &[u8] = b"CesCord-v5-SessionVault-Key";
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     csprng_bytes::<N>()
 }
 
-/// Hashes a user password with Argon2id (random per-user salt, PHC format).
+/// Hashes a user password with Argon2id (random per-user salt, PHC format, bounded length).
 pub fn hash_password(password: &str) -> Result<String, String> {
-    if password.is_empty() {
-        return Err("Password tidak boleh kosong.".into());
+    if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+        return Err("Password harus 1..=128 byte.".into());
     }
     let argon2 = Argon2::default();
     let hash = argon2
@@ -36,6 +37,9 @@ pub fn hash_password(password: &str) -> Result<String, String> {
 
 /// Verifies a plaintext password against a stored Argon2id PHC string.
 pub fn verify_password(password: &str, stored_phc: &str) -> bool {
+    if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+        return false;
+    }
     let Ok(parsed) = PasswordHash::new(stored_phc) else {
         return false;
     };
@@ -52,19 +56,41 @@ pub fn token_digest(token: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Encrypted local storage blob protecting a user's private Hybrid Identity keys at rest.
+/// Stores explicit Argon2id parameters so future library upgrades never break vault decryption.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptedIdentityVault {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
     pub salt: [u8; 16],
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
 }
 
-fn derive_vault_key(secret: &[u8], salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, String> {
-    if secret.is_empty() {
-        return Err("Secret pembuka vault kunci tidak boleh kosong.".into());
+fn derive_vault_key(
+    secret: &[u8],
+    salt: &[u8; 16],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if secret.is_empty() || secret.len() > MAX_PASSWORD_LEN {
+        return Err("Secret pembuka vault kunci harus 1..=128 byte.".into());
     }
+    if p_cost == 0
+        || p_cost > 16
+        || t_cost == 0
+        || t_cost > 16
+        || m_cost_kib < 8 * p_cost
+        || m_cost_kib > 256 * 1024
+    {
+        return Err("Parameter Argon2id vault di luar batas aman.".into());
+    }
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| format!("Parameter Argon2id vault tidak valid: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
-    Argon2::default()
+    argon2
         .hash_password_into(secret, salt, &mut *key)
         .map_err(|e| format!("Derivasi kunci vault Argon2 gagal: {e}"))?;
     Ok(key)
@@ -76,7 +102,10 @@ pub fn seal_identity_vault(
 ) -> Result<EncryptedIdentityVault, String> {
     let salt = random_bytes::<16>()?;
     let nonce_bytes = random_bytes::<12>()?;
-    let key = derive_vault_key(secret, &salt)?;
+    let m_cost_kib = Params::DEFAULT_M_COST;
+    let t_cost = Params::DEFAULT_T_COST;
+    let p_cost = Params::DEFAULT_P_COST;
+    let key = derive_vault_key(secret, &salt, m_cost_kib, t_cost, p_cost)?;
     let cipher = ChaCha20Poly1305::new((&*key).into());
     let plain = identity.to_secret_bytes();
     let ciphertext = cipher
@@ -84,11 +113,14 @@ pub fn seal_identity_vault(
             &Nonce::from(nonce_bytes),
             Payload {
                 msg: &plain[..],
-                aad: DOMAIN_VAULT_AAD,
+                aad: DOMAIN_PASSWORD_VAULT_AAD,
             },
         )
         .map_err(|_| "Enkripsi vault identitas user gagal.".to_string())?;
     Ok(EncryptedIdentityVault {
+        m_cost_kib,
+        t_cost,
+        p_cost,
         salt,
         nonce: nonce_bytes,
         ciphertext,
@@ -99,7 +131,13 @@ pub fn open_identity_vault(
     vault: &EncryptedIdentityVault,
     secret: &[u8],
 ) -> Result<HybridUserIdentity, String> {
-    let key = derive_vault_key(secret, &vault.salt)?;
+    let key = derive_vault_key(
+        secret,
+        &vault.salt,
+        vault.m_cost_kib,
+        vault.t_cost,
+        vault.p_cost,
+    )?;
     let cipher = ChaCha20Poly1305::new((&*key).into());
     let plain = Zeroizing::new(
         cipher
@@ -107,7 +145,7 @@ pub fn open_identity_vault(
                 &Nonce::from(vault.nonce),
                 Payload {
                     msg: &vault.ciphertext,
-                    aad: DOMAIN_VAULT_AAD,
+                    aad: DOMAIN_PASSWORD_VAULT_AAD,
                 },
             )
             .map_err(|_| {
@@ -117,7 +155,7 @@ pub fn open_identity_vault(
     HybridUserIdentity::from_secret_bytes(&plain)
 }
 
-/// Encrypts a local key vault with a raw 32-byte key (e.g., auto-login session secret).
+/// Encrypts a local key vault with a raw 32-byte key protected by the OS keystore.
 pub fn seal_vault_with_raw_key(
     identity: &HybridUserIdentity,
     raw_key: &[u8; 32],
@@ -125,7 +163,7 @@ pub fn seal_vault_with_raw_key(
     let salt = random_bytes::<16>()?;
     let nonce_bytes = random_bytes::<12>()?;
     let mut derived = Zeroizing::new([0u8; 32]);
-    let mut h = Hasher::new_derive_key("CesCord-v3-SessionVault");
+    let mut h = Hasher::new_derive_key("CesCord-v5-SessionVault");
     h.update(raw_key);
     h.update(&salt);
     *derived = *h.finalize().as_bytes();
@@ -136,11 +174,14 @@ pub fn seal_vault_with_raw_key(
             &Nonce::from(nonce_bytes),
             Payload {
                 msg: &plain[..],
-                aad: DOMAIN_VAULT_AAD,
+                aad: DOMAIN_SESSION_VAULT_AAD,
             },
         )
         .map_err(|_| "Enkripsi vault sesi lokal gagal.".to_string())?;
     Ok(EncryptedIdentityVault {
+        m_cost_kib: 0,
+        t_cost: 0,
+        p_cost: 0,
         salt,
         nonce: nonce_bytes,
         ciphertext,
@@ -152,7 +193,7 @@ pub fn open_vault_with_raw_key(
     raw_key: &[u8; 32],
 ) -> Result<HybridUserIdentity, String> {
     let mut derived = Zeroizing::new([0u8; 32]);
-    let mut h = Hasher::new_derive_key("CesCord-v3-SessionVault");
+    let mut h = Hasher::new_derive_key("CesCord-v5-SessionVault");
     h.update(raw_key);
     h.update(&vault.salt);
     *derived = *h.finalize().as_bytes();
@@ -163,7 +204,7 @@ pub fn open_vault_with_raw_key(
                 &Nonce::from(vault.nonce),
                 Payload {
                     msg: &vault.ciphertext,
-                    aad: DOMAIN_VAULT_AAD,
+                    aad: DOMAIN_SESSION_VAULT_AAD,
                 },
             )
             .map_err(|_| "Gagal membuka vault sesi auto-login.".to_string())?,

@@ -7,6 +7,7 @@ use crate::ui::theme::{
     ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_COMPOSER, BG_FLOATING, BG_SECONDARY, STATUS_DND,
     STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
+use cescord_client_core::core::leave_voice_channel;
 use cescord_client_core::core::state::ActiveSession;
 use cescord_proto::{ControlClientFrame, SoundEffect, VoicePayloadKind};
 use egui::{
@@ -15,7 +16,13 @@ use egui::{
 
 pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
     let voice_ch_id = sess.me.voice_channel.unwrap_or(0);
-    let ch_info = sess.channels.iter().find(|c| c.id == voice_ch_id).cloned();
+    let ch_name = sess
+        .channels
+        .iter()
+        .find(|c| c.id == voice_ch_id)
+        .map(|c| c.name.as_str())
+        .unwrap_or("Voice Channel")
+        .to_string();
 
     CentralPanel::default_margins()
         .frame(Frame::NONE.fill(Color32::from_rgb(20, 21, 24)))
@@ -31,11 +38,12 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     ui.horizontal_centered(|ui| {
                         let (sr, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         draw_speaker_icon(ui.painter(), sr.center(), 8.0, STATUS_ONLINE);
-                        let name = ch_info
-                            .as_ref()
-                            .map(|c| c.name.as_str())
-                            .unwrap_or("Voice Channel");
-                        ui.label(RichText::new(name).strong().size(16.0).color(TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new(&ch_name)
+                                .strong()
+                                .size(16.0)
+                                .color(TEXT_PRIMARY),
+                        );
 
                         let (sh, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         draw_shield_icon(ui.painter(), sh.center(), 6.5, ACCENT_QUANTUM);
@@ -48,7 +56,7 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Back to Text Chat").clicked() {
-                                sess.show_voice_stage = false;
+                                sess.ui.show_voice_stage = false;
                             }
                             let (sig, _) =
                                 ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
@@ -62,6 +70,7 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     });
                 });
 
+            let mut do_hangup = false;
             Panel::bottom("voice_stage_controls")
                 .frame(
                     Frame::NONE
@@ -135,11 +144,15 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
 
                                     for eff in SoundEffect::ALL {
                                         if ui
-                                            .add_sized(
-                                                [92.0, 34.0],
+                                            .add_enabled(
+                                                !sess.me.muted,
                                                 Button::new(eff.label())
+                                                    .min_size(Vec2::new(92.0, 34.0))
                                                     .fill(BG_SECONDARY)
                                                     .corner_radius(17.0),
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Unmute untuk memutar soundboard ke room",
                                             )
                                             .clicked()
                                         {
@@ -160,29 +173,35 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                         Color32::WHITE,
                                     );
                                     if hangup.clicked() {
-                                        sess.conn.send(ControlClientFrame::LeaveVoice);
-                                        sess.show_voice_stage = false;
+                                        do_hangup = true;
                                     }
                                 });
                             });
                     });
                 });
 
-            let participants: Vec<_> = sess
+            if do_hangup {
+                leave_voice_channel(sess);
+                return;
+            }
+
+            let has_participants = sess
                 .users
                 .iter()
-                .filter(|u| u.voice_channel == Some(voice_ch_id))
-                .cloned()
-                .collect();
+                .any(|u| u.voice_channel == Some(voice_ch_id));
 
             ui.centered_and_justified(|ui| {
-                if participants.is_empty() {
+                if !has_participants {
                     ui.label(RichText::new("Menunggu sambungan voice...").color(TEXT_MUTED));
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(24.0);
-                    for u in participants {
+                    for u in sess
+                        .users
+                        .iter()
+                        .filter(|u| u.voice_channel == Some(voice_ch_id))
+                    {
                         let is_me = u.id == sess.me.id;
                         let speaking = if is_me {
                             sess.voice.as_ref().is_some_and(|v| v.is_local_speaking())

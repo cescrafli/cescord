@@ -1,29 +1,30 @@
 use crate::net::ClientEvent;
-use crate::net::voice_client::{SharedVoiceCrypto, send_udp_keepalive, spawn_udp_voice_loops};
+use crate::net::voice_client::{SharedVoiceCrypto, spawn_udp_voice_loops};
 use crate::store::TofuTrustStore;
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
-use cescord_crypto::e2ee_voice::UdpVoiceCipher;
+use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
 use cescord_crypto::identity::{
     HybridUserIdentity, composite_identity_fingerprint, format_fingerprint_short,
 };
 use cescord_crypto::tofu::{TofuDecision, evaluate_tofu};
 use cescord_crypto::transport::{
     EncryptedTcpReader, EncryptedTcpWriter, client_begin_handshake, client_finish_handshake,
-    read_preauth_frame, write_preauth_frame,
+    read_server_hello, write_preauth_frame,
 };
 use cescord_proto::codec::decode_server_frame;
 use cescord_proto::{
     ATTACHMENT_CHUNK_SIZE, ChannelId, ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES,
-    MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, ServerHello, UserId, VoicePayloadKind,
+    MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, UserId, VoicePayloadKind,
 };
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
 pub enum AuthRequest {
@@ -54,7 +55,7 @@ pub struct EncryptedUploadTicket {
     pub file_nonce: [u8; 12],
 }
 
-/// Structured task guard cancelling all spawned TCP/UDP loops automatically when a session drops.
+/// Structured task guard cancelling all spawned TCP/UDP/upload loops automatically when a session drops.
 struct SessionTaskGuard {
     handles: StdMutex<Vec<JoinHandle<()>>>,
 }
@@ -63,6 +64,13 @@ impl SessionTaskGuard {
     fn new(handles: Vec<JoinHandle<()>>) -> Self {
         Self {
             handles: StdMutex::new(handles),
+        }
+    }
+
+    fn push(&self, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.handles.lock() {
+            guard.retain(|h| !h.is_finished());
+            guard.push(handle);
         }
     }
 }
@@ -77,10 +85,14 @@ impl Drop for SessionTaskGuard {
     }
 }
 
+#[derive(Clone)]
 pub struct ClientConnection {
     cmd_tx: mpsc::Sender<ControlClientFrame>,
+    upload_tx: mpsc::Sender<ControlClientFrame>,
+    rt_handle: tokio::runtime::Handle,
     pub voice_tx: mpsc::Sender<VoicePayloadKind>,
     pub voice_crypto: Arc<SharedVoiceCrypto>,
+    ka_notify: Arc<Notify>,
     pub server_fingerprint: [u8; 32],
     _tasks: Arc<SessionTaskGuard>,
 }
@@ -107,6 +119,7 @@ impl ClientConnection {
     pub fn join_voice(&self, channel_id: ChannelId, epoch: u64) {
         self.voice_crypto
             .set_active_voice_channel(channel_id, epoch);
+        self.ka_notify.notify_one();
         let _ = self
             .cmd_tx
             .try_send(ControlClientFrame::JoinVoice { channel_id });
@@ -116,8 +129,9 @@ impl ClientConnection {
         let _ = self.voice_tx.try_send(kind);
     }
 
-    /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT4`),
-    /// verifies BLAKE3 digest of ciphertext, and streams encrypted chunks to the server.
+    /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT5`),
+    /// verifies BLAKE3 digest of ciphertext, and streams encrypted chunks through the backpressured upload lane
+    /// using the stored Tokio runtime handle (safe to call from the GUI thread).
     pub fn upload_e2ee_file(
         &self,
         channel_id: ChannelId,
@@ -134,12 +148,12 @@ impl ClientConnection {
         let (cipher_bytes, file_key, file_nonce) =
             encrypt_attachment_bytes(&plaintext_bytes, channel_id, sender_id)?;
         let expected_blake3 = *blake3::hash(&cipher_bytes).as_bytes();
-        let tx = self.cmd_tx.clone();
+        let tx = self.upload_tx.clone();
         let send_name = filename.clone();
         let send_mime = mime.clone();
 
-        tokio::spawn(async move {
-            let _ = tx
+        let h = self.rt_handle.spawn(async move {
+            if tx
                 .send(ControlClientFrame::UploadAttachmentStart {
                     channel_id,
                     transfer_id,
@@ -148,7 +162,11 @@ impl ClientConnection {
                     total_bytes: cipher_bytes.len() as u64,
                     expected_blake3,
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                return;
+            }
             for chunk in cipher_bytes.chunks(ATTACHMENT_CHUNK_SIZE) {
                 if tx
                     .send(ControlClientFrame::UploadAttachmentChunk {
@@ -162,6 +180,7 @@ impl ClientConnection {
                 }
             }
         });
+        self._tasks.push(h);
 
         Ok(EncryptedUploadTicket {
             transfer_id,
@@ -183,21 +202,32 @@ pub async fn connect_client(
     accept_changed_tofu: bool,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
 ) -> Result<ClientConnection, String> {
-    let tcp_addr: SocketAddr = tokio::net::lookup_host(addr_str)
-        .await
-        .map_err(|e| format!("Alamat server tidak valid ({addr_str}): {e}"))?
-        .next()
-        .ok_or_else(|| format!("Host {addr_str} tidak dapat di-resolve."))?;
+    let connect_timeout = Duration::from_secs(8);
+    let tcp_addr: SocketAddr =
+        tokio::time::timeout(connect_timeout, tokio::net::lookup_host(addr_str))
+            .await
+            .map_err(|_| format!("Timeout resolve host '{addr_str}'."))?
+            .map_err(|e| format!("Alamat server tidak valid ({addr_str}): {e}"))?
+            .next()
+            .ok_or_else(|| format!("Host {addr_str} tidak dapat di-resolve."))?;
 
-    let stream = TcpStream::connect(tcp_addr)
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(tcp_addr))
         .await
+        .map_err(|_| format!("Timeout menghubungkan TCP ke {tcp_addr}."))?
         .map_err(|e| format!("Gagal terhubung ke {tcp_addr}: {e}"))?;
     let _ = stream.set_nodelay(true);
     let (mut raw_read, mut raw_write) = stream.into_split();
 
     let (hs_state, client_hello) = client_begin_handshake()?;
-    write_preauth_frame(&mut raw_write, &client_hello).await?;
-    let server_hello: ServerHello = read_preauth_frame(&mut raw_read).await?;
+    tokio::time::timeout(
+        connect_timeout,
+        write_preauth_frame(&mut raw_write, &client_hello),
+    )
+    .await
+    .map_err(|_| "Timeout mengirim ClientHello.".to_string())??;
+    let server_hello = tokio::time::timeout(connect_timeout, read_server_hello(&mut raw_read))
+        .await
+        .map_err(|_| "Timeout menunggu ServerHello.".to_string())??;
 
     let received_fp =
         composite_identity_fingerprint(&server_hello.ed25519_vk, &server_hello.mldsa65_vk);
@@ -249,6 +279,7 @@ pub async fn connect_client(
         MAX_SERVER_FRAME_LEN,
     );
 
+    let server_fp = Some(keys.server_fingerprint);
     let (user_identity, register_password, auth_frame) = match auth {
         AuthRequest::Register {
             username,
@@ -268,11 +299,13 @@ pub async fn connect_client(
                 public_keys,
                 auth_proof,
             };
-            (id, Some(password), frame)
+            (id, Some(Zeroizing::new(password)), frame)
         }
         AuthRequest::Login { username, password } => {
             let id = match tofu_store {
-                Some(store) => store.load_user_vault(addr_str, &username, &password)?,
+                Some(store) => {
+                    store.load_user_vault(addr_str, server_fp.as_ref(), &username, &password)?
+                }
                 None => {
                     return Err(
                         "Store identitas lokal diperlukan untuk login bertanda tangan PQC.".into(),
@@ -291,10 +324,10 @@ pub async fn connect_client(
         AuthRequest::LoginWithToken { username, token } => {
             let id = match tofu_store {
                 Some(store) => {
-                    let saved = store
+                    let (saved, _) = store
                         .load_last_session()?
                         .ok_or_else(|| "Sesi auto-login tersimpan tidak ditemukan.".to_string())?;
-                    TofuTrustStore::unlock_saved_identity(&saved)?
+                    store.unlock_saved_identity(&saved)?
                 }
                 None => {
                     return Err("Store identitas lokal diperlukan untuk token resume.".into());
@@ -307,41 +340,74 @@ pub async fn connect_client(
         }
     };
 
-    tcp_tx.send(&auth_frame).await?;
+    tokio::time::timeout(connect_timeout, tcp_tx.send(&auth_frame))
+        .await
+        .map_err(|_| "Timeout mengirim frame autentikasi.".to_string())??;
 
-    let first_raw = tcp_rx.recv_raw().await?;
+    let first_raw = tokio::time::timeout(Duration::from_secs(12), tcp_rx.recv_raw())
+        .await
+        .map_err(|_| "Timeout menunggu respon autentikasi dari server.".to_string())??;
     let first_reply = decode_server_frame(&first_raw)?;
-    let (my_user_id, udp_session_id, udp_port, pinned_peers, verified_safety_peers) =
-        match &first_reply {
-            ControlServerFrame::AuthOk {
-                user,
-                token,
-                udp_session_id,
-                udp_port,
-                ..
-            } => {
-                if let Some(store) = tofu_store {
-                    if let Some(ref pw) = register_password {
-                        store.save_user_vault(addr_str, &user.username, pw, &user_identity)?;
-                    }
-                    let _ =
-                        store.save_last_session(addr_str, &user.username, *token, &user_identity);
+    let (
+        my_user_id,
+        udp_session_id,
+        udp_port,
+        pinned_peers,
+        verified_safety_peers,
+        persisted_epoch_hashes,
+    ) = match &first_reply {
+        ControlServerFrame::AuthOk {
+            user,
+            token,
+            udp_session_id,
+            udp_port,
+            ..
+        } => {
+            if let Some(store) = tofu_store {
+                if let Some(ref pw) = register_password {
+                    store.save_user_vault(
+                        addr_str,
+                        server_fp.as_ref(),
+                        &user.username,
+                        pw,
+                        &user_identity,
+                    )?;
                 }
-                let peers = match tofu_store {
-                    Some(store) => store.load_all_pinned_peers(addr_str).unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                let verified = match tofu_store {
-                    Some(store) => store
-                        .load_verified_safety_peers(addr_str, &peers)
-                        .unwrap_or_default(),
-                    None => HashSet::new(),
-                };
-                (user.id, *udp_session_id, *udp_port, peers, verified)
+                let _ = store.save_last_session(
+                    addr_str,
+                    server_fp,
+                    &user.username,
+                    *token,
+                    &user_identity,
+                );
             }
-            ControlServerFrame::AuthError(err) => return Err(err.clone()),
-            other => return Err(format!("Respon login tidak terduga: {other:?}")),
-        };
+            let scope = addr_str;
+            let peers = match tofu_store {
+                Some(store) => store.load_all_pinned_peers(scope).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let verified = match tofu_store {
+                Some(store) => store
+                    .load_verified_safety_peers(scope, &peers)
+                    .unwrap_or_default(),
+                None => HashSet::new(),
+            };
+            let ep_hashes = match tofu_store {
+                Some(store) => store.load_epoch_hashes(scope).unwrap_or_default(),
+                None => Default::default(),
+            };
+            (
+                user.id,
+                *udp_session_id,
+                *udp_port,
+                peers,
+                verified,
+                ep_hashes,
+            )
+        }
+        ControlServerFrame::AuthError(err) => return Err(err.clone()),
+        other => return Err(format!("Respon login tidak terduga: {other:?}")),
+    };
 
     let udp_remote = SocketAddr::new(tcp_addr.ip(), udp_port);
     let bind_ip = if tcp_addr.ip().is_ipv6() {
@@ -359,28 +425,29 @@ pub async fn connect_client(
         .await
         .map_err(|e| format!("Gagal konek UDP ke {udp_remote}: {e}"))?;
 
-    let udp_cipher = Arc::new(Mutex::new(UdpVoiceCipher::new(keys.udp_voice_cipher)));
-    let voice_crypto = Arc::new(SharedVoiceCrypto::new(my_user_id));
+    let c2s_udp_sender = UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S);
+    let s2c_udp_receiver = UdpVoiceReceiver::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C);
+    let voice_crypto = Arc::new(SharedVoiceCrypto::new(my_user_id)?);
+    let ka_notify = Arc::new(Notify::new());
 
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlClientFrame>(128);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlClientFrame>(256);
+    let (upload_tx, mut upload_rx) = mpsc::channel::<ControlClientFrame>(16);
     let (voice_tx, voice_rx) = mpsc::channel::<VoicePayloadKind>(128);
 
-    let last_ping = Arc::new(Mutex::new((0u64, Instant::now())));
+    // Track last sent ping seq & last verified pong arrival time (heartbeat watchdog).
+    let heartbeat = Arc::new(StdMutex::new((0u64, Instant::now(), Instant::now())));
 
     let tx_event = event_tx.clone();
-    let ping_tracker = Arc::clone(&last_ping);
-    let udp_ka_sock = Arc::clone(&udp_sock);
-    let udp_ka_cipher = Arc::clone(&udp_cipher);
-    let vc_ka = Arc::clone(&voice_crypto);
+    let tx_hb = Arc::clone(&heartbeat);
     let tcp_tx_task = tokio::spawn(async move {
         let mut ping_seq: u64 = 1;
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
+                biased;
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break };
                     let is_rekey = matches!(cmd, ControlClientFrame::RekeyNotice);
-                    let is_join_voice = matches!(cmd, ControlClientFrame::JoinVoice { .. });
                     if tcp_tx.send(&cmd).await.is_err() {
                         break;
                     }
@@ -388,21 +455,29 @@ pub async fn connect_client(
                         tcp_tx.ratchet();
                         let _ = tx_event.send(ClientEvent::RekeyEpoch(tcp_tx.epoch()));
                     }
-                    if is_join_voice {
-                        send_udp_keepalive(
-                            &udp_ka_sock,
-                            &udp_ka_cipher,
-                            udp_session_id,
-                            vc_ka.active_channel(),
-                        ).await;
+                }
+                maybe_up = upload_rx.recv() => {
+                    let Some(up) = maybe_up else { break };
+                    if tcp_tx.send(&up).await.is_err() {
+                        break;
                     }
                 }
                 _ = ticker.tick() => {
+                    let stale = tx_hb
+                        .lock()
+                        .map(|g| g.2.elapsed() > Duration::from_secs(15))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = tx_event.send(ClientEvent::Disconnected(
+                            "Koneksi timeout: server tidak merespons heartbeat 15 detik.".into(),
+                        ));
+                        break;
+                    }
                     let seq = ping_seq;
                     ping_seq += 1;
-                    {
-                        let mut guard = ping_tracker.lock().await;
-                        *guard = (seq, Instant::now());
+                    if let Ok(mut guard) = tx_hb.lock() {
+                        guard.0 = seq;
+                        guard.1 = Instant::now();
                     }
                     if tcp_tx.send(&ControlClientFrame::Ping(seq)).await.is_err() {
                         break;
@@ -413,36 +488,51 @@ pub async fn connect_client(
     });
 
     let rx_event = event_tx.clone();
-    let rx_ping = Arc::clone(&last_ping);
+    let rx_hb = Arc::clone(&heartbeat);
     let tcp_rx_task = tokio::spawn(async move {
+        let idle_limit = Duration::from_secs(20);
         loop {
-            match tcp_rx.recv_raw().await {
-                Ok(raw) => match decode_server_frame(&raw) {
-                    Ok(ControlServerFrame::Pong(seq)) => {
-                        let guard = rx_ping.lock().await;
+            let recv_res = tokio::time::timeout(idle_limit, tcp_rx.recv_raw()).await;
+            let raw = match recv_res {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
+                    let _ = rx_event.send(ClientEvent::Disconnected(err));
+                    break;
+                }
+                Err(_) => {
+                    let _ = rx_event.send(ClientEvent::Disconnected(
+                        "Koneksi TCP terputus diam-diam (idle timeout).".into(),
+                    ));
+                    break;
+                }
+            };
+            match decode_server_frame(&raw) {
+                Ok(ControlServerFrame::Pong(seq)) => {
+                    if let Ok(mut guard) = rx_hb.lock() {
+                        guard.2 = Instant::now();
                         if guard.0 == seq {
                             let ms = guard.1.elapsed().as_millis() as u64;
+                            drop(guard);
                             let _ = rx_event.send(ClientEvent::LatencyMs(ms));
                         }
                     }
-                    Ok(ControlServerFrame::RekeyAck) => {
-                        tcp_rx.ratchet();
-                        let _ = rx_event.send(ClientEvent::RekeyEpoch(tcp_rx.epoch()));
+                }
+                Ok(ControlServerFrame::RekeyAck) => {
+                    tcp_rx.ratchet();
+                    let _ = rx_event.send(ClientEvent::RekeyEpoch(tcp_rx.epoch()));
+                }
+                Ok(frame) => {
+                    if let Ok(mut guard) = rx_hb.lock() {
+                        guard.2 = Instant::now();
                     }
-                    Ok(frame) => {
-                        let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
-                        let _ = rx_event.send(ClientEvent::Server(frame));
-                        if is_kicked {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = rx_event.send(ClientEvent::Disconnected(e));
+                    let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
+                    let _ = rx_event.send(ClientEvent::Server(frame));
+                    if is_kicked {
                         break;
                     }
-                },
-                Err(err) => {
-                    let _ = rx_event.send(ClientEvent::Disconnected(err));
+                }
+                Err(e) => {
+                    let _ = rx_event.send(ClientEvent::Disconnected(e));
                     break;
                 }
             }
@@ -451,21 +541,27 @@ pub async fn connect_client(
 
     let mut handles = spawn_udp_voice_loops(
         udp_sock,
-        udp_cipher,
+        c2s_udp_sender,
+        s2c_udp_receiver,
         udp_session_id,
         Arc::clone(&voice_crypto),
         voice_rx,
+        Arc::clone(&ka_notify),
         event_tx.clone(),
     );
     handles.push(tcp_tx_task);
     handles.push(tcp_rx_task);
 
     let tasks = Arc::new(SessionTaskGuard::new(handles));
+    let rt_handle = tokio::runtime::Handle::current();
 
     let conn = ClientConnection {
         cmd_tx: cmd_tx.clone(),
+        upload_tx: upload_tx.clone(),
+        rt_handle: rt_handle.clone(),
         voice_tx: voice_tx.clone(),
         voice_crypto: Arc::clone(&voice_crypto),
+        ka_notify: Arc::clone(&ka_notify),
         server_fingerprint: keys.server_fingerprint,
         _tasks: Arc::clone(&tasks),
     };
@@ -474,12 +570,16 @@ pub async fn connect_client(
         identity: user_identity,
         pinned_peers,
         verified_safety_peers,
+        persisted_epoch_hashes,
         server_addr: addr_str.to_string(),
     });
     let _ = event_tx.send(ClientEvent::Connected(ClientConnection {
         cmd_tx,
+        upload_tx,
+        rt_handle,
         voice_tx,
         voice_crypto,
+        ka_notify,
         server_fingerprint: keys.server_fingerprint,
         _tasks: tasks,
     }));

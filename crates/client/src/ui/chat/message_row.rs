@@ -7,25 +7,51 @@ use crate::ui::theme::{
     ACCENT_BLURPLE, ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_FLOATING, BG_SECONDARY, STATUS_DND,
     STATUS_IDLE, TEXT_MUTED, TEXT_NORMAL, TEXT_PRIMARY,
 };
-use cescord_client_core::core::save_edited_message;
-use cescord_client_core::core::state::{ActiveSession, DecryptedChatMessage};
-use cescord_proto::{ControlClientFrame, ReactionKind};
-use egui::{Button, Color32, Frame, Pos2, RichText, Sense, Stroke, Vec2};
+use cescord_client_core::core::state::DecryptedChatMessage;
+use cescord_proto::{ChannelId, ControlClientFrame, MessageId, ReactionKind, UserId, UserProfile};
+use egui::{Button, Color32, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2, WidgetText};
+use std::collections::HashMap;
+use std::sync::Arc;
 
+#[derive(Default)]
+pub struct RowActions {
+    pub open_profile: Option<UserId>,
+    pub reply_to: Option<MessageId>,
+    pub save_edit: Option<(MessageId, String)>,
+    pub download_hashes: Vec<[u8; 32]>,
+    pub save_file_now: Option<(String, Vec<u8>)>,
+    pub request_save_download: Option<[u8; 32]>,
+    pub frames: Vec<ControlClientFrame>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_message_row(
-    sess: &mut ActiveSession,
+    me: &UserProfile,
+    file_downloads: &HashMap<[u8; 32], (String, Vec<u8>)>,
+    editing_message: &mut Option<(ChannelId, MessageId)>,
+    editing_draft: &mut String,
     caches: &mut UiCaches,
     ui: &mut egui::Ui,
     ch_id: u64,
     msg: &DecryptedChatMessage,
-    all_msgs: &[DecryptedChatMessage],
+    reply_preview: Option<&str>,
     grouped: bool,
+    actions: &mut RowActions,
 ) {
     let row_resp = Frame::NONE
         .inner_margin(egui::Margin::symmetric(16, if grouped { 2 } else { 6 }))
         .show(ui, |ui| {
             let row_rect = ui.max_rect();
-            let row_hovered = ui.rect_contains_pointer(row_rect);
+            let bar_w = 248.0;
+            let bar_rect_est = Rect::from_min_size(
+                Pos2::new(
+                    (row_rect.right() - bar_w - 6.0).max(row_rect.left() + 40.0),
+                    row_rect.top() + 2.0,
+                ),
+                Vec2::new(bar_w, 26.0),
+            );
+            let row_hovered =
+                ui.rect_contains_pointer(row_rect) || ui.rect_contains_pointer(bar_rect_est);
             if row_hovered {
                 ui.painter().rect_filled(
                     row_rect.expand2(Vec2::new(0.0, 1.0)),
@@ -34,18 +60,7 @@ pub fn render_message_row(
                 );
             }
 
-            if let Some(rid) = msg.reply_to {
-                let target_preview = all_msgs
-                    .iter()
-                    .find(|m| m.id == rid)
-                    .map(|m| {
-                        format!(
-                            "{}: {}",
-                            m.sender_name,
-                            m.body.chars().take(60).collect::<String>()
-                        )
-                    })
-                    .unwrap_or_else(|| format!("Original message #{rid}"));
+            if let Some(target_preview) = reply_preview {
                 ui.horizontal(|ui| {
                     let (spine_r, _) =
                         ui.allocate_exact_size(Vec2::new(44.0, 14.0), Sense::hover());
@@ -77,7 +92,7 @@ pub fn render_message_row(
                         ui.painter().text(
                             gr.center(),
                             egui::Align2::CENTER_CENTER,
-                            format_hhmm(msg.timestamp_unix_ms),
+                            format_local_hhmm(msg.timestamp_unix_ms),
                             egui::FontId::proportional(10.5),
                             TEXT_MUTED,
                         );
@@ -96,7 +111,7 @@ pub fn render_message_row(
                         None,
                     );
                     if av_resp.clicked() && msg.sender_id != 0 {
-                        sess.selected_profile_popover = Some(msg.sender_id);
+                        actions.open_profile = Some(msg.sender_id);
                     }
                 }
 
@@ -116,7 +131,7 @@ pub fn render_message_row(
                                 .frame(false),
                             );
                             if name_resp.clicked() && msg.sender_id != 0 {
-                                sess.selected_profile_popover = Some(msg.sender_id);
+                                actions.open_profile = Some(msg.sender_id);
                             }
                             if msg.sender_id == 0 {
                                 Frame::NONE
@@ -133,7 +148,7 @@ pub fn render_message_row(
                                     });
                             }
                             ui.label(
-                                RichText::new(format_hhmm(msg.timestamp_unix_ms))
+                                RichText::new(format_local_timestamp(msg.timestamp_unix_ms))
                                     .size(11.0)
                                     .color(TEXT_MUTED),
                             );
@@ -152,29 +167,26 @@ pub fn render_message_row(
                                 .size(12.5)
                                 .color(STATUS_IDLE),
                         );
-                    } else if sess.editing_message == Some((ch_id, msg.id)) {
+                    } else if *editing_message == Some((ch_id, msg.id)) {
                         ui.horizontal(|ui| {
                             let resp = ui.add(
-                                egui::TextEdit::singleline(&mut sess.editing_draft)
+                                egui::TextEdit::singleline(editing_draft)
                                     .desired_width((ui.available_width() - 120.0).max(160.0)),
                             );
                             let enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if ui.small_button("Save").clicked() || enter {
-                                let new_body = sess.editing_draft.clone();
-                                save_edited_message(sess, ch_id, msg.id, new_body);
-                                sess.editing_message = None;
-                                sess.editing_draft.clear();
+                                actions.save_edit = Some((msg.id, editing_draft.clone()));
                             }
                             if ui.small_button("Cancel").clicked() {
-                                sess.editing_message = None;
-                                sess.editing_draft.clear();
+                                *editing_message = None;
+                                editing_draft.clear();
                             }
                         });
                     } else if !msg.body.is_empty() {
                         let job = caches.markdown_job(msg.id, &msg.body, 14.5);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label((*job).clone());
+                            ui.label(WidgetText::LayoutJob(Arc::clone(&job)));
                             if msg.edited_at_ms.is_some() {
                                 ui.label(RichText::new("(edited)").size(10.5).color(TEXT_MUTED));
                             }
@@ -184,17 +196,13 @@ pub fn render_message_row(
                     if let Some(ref att) = msg.attachment {
                         let hash = att.meta.hash;
                         if att.meta.mime.starts_with("image/") {
-                            if let Some(tex) = caches.images.get(&hash) {
+                            if let Some(tex) = caches.get_image(&hash) {
                                 let sz = tex.resolution_vec2();
                                 let scale = (320.0 / sz.x.max(1.0)).min(1.0);
                                 ui.add_space(4.0);
                                 ui.image((tex.id(), sz * scale));
-                            } else if let std::collections::hash_map::Entry::Vacant(e) =
-                                sess.requested_attachments.entry(hash)
-                            {
-                                e.insert(true);
-                                sess.conn
-                                    .send(ControlClientFrame::DownloadAttachment { hash });
+                            } else {
+                                actions.download_hashes.push(hash);
                             }
                         }
                         ui.add_space(2.0);
@@ -217,19 +225,11 @@ pub fn render_message_row(
                                             .color(TEXT_MUTED),
                                     );
                                     if ui.small_button("Save").clicked() {
-                                        if let Some((fname, data)) = sess.file_downloads.get(&hash)
-                                        {
-                                            if let Some(path) = rfd::FileDialog::new()
-                                                .set_file_name(fname)
-                                                .save_file()
-                                            {
-                                                let _ = std::fs::write(path, data);
-                                            }
+                                        if let Some((fname, data)) = file_downloads.get(&hash) {
+                                            actions.save_file_now =
+                                                Some((fname.clone(), data.clone()));
                                         } else {
-                                            sess.pending_save_dialog_hash = Some(hash);
-                                            sess.conn.send(
-                                                ControlClientFrame::DownloadAttachment { hash },
-                                            );
+                                            actions.request_save_download = Some(hash);
                                         }
                                     }
                                 });
@@ -240,7 +240,7 @@ pub fn render_message_row(
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             for rc in &msg.reactions {
-                                let active = rc.users.contains(&sess.me.id);
+                                let active = rc.users.contains(&me.id);
                                 let resp = ui.add(
                                     Button::new(
                                         RichText::new(format!(
@@ -259,7 +259,7 @@ pub fn render_message_row(
                                     }),
                                 );
                                 if resp.clicked() {
-                                    sess.conn.send(ControlClientFrame::ToggleReaction {
+                                    actions.frames.push(ControlClientFrame::ToggleReaction {
                                         channel_id: ch_id,
                                         message_id: msg.id,
                                         kind: rc.kind,
@@ -271,14 +271,11 @@ pub fn render_message_row(
                 });
             });
 
-            row_hovered
+            (row_hovered, bar_rect_est)
         });
 
-    if row_resp.inner {
-        let bar_pos = Pos2::new(
-            (row_resp.response.rect.right() - 186.0).max(row_resp.response.rect.left() + 40.0),
-            row_resp.response.rect.top() - 8.0,
-        );
+    if row_resp.inner.0 {
+        let bar_pos = row_resp.inner.1.min;
         egui::Area::new(ui.scope_id().with(("hover_bar", msg.id)))
             .order(egui::Order::Foreground)
             .fixed_pos(bar_pos)
@@ -291,16 +288,23 @@ pub fn render_message_row(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            if ui
-                                .small_button("Quack")
-                                .on_hover_text("Toggle Quack Reaction")
-                                .clicked()
-                            {
-                                sess.conn.send(ControlClientFrame::ToggleReaction {
-                                    channel_id: ch_id,
-                                    message_id: msg.id,
-                                    kind: ReactionKind::Kwek,
-                                });
+                            for (short_label, kind) in [
+                                ("Qk", ReactionKind::Kwek),
+                                ("Haha", ReactionKind::Ngakak),
+                                ("Zzz", ReactionKind::Turu),
+                                ("Fire", ReactionKind::Api),
+                            ] {
+                                if ui
+                                    .small_button(short_label)
+                                    .on_hover_text(kind.badge())
+                                    .clicked()
+                                {
+                                    actions.frames.push(ControlClientFrame::ToggleReaction {
+                                        channel_id: ch_id,
+                                        message_id: msg.id,
+                                        kind,
+                                    });
+                                }
                             }
                             if icon_button(
                                 ui,
@@ -313,7 +317,7 @@ pub fn render_message_row(
                             )
                             .clicked()
                             {
-                                sess.reply_to = Some(msg.id);
+                                actions.reply_to = Some(msg.id);
                             }
                             if icon_button(
                                 ui,
@@ -330,12 +334,12 @@ pub fn render_message_row(
                             )
                             .clicked()
                             {
-                                sess.conn.send(ControlClientFrame::TogglePinMessage {
+                                actions.frames.push(ControlClientFrame::TogglePinMessage {
                                     channel_id: ch_id,
                                     message_id: msg.id,
                                 });
                             }
-                            if msg.sender_id == sess.me.id
+                            if msg.sender_id == me.id
                                 && msg.locked_notice.is_none()
                                 && icon_button(
                                     ui,
@@ -348,10 +352,10 @@ pub fn render_message_row(
                                 )
                                 .clicked()
                             {
-                                sess.editing_message = Some((ch_id, msg.id));
-                                sess.editing_draft = msg.body.clone();
+                                *editing_message = Some((ch_id, msg.id));
+                                *editing_draft = msg.body.clone();
                             }
-                            if (msg.sender_id == sess.me.id || sess.me.role.can_moderate_messages())
+                            if (msg.sender_id == me.id || me.role.can_moderate_messages())
                                 && msg.sender_id != 0
                                 && icon_button(
                                     ui,
@@ -364,7 +368,7 @@ pub fn render_message_row(
                                 )
                                 .clicked()
                             {
-                                sess.conn.send(ControlClientFrame::DeleteMessage {
+                                actions.frames.push(ControlClientFrame::DeleteMessage {
                                     channel_id: ch_id,
                                     message_id: msg.id,
                                 });
@@ -375,9 +379,82 @@ pub fn render_message_row(
     }
 }
 
-fn format_hhmm(unix_ms: u64) -> String {
-    let secs = (unix_ms / 1000) % 86_400;
-    let hours = secs / 3_600;
-    let mins = (secs % 3_600) / 60;
-    format!("{hours:02}:{mins:02} UTC")
+#[repr(C)]
+struct NativeTm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    #[cfg(unix)]
+    _tm_gmtoff: isize,
+    #[cfg(unix)]
+    _tm_zone: usize,
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn _localtime64_s(tm: *mut NativeTm, time: *const i64) -> i32;
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn localtime_r(time: *const i64, tm: *mut NativeTm) -> *mut NativeTm;
+}
+
+fn local_calendar(unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
+    let secs = (unix_ms / 1000) as i64;
+    let mut tm = NativeTm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        #[cfg(unix)]
+        _tm_gmtoff: 0,
+        #[cfg(unix)]
+        _tm_zone: 0,
+    };
+    #[cfg(windows)]
+    // SAFETY: Standard MSVC CRT call filling stack-allocated `NativeTm`.
+    let ok = unsafe { _localtime64_s(&mut tm, &secs) == 0 };
+    #[cfg(unix)]
+    // SAFETY: Standard POSIX `localtime_r` call filling stack-allocated `NativeTm`.
+    let ok = unsafe { !localtime_r(&secs, &mut tm).is_null() };
+    #[cfg(not(any(windows, unix)))]
+    let ok = false;
+
+    ok.then_some((
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+    ))
+}
+
+fn format_local_hhmm(unix_ms: u64) -> String {
+    if let Some((_, _, _, h, m)) = local_calendar(unix_ms) {
+        format!("{h:02}:{m:02}")
+    } else {
+        let secs = (unix_ms / 1000) % 86_400;
+        format!("{:02}:{:02} UTC", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
+fn format_local_timestamp(unix_ms: u64) -> String {
+    if let Some((y, mo, d, h, m)) = local_calendar(unix_ms) {
+        format!("{d:02}/{mo:02}/{y:04} {h:02}:{m:02}")
+    } else {
+        let secs = (unix_ms / 1000) % 86_400;
+        format!("{:02}:{:02} UTC", secs / 3_600, (secs % 3_600) / 60)
+    }
 }

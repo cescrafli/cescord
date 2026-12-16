@@ -5,14 +5,16 @@ pub mod state;
 pub mod voice_ctrl;
 
 pub use chat_ctrl::{
-    save_edited_message, send_active_message, switch_text_or_dm_channel, upload_file_for_session,
+    save_edited_message, seal_and_send_upload_op, send_active_message, switch_text_or_dm_channel,
+    upload_file_for_session,
 };
 pub use e2ee_ctrl::{
-    accept_peer_tofu_conflict, current_epoch_key, ensure_channel_epoch, peer_safety_number,
-    verify_peer_safety_number,
+    accept_peer_tofu_conflict, ensure_channel_epoch, peer_safety_number, verify_peer_safety_number,
 };
 pub use state::{
-    ActiveSession, AppController, AuthTab, DecodedImageReady, DecryptedChatMessage,
-    QueuedE2eeWrite, SessionMode, SettingsTab, TofuConflict, ViewMode,
+    ActiveSession, AppController, AuthTab, BgOpResult, DecodedImageReady, DecryptedChatMessage,
+    QueuedE2eeWrite, SessionMode, SettingsTab, TofuConflict, UiViewState, ViewMode,
 };
-pub use voice_ctrl::join_voice_channel;
+pub use voice_ctrl::{
+    apply_voice_devices, join_voice_channel, leave_voice_channel, set_mic_test_enabled,
+};

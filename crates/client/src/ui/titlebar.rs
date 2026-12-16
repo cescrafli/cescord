@@ -119,7 +119,7 @@ pub fn render_dark_titlebar(ui: &mut egui::Ui, pqc_connected: bool) {
 }
 
 fn handle_borderless_resize(ctx: &egui::Context) {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) || ctx.dragged_id().is_some() {
         return;
     }
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
@@ -127,8 +127,9 @@ fn handle_borderless_resize(ctx: &egui::Context) {
     };
     let rect = ctx.content_rect();
     let edge = 5.0;
+    // Keep right edge strip narrower (2.5 px) so it never collides with 6 px scrollbars.
     let left = (pos.x - rect.left()).abs() <= edge;
-    let right = (rect.right() - pos.x).abs() <= edge;
+    let right = (rect.right() - pos.x).abs() <= 2.5;
     let top = (pos.y - rect.top()).abs() <= edge;
     let bottom = (rect.bottom() - pos.y).abs() <= edge;
 

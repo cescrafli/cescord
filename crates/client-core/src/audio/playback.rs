@@ -23,7 +23,10 @@ pub fn open_playback_stream(
     let fmt = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
 
-    let err_fn = |_| {};
+    let err_flag = Arc::clone(&shared);
+    let err_fn = move |_err| {
+        err_flag.playback_error.store(true, Ordering::Release);
+    };
     let stream = match fmt {
         SampleFormat::F32 => {
             let sh = Arc::clone(&shared);
@@ -74,6 +77,24 @@ pub fn open_playback_stream(
                 None,
             )
         }
+        SampleFormat::I32 => {
+            let sh = Arc::clone(&shared);
+            device.build_output_stream(
+                config,
+                move |data: &mut [i32], _| {
+                    for frame in data.chunks_mut(out_channels) {
+                        let v = (mix_one_sample(&sh) as f64 * 2_147_483_647.0)
+                            .clamp(-2_147_483_648.0, 2_147_483_647.0)
+                            as i32;
+                        for ch in frame {
+                            *ch = v;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         other => {
             return Err(format!("Format speaker {other:?} belum didukung"));
         }
@@ -86,7 +107,7 @@ pub fn open_playback_stream(
     Ok((stream, out_rate))
 }
 
-/// Strictly allocation-free and lock-free single-frame mixer running inside OS audio callback.
+/// Strictly allocation-free and lock-free single-frame soft-limited mixer inside OS audio callback.
 #[inline]
 fn mix_one_sample(shared: &SharedAudioState) -> f32 {
     let mut acc = 0.0f32;
@@ -110,5 +131,5 @@ fn mix_one_sample(shared: &SharedAudioState) -> f32 {
     {
         acc += s;
     }
-    acc.clamp(-0.95, 0.95)
+    acc.tanh()
 }

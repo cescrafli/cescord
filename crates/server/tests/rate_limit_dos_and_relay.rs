@@ -1,15 +1,15 @@
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
-use cescord_crypto::e2ee_voice::UdpVoiceCipher;
+use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
 use cescord_crypto::identity::HybridUserIdentity;
 use cescord_crypto::transport::{
     EncryptedTcpReader, EncryptedTcpWriter, client_begin_handshake, client_finish_handshake,
-    read_preauth_frame, write_preauth_frame,
+    read_server_hello, write_preauth_frame,
 };
 use cescord_proto::codec::{decode_voice_wire, encode_bounded};
 use cescord_proto::{
     ClientHello, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
-    MAX_UDP_PACKET_LEN, ServerHello, UdpVoiceWire, VoiceE2eePacket,
+    MAX_UDP_PACKET_LEN, Role, UdpVoiceWire, VoiceE2eePacket,
 };
 use cescord_server::rate_limit::HandshakeRateLimiter;
 use cescord_server::{SecurityEventKind, ServerConfig, start_server};
@@ -47,11 +47,13 @@ async fn connect_and_register(
     addr: SocketAddr,
     username: &str,
 ) -> (
+    HybridUserIdentity,
     EncryptedTcpWriter<tokio::net::tcp::OwnedWriteHalf>,
     EncryptedTcpReader<tokio::net::tcp::OwnedReadHalf>,
     u64,
     u16,
-    UdpVoiceCipher,
+    UdpVoiceSender,
+    UdpVoiceReceiver,
     cescord_proto::UserProfile,
 ) {
     let id = HybridUserIdentity::generate().unwrap();
@@ -59,7 +61,7 @@ async fn connect_and_register(
     let (mut r, mut w) = stream.into_split();
     let (hs_state, hello): (_, ClientHello) = client_begin_handshake().unwrap();
     write_preauth_frame(&mut w, &hello).await.unwrap();
-    let server_hello: ServerHello = read_preauth_frame(&mut r).await.unwrap();
+    let server_hello = read_server_hello(&mut r).await.unwrap();
     let keys = client_finish_handshake(hs_state, &server_hello, None).unwrap();
 
     let mut tx = EncryptedTcpWriter::new(
@@ -97,15 +99,56 @@ async fn connect_and_register(
             udp_port,
             ..
         } => (
+            id,
             tx,
             rx,
             udp_session_id,
             udp_port,
-            UdpVoiceCipher::new(keys.udp_voice_cipher),
+            UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S),
+            UdpVoiceReceiver::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C),
             user,
         ),
         other => panic!("expected AuthOk, got {other:?}"),
     }
+}
+
+async fn try_password_login(
+    addr: SocketAddr,
+    id: &HybridUserIdentity,
+    username: &str,
+) -> ControlServerFrame {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut r, mut w) = stream.into_split();
+    let (hs_state, hello) = client_begin_handshake().unwrap();
+    write_preauth_frame(&mut w, &hello).await.unwrap();
+    let server_hello = read_server_hello(&mut r).await.unwrap();
+    let keys = client_finish_handshake(hs_state, &server_hello, None).unwrap();
+
+    let mut tx = EncryptedTcpWriter::new(
+        w,
+        keys.c2s_tcp_cipher,
+        keys.rekey_chain_key.clone(),
+        "c2s",
+        MAX_AUTH_FRAME_LEN,
+    );
+    let mut rx = EncryptedTcpReader::new(
+        r,
+        keys.s2c_tcp_cipher,
+        keys.rekey_chain_key.clone(),
+        "s2c",
+        MAX_SERVER_FRAME_LEN,
+    );
+
+    let ctx = format!("login:{username}");
+    let proof = sign_auth_proof(id, &keys.transcript_hash, &ctx);
+    tx.send(&ControlClientFrame::Login {
+        username: username.into(),
+        password: "PasswordKuat!9".into(),
+        auth_proof: proof,
+    })
+    .await
+    .unwrap();
+    rx.recv::<ControlServerFrame>().await.unwrap()
 }
 
 #[tokio::test]
@@ -129,7 +172,7 @@ async fn rate_limiter_bounds_ip_table_and_blocks_flood() {
 }
 
 #[tokio::test]
-async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
+async fn max_connections_acl_isolation_and_udp_directional_relay() {
     let dir = TempDir::new("srv_live");
     let mut cfg = ServerConfig::local_default(
         "127.0.0.1:0".parse().unwrap(),
@@ -141,23 +184,20 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
     let mut handle = start_server(cfg).await.unwrap();
     let tcp_addr = handle.tcp_addr;
 
-    // 1. Connect Alice, Bob, and Carol (reaches max_connections = 3).
-    let (mut tx_a, mut rx_a, udp_sess_a, udp_port, mut cipher_a, _alice) =
+    // 1. Connect Alice, Bob, and Carol (reaches max_connections = 3 via pre-auth Semaphore).
+    let (_id_a, mut tx_a, mut rx_a, udp_sess_a, udp_port, mut udp_tx_a, mut udp_rx_a, _alice) =
         connect_and_register(tcp_addr, "alice_net").await;
-    let (mut tx_b, mut rx_b, udp_sess_b, _, mut cipher_b, bob) =
+    let (_id_b, mut tx_b, mut rx_b, udp_sess_b, _, mut udp_tx_b, mut udp_rx_b, bob) =
         connect_and_register(tcp_addr, "bob_net").await;
-    let (mut tx_c, mut rx_c, _, _, _, _) = connect_and_register(tcp_addr, "carol_net").await;
+    let (_id_c, mut tx_c, mut rx_c, _, _, _, _, _) =
+        connect_and_register(tcp_addr, "carol_net").await;
 
-    // 4th connection exceeds max_connections = 3 -> rejected & audited.
+    // 4th connection exceeds max_connections = 3 -> rejected immediately at pre-auth & audited.
     let fourth = TcpStream::connect(tcp_addr).await.unwrap();
     let (mut f_read, mut f_write) = fourth.into_split();
     let (_st4, h4) = client_begin_handshake().unwrap();
     let _ = write_preauth_frame(&mut f_write, &h4).await;
-    let res4 = tokio::time::timeout(
-        Duration::from_secs(2),
-        read_preauth_frame::<_, ServerHello>(&mut f_read),
-    )
-    .await;
+    let res4 = tokio::time::timeout(Duration::from_secs(2), read_server_hello(&mut f_read)).await;
     assert!(
         res4.is_err() || res4.unwrap().is_err(),
         "4th connection above max_connections must be rejected"
@@ -232,12 +272,9 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
             _ => continue,
         }
     };
-    assert!(
-        !carol_denied.is_empty(),
-        "Carol must receive permission error"
-    );
+    assert!(!carol_denied.is_empty());
 
-    // 3. UDP Voice Relay: both join channel 5, attacker sends corrupted spoof packet, Bob still gets Alice's real packet.
+    // 3. UDP Voice Relay + Directional C2S/S2C Anti-Reflection:
     tx_a.send(&ControlClientFrame::JoinVoice { channel_id: 5 })
         .await
         .unwrap();
@@ -251,13 +288,19 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
     let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sock_attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-    // Register real UDP endpoints for Alice and Bob via AEAD KeepAlive.
     let ka_a = encode_bounded(
         &UdpVoiceWire::KeepAlive { channel_id: 5 },
         MAX_UDP_PACKET_LEN,
     )
     .unwrap();
-    let sealed_ka_a = cipher_a.seal_packet(udp_sess_a, &ka_a).unwrap();
+    let sealed_ka_a = udp_tx_a.seal_packet(udp_sess_a, &ka_a).unwrap();
+
+    // Reflecting Alice's C2S packet directly back to Alice's S2C receiver MUST fail AEAD!
+    assert!(
+        udp_rx_a.open_packet(udp_sess_a, &sealed_ka_a).is_err(),
+        "C2S packet reflected back to client S2C receiver must be rejected"
+    );
+
     sock_a.send_to(&sealed_ka_a, relay_addr).await.unwrap();
 
     let ka_b = encode_bounded(
@@ -267,14 +310,13 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
     .unwrap();
     sock_b
         .send_to(
-            &cipher_b.seal_packet(udp_sess_b, &ka_b).unwrap(),
+            &udp_tx_b.seal_packet(udp_sess_b, &ka_b).unwrap(),
             relay_addr,
         )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Attacker tries to hijack Alice's `udp_sess_a` with a tampered AEAD packet -> server rejects before peer_addr update.
     let mut forged_pkt = sealed_ka_a.clone();
     let last_idx = forged_pkt.len() - 1;
     forged_pkt[last_idx] ^= 0xFF;
@@ -283,12 +325,12 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
         .await
         .unwrap();
 
-    // Alice sends E2eeFrame with forged `sender_id: 999` and `channel_id: 999`; relay must overwrite to Alice & ch 5.
     let voice_wire = encode_bounded(
         &UdpVoiceWire::E2eeFrame(VoiceE2eePacket {
             channel_id: 999,
             sender_id: 999,
             epoch: 1,
+            sender_instance_id: 0x1234,
             seq: 7,
             ciphertext: vec![1, 2, 3, 4],
         }),
@@ -297,7 +339,7 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
     .unwrap();
     sock_a
         .send_to(
-            &cipher_a.seal_packet(udp_sess_a, &voice_wire).unwrap(),
+            &udp_tx_a.seal_packet(udp_sess_a, &voice_wire).unwrap(),
             relay_addr,
         )
         .await
@@ -308,19 +350,115 @@ async fn max_connections_acl_isolation_and_udp_anti_spoofing_relay() {
         .await
         .expect("Bob must receive forwarded E2EE voice packet")
         .unwrap();
-    let plain = cipher_b.open_packet(udp_sess_b, &recv_buf[..n]).unwrap();
+    let plain = udp_rx_b.open_packet(udp_sess_b, &recv_buf[..n]).unwrap();
     match decode_voice_wire(&plain).unwrap() {
         UdpVoiceWire::E2eeFrame(pkt) => {
-            assert_eq!(pkt.channel_id, 5, "relay must stamp verified voice_channel");
-            assert_eq!(
-                pkt.sender_id, 1,
-                "relay must stamp authenticated Alice user_id"
-            );
+            assert_eq!(pkt.channel_id, 5);
+            assert_eq!(pkt.sender_id, 1);
+            assert_eq!(pkt.sender_instance_id, 0x1234);
             assert_eq!(pkt.seq, 7);
         }
         other => panic!("unexpected UDP wire: {other:?}"),
     }
 
     let _ = (&mut rx_b, &tx_c);
-    handle.shutdown();
+    handle.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
+    let dir = TempDir::new("srv_ban_v6");
+    let v6_addr: SocketAddr = "[::1]:0".parse().unwrap();
+    let cfg = ServerConfig::local_default(v6_addr, v6_addr, dir.0.clone(), "IPv6Srv".into());
+    let mut handle = match start_server(cfg).await {
+        Ok(h) => h,
+        Err(_) => {
+            // Fallback to IPv4 if runner has IPv6 loopback disabled, while SocketAddr::new(ip, 0) never panics.
+            let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            start_server(ServerConfig::local_default(
+                v4,
+                v4,
+                dir.0.clone(),
+                "IPv4Fallback".into(),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let addr = handle.tcp_addr;
+
+    let (_id_owner, mut tx_owner, mut rx_owner, _, _, _, _, owner) =
+        connect_and_register(addr, "owner_duck").await;
+    let (_id_mod, mut tx_mod, mut rx_mod, _, _, _, _, mod_user) =
+        connect_and_register(addr, "hansip_duck").await;
+    let (id_bad, _tx_bad, mut rx_bad, _, _, _, _, bad_user) =
+        connect_and_register(addr, "bandel_duck").await;
+
+    // Owner promotes `hansip_duck` to Role::Hansip.
+    tx_owner
+        .send(&ControlClientFrame::SetUserRole {
+            user_id: mod_user.id,
+            role: Role::Hansip,
+        })
+        .await
+        .unwrap();
+    loop {
+        if let ControlServerFrame::PresenceDelta { user } = rx_owner.recv().await.unwrap()
+            && user.id == mod_user.id
+            && user.role == Role::Hansip
+        {
+            break;
+        }
+    }
+
+    // Hansip attempts to kick KetuaTongkrongan -> MUST fail with ActionError!
+    tx_mod
+        .send(&ControlClientFrame::KickUser {
+            user_id: owner.id,
+            reason: "mutiny".into(),
+        })
+        .await
+        .unwrap();
+    loop {
+        if let ControlServerFrame::ActionError(err) = rx_mod.recv().await.unwrap() {
+            assert!(err.contains("jabatan"));
+            break;
+        }
+    }
+
+    // Hansip kicks & bans Warga `bandel_duck` -> victim receives Kicked and cannot password-login again!
+    tx_mod
+        .send(&ControlClientFrame::KickUser {
+            user_id: bad_user.id,
+            reason: "rusuh".into(),
+        })
+        .await
+        .unwrap();
+    loop {
+        match rx_bad.recv::<ControlServerFrame>().await {
+            Ok(ControlServerFrame::Kicked(_)) | Err(_) => break,
+            _ => continue,
+        }
+    }
+
+    match try_password_login(addr, &id_bad, "bandel_duck").await {
+        ControlServerFrame::AuthError(msg) => assert!(msg.contains("diblokir")),
+        other => panic!("banned user must be denied password re-login, got {other:?}"),
+    }
+
+    // Hansip unbans `bandel_duck` -> password login succeeds again!
+    tx_mod
+        .send(&ControlClientFrame::UnbanUser {
+            user_id: bad_user.id,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    match try_password_login(addr, &id_bad, "bandel_duck").await {
+        ControlServerFrame::AuthOk { user, .. } => assert_eq!(user.id, bad_user.id),
+        other => panic!("unbanned user must succeed login, got {other:?}"),
+    }
+
+    handle.shutdown_graceful().await;
 }

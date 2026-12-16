@@ -1,12 +1,17 @@
 use crate::auth::random_bytes;
 use crate::group_keys::{ChannelEpochKey, ReplayWindow};
-use cescord_proto::{ChannelId, EncryptedChatPayload, EpochId, PlainChatContent, UserId};
+use cescord_proto::codec::{decode_bounded, encode_bounded};
+use cescord_proto::{
+    ChannelId, EncryptedChatPayload, EpochId, MAX_CIPHERTEXT_MSG_LEN, MAX_PLAINTEXT_BODY_LEN,
+    PlainChatContent, UserId,
+};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
+use zeroize::Zeroizing;
 
-const DOMAIN_GROUP_TEXT_KEY: &str = "CesCord-v3-GroupTextSenderKey";
+const DOMAIN_GROUP_TEXT_KEY: &str = "CesCord-v5-GroupTextSenderKey";
 
 fn text_nonce(epoch: EpochId, seq: u64) -> Nonce {
     let mut b = [0u8; 12];
@@ -15,28 +20,48 @@ fn text_nonce(epoch: EpochId, seq: u64) -> Nonce {
     Nonce::from(b)
 }
 
-fn text_aad(channel_id: ChannelId, epoch: EpochId, sender_id: UserId, seq: u64) -> [u8; 40] {
-    let mut aad = [0u8; 40];
-    aad[..8].copy_from_slice(b"CCORDT3!");
+fn text_aad(
+    channel_id: ChannelId,
+    epoch: EpochId,
+    sender_id: UserId,
+    sender_instance_id: u64,
+    seq: u64,
+) -> [u8; 48] {
+    let mut aad = [0u8; 48];
+    aad[..8].copy_from_slice(b"CCORDT5!");
     aad[8..16].copy_from_slice(&channel_id.to_le_bytes());
     aad[16..24].copy_from_slice(&epoch.to_le_bytes());
     aad[24..32].copy_from_slice(&sender_id.to_le_bytes());
-    aad[32..40].copy_from_slice(&seq.to_le_bytes());
+    aad[32..40].copy_from_slice(&sender_instance_id.to_le_bytes());
+    aad[40..48].copy_from_slice(&seq.to_le_bytes());
     aad
 }
 
-/// End-to-End encrypts a plaintext chat content under `(channel_id, epoch, sender_id, seq)`.
+/// End-to-End encrypts plaintext chat content under `(channel_id, epoch, sender_id, sender_instance_id, seq)`.
 pub fn seal_chat_payload(
     epoch_key: &ChannelEpochKey,
     sender_id: UserId,
+    sender_instance_id: u64,
     sender_seq: u64,
     content: &PlainChatContent,
 ) -> Result<EncryptedChatPayload, String> {
-    let sender_key = epoch_key.derive_sender_key(DOMAIN_GROUP_TEXT_KEY, sender_id);
+    if content.body.chars().count() > MAX_PLAINTEXT_BODY_LEN {
+        return Err(format!(
+            "Panjang pesan teks melebihi batas {MAX_PLAINTEXT_BODY_LEN} karakter."
+        ));
+    }
+    let sender_key =
+        epoch_key.derive_sender_key(DOMAIN_GROUP_TEXT_KEY, sender_id, sender_instance_id);
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
-    let plain = postcard::to_allocvec(content).map_err(|e| format!("Serialize E2EE msg: {e}"))?;
+    let plain = Zeroizing::new(encode_bounded(content, MAX_CIPHERTEXT_MSG_LEN - 32)?);
     let nonce = text_nonce(epoch_key.epoch, sender_seq);
-    let aad = text_aad(epoch_key.channel_id, epoch_key.epoch, sender_id, sender_seq);
+    let aad = text_aad(
+        epoch_key.channel_id,
+        epoch_key.epoch,
+        sender_id,
+        sender_instance_id,
+        sender_seq,
+    );
     let ciphertext = cipher
         .encrypt(
             &nonce,
@@ -48,6 +73,7 @@ pub fn seal_chat_payload(
         .map_err(|_| "Enkripsi pesan E2EE ChaCha20-Poly1305 gagal.".to_string())?;
     Ok(EncryptedChatPayload {
         epoch: epoch_key.epoch,
+        sender_instance_id,
         sender_seq,
         ciphertext,
     })
@@ -62,27 +88,35 @@ pub fn open_chat_payload_stateless(
     if payload.epoch != epoch_key.epoch {
         return Err("Epoch pesan tidak cocok dengan kunci.".into());
     }
-    let sender_key = epoch_key.derive_sender_key(DOMAIN_GROUP_TEXT_KEY, sender_id);
+    let sender_key =
+        epoch_key.derive_sender_key(DOMAIN_GROUP_TEXT_KEY, sender_id, payload.sender_instance_id);
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
     let nonce = text_nonce(payload.epoch, payload.sender_seq);
     let aad = text_aad(
         epoch_key.channel_id,
         payload.epoch,
         sender_id,
+        payload.sender_instance_id,
         payload.sender_seq,
     );
-    let plain = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: &payload.ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| {
-            "Autentikasi/dekripsi pesan E2EE gagal (tampering/kunci salah).".to_string()
-        })?;
-    postcard::from_bytes(&plain).map_err(|e| format!("Decode isi pesan E2EE rusak: {e}"))
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &payload.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                "Autentikasi/dekripsi pesan E2EE gagal (tampering/kunci salah).".to_string()
+            })?,
+    );
+    let content: PlainChatContent = decode_bounded(&plain, MAX_CIPHERTEXT_MSG_LEN)?;
+    if content.body.chars().count() > MAX_PLAINTEXT_BODY_LEN {
+        return Err("Isi pesan E2EE melebihi batas karakter yang diizinkan.".into());
+    }
+    Ok(content)
 }
 
 /// Decrypts a live incoming E2EE message while strictly rejecting duplicates/replays.
@@ -116,19 +150,19 @@ pub fn encrypt_attachment_bytes(
     channel_id: ChannelId,
     sender_id: UserId,
 ) -> Result<SealedAttachment, String> {
-    let key = random_bytes::<32>()?;
-    let nonce = random_bytes::<12>()?;
+    let key = Zeroizing::new(random_bytes::<32>()?);
+    let nonce = Zeroizing::new(random_bytes::<12>()?);
     let aad = attachment_aad(channel_id, sender_id);
-    let ct = ChaCha20Poly1305::new((&key).into())
+    let ct = ChaCha20Poly1305::new((&*key).into())
         .encrypt(
-            &Nonce::from(nonce),
+            &Nonce::from(*nonce),
             Payload {
                 msg: plaintext,
                 aad: &aad,
             },
         )
         .map_err(|_| "Enkripsi lampiran E2EE gagal.".to_string())?;
-    Ok((ct, key, nonce))
+    Ok((ct, *key, *nonce))
 }
 
 /// Client-side attachment decryption verifying `(channel_id, sender_id)` binding in AEAD AAD.

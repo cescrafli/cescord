@@ -19,6 +19,7 @@ pub struct VoiceE2eePacket {
     pub channel_id: ChannelId,
     pub sender_id: UserId,
     pub epoch: EpochId,
+    pub sender_instance_id: u64,
     pub seq: u64,
     pub ciphertext: Vec<u8>,
 }

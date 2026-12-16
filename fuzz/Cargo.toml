@@ -7,13 +7,19 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+[lib]
+name = "cescord_fuzz"
+path = "src/lib.rs"
+
 [dependencies]
-libfuzzer-sys = "0.4"
 cescord-proto = { path = "../crates/proto" }
 cescord-crypto = { path = "../crates/crypto" }
 cescord-client-core = { path = "../crates/client-core" }
 chacha20poly1305 = "0.11"
-postcard = { version = "1.2", features = ["alloc"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+
+[target.'cfg(not(windows))'.dependencies]
+libfuzzer-sys = "0.4"
 
 [[bin]]
 name = "fuzz_protocol"

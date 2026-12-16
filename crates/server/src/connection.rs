@@ -1,47 +1,51 @@
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::{HandshakeRateLimiter, TokenBucket};
-use crate::rooms::{ConnectedClient, SharedState, UdpPeerState};
+use crate::rooms::{ClientEvictSignal, ConnectedClient, SharedState, UdpPeerState, role_rank};
 use crate::text_plane::{PendingUpload, handle_text_plane_frame};
 use cescord_crypto::auth::random_bytes;
-use cescord_crypto::e2ee_voice::UdpVoiceCipher;
+use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
 use cescord_crypto::transport::{
-    EncryptedTcpReader, EncryptedTcpWriter, read_preauth_frame, server_respond_handshake,
+    EncryptedTcpReader, EncryptedTcpWriter, read_client_hello, server_respond_handshake,
     write_preauth_frame,
 };
 use cescord_proto::codec::decode_client_frame;
 use cescord_proto::{
-    ChannelKind, ClientHello, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN,
-    MAX_SERVER_FRAME_LEN,
+    ChannelKind, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
+    Role,
 };
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 pub async fn run_tcp_accept_loop(
     tcp_listener: TcpListener,
     state: Arc<SharedState>,
-    mut shutdown_rx: oneshot::Receiver<()>,
-    udp_task: tokio::task::JoinHandle<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let limiter = Arc::new(HandshakeRateLimiter::new(state.limits.max_rate_limit_ips));
+    let mut client_tasks: JoinSet<()> = JoinSet::new();
     let mut next_conn_id: u64 = 1;
+
     loop {
         tokio::select! {
-            _ = &mut shutdown_rx => {
-                udp_task.abort();
-                break;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
             }
+            Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
             res = tcp_listener.accept() => {
                 let Ok((stream, peer_addr)) = res else { continue };
-                if state.active_client_count().await >= state.limits.max_connections {
+                let Ok(conn_permit) = Arc::clone(&state.connection_semaphore).try_acquire_owned() else {
                     state.audit.record(
                         SecurityEventKind::ConnectionCapReached,
                         format!("Rejected {} (cap={})", peer_addr.ip(), state.limits.max_connections),
                     );
                     continue;
-                }
+                };
                 if !limiter.check(peer_addr.ip()).await {
                     state.audit.record(
                         SecurityEventKind::HandshakeRateLimited,
@@ -52,30 +56,68 @@ pub async fn run_tcp_accept_loop(
                 let conn_id = next_conn_id;
                 next_conn_id += 1;
                 let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = handle_tcp_client(stream, conn_id, st).await;
+                let client_shutdown = shutdown_rx.clone();
+                client_tasks.spawn(async move {
+                    let _permit = conn_permit;
+                    let _ = handle_tcp_client(stream, conn_id, st, client_shutdown).await;
                 });
             }
         }
     }
+
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !client_tasks.is_empty() {
+        if tokio::time::timeout_at(drain_deadline, client_tasks.join_next())
+            .await
+            .is_err()
+        {
+            client_tasks.abort_all();
+            break;
+        }
+    }
+}
+
+async fn fail_auth_and_flush(
+    out_tx: mpsc::Sender<ControlServerFrame>,
+    writer_task: tokio::task::JoinHandle<()>,
+    msg: String,
+) -> Result<(), String> {
+    let _ = out_tx
+        .send(ControlServerFrame::AuthError(msg.clone()))
+        .await;
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    Err(msg)
 }
 
 async fn handle_tcp_client(
     stream: TcpStream,
     conn_id: u64,
     state: Arc<SharedState>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     let (mut raw_read, mut raw_write) = stream.into_split();
+    let preauth_dur = Duration::from_secs(state.limits.preauth_timeout_secs);
 
-    let client_hello: ClientHello =
-        tokio::time::timeout(Duration::from_secs(3), read_preauth_frame(&mut raw_read))
-            .await
-            .map_err(|_| "Timeout handshake Hybrid PQC.".to_string())??;
+    let client_hello = tokio::time::timeout(preauth_dur, read_client_hello(&mut raw_read))
+        .await
+        .map_err(|_| "Timeout handshake Hybrid PQC.".to_string())??;
 
-    let (server_hello, keys) = server_respond_handshake(&state.identity, &client_hello)?;
+    let st_hs = Arc::clone(&state);
+    let (server_hello, keys) = tokio::task::spawn_blocking(move || {
+        server_respond_handshake(&st_hs.identity, &client_hello)
+    })
+    .await
+    .map_err(|e| format!("Handshake worker error: {e}"))??;
+
     let transcript_hash = keys.transcript_hash;
-    write_preauth_frame(&mut raw_write, &server_hello).await?;
+    tokio::time::timeout(
+        preauth_dur,
+        write_preauth_frame(&mut raw_write, &server_hello),
+    )
+    .await
+    .map_err(|_| "Timeout tulis ServerHello.".to_string())??;
 
     let mut tcp_rx = EncryptedTcpReader::new(
         raw_read,
@@ -97,7 +139,12 @@ async fn handle_tcp_client(
         while let Some(frame) = out_rx.recv().await {
             let is_rekey = matches!(frame, ControlServerFrame::RekeyAck);
             let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
-            if tcp_tx.send(&frame).await.is_err() {
+            let write_failed =
+                match tokio::time::timeout(Duration::from_secs(10), tcp_tx.send(&frame)).await {
+                    Ok(Ok(())) => false,
+                    Ok(Err(_)) | Err(_) => true,
+                };
+            if write_failed {
                 break;
             }
             if is_rekey {
@@ -109,10 +156,23 @@ async fn handle_tcp_client(
         }
     });
 
-    let first_raw = tokio::time::timeout(Duration::from_secs(10), tcp_rx.recv_raw())
-        .await
-        .map_err(|_| "Timeout autentikasi.".to_string())??;
-    let first_frame = decode_client_frame(&first_raw)?;
+    let first_raw = match tokio::time::timeout(Duration::from_secs(12), tcp_rx.recv_raw()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            drop(out_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+            return Err(e);
+        }
+        Err(_) => {
+            drop(out_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+            return Err("Timeout autentikasi.".into());
+        }
+    };
+    let first_frame = match decode_client_frame(&first_raw) {
+        Ok(f) => f,
+        Err(err) => return fail_auth_and_flush(out_tx, writer_task, err).await,
+    };
 
     let (mut user_profile, token, new_bundle) = match first_frame {
         ControlClientFrame::Register {
@@ -150,10 +210,7 @@ async fn handle_tcp_client(
                         SecurityEventKind::AuthFailed,
                         format!("Register failed: {err}"),
                     );
-                    let _ = out_tx
-                        .send(ControlServerFrame::AuthError(err.clone()))
-                        .await;
-                    return Err(err);
+                    return fail_auth_and_flush(out_tx, writer_task, err).await;
                 }
             }
         }
@@ -186,58 +243,50 @@ async fn handle_tcp_client(
                         SecurityEventKind::AuthFailed,
                         format!("Login failed: {err}"),
                     );
-                    let _ = out_tx
-                        .send(ControlServerFrame::AuthError(err.clone()))
-                        .await;
-                    return Err(err);
+                    return fail_auth_and_flush(out_tx, writer_task, err).await;
                 }
             }
         }
         ControlClientFrame::LoginWithToken { token, auth_proof } => {
-            match state
-                .storage
-                .users()
-                .login_token_signed(&token, &transcript_hash, &auth_proof)
-            {
+            let st_clone = Arc::clone(&state);
+            let tok_copy = token;
+            let res = tokio::task::spawn_blocking(move || {
+                st_clone.storage.users().login_token_signed(
+                    &tok_copy,
+                    &transcript_hash,
+                    &auth_proof,
+                )
+            })
+            .await
+            .map_err(|e| format!("Token auth worker error: {e}"))?;
+
+            match res {
                 Ok(profile) => (profile, token, None),
                 Err(err) => {
                     state.audit.record(
                         SecurityEventKind::AuthFailed,
                         format!("Token login failed: {err}"),
                     );
-                    let _ = out_tx
-                        .send(ControlServerFrame::AuthError(err.clone()))
-                        .await;
-                    return Err(err);
+                    return fail_auth_and_flush(out_tx, writer_task, err).await;
                 }
             }
         }
         _ => {
-            let _ = out_tx
-                .send(ControlServerFrame::AuthError(
-                    "Harap login terlebih dahulu.".into(),
-                ))
+            return fail_auth_and_flush(out_tx, writer_task, "Harap login terlebih dahulu.".into())
                 .await;
-            return Err("Frame pra-login ditolak.".into());
         }
     };
 
     let udp_session_id = u64::from_le_bytes(random_bytes::<8>()?);
-    let kick_notify = Arc::new(Notify::new());
+    let evict = ClientEvictSignal::new();
+    let udp_peer = UdpPeerState::new(
+        user_profile.id,
+        UdpVoiceReceiver::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S),
+        UdpVoiceSender::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C),
+    );
     {
-        let mut peers = state.udp_peers.lock().await;
-        peers.insert(
-            udp_session_id,
-            UdpPeerState {
-                user_id: user_profile.id,
-                voice_channel: None,
-                deafened: false,
-                peer_addr: None,
-                last_seen: Instant::now(),
-                cipher: UdpVoiceCipher::new(keys.udp_voice_cipher),
-                limiter: TokenBucket::new(150.0),
-            },
-        );
+        let mut peers = state.udp_peers.write().await;
+        peers.insert(udp_session_id, Arc::clone(&udp_peer));
     }
     {
         let mut clients = state.clients.write().await;
@@ -246,15 +295,33 @@ async fn handle_tcp_client(
             ConnectedClient {
                 profile: user_profile.clone(),
                 tx: out_tx.clone(),
-                kick_notify: Arc::clone(&kick_notify),
+                evict: Arc::clone(&evict),
                 slow_strikes: AtomicU8::new(0),
             },
         );
     }
 
-    let snapshot = state
-        .storage
-        .build_snapshot_for_user(user_profile.id, state.live_user_list().await)?;
+    let live_users = state.live_user_list().await;
+    let st_snap = Arc::clone(&state);
+    let uid = user_profile.id;
+    let snapshot = match tokio::task::spawn_blocking(move || {
+        st_snap.storage.build_snapshot_for_user(uid, live_users)
+    })
+    .await
+    {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(e)) => {
+            state.clients.write().await.remove(&conn_id);
+            state.udp_peers.write().await.remove(&udp_session_id);
+            return fail_auth_and_flush(out_tx, writer_task, e).await;
+        }
+        Err(e) => {
+            state.clients.write().await.remove(&conn_id);
+            state.udp_peers.write().await.remove(&udp_session_id);
+            return fail_auth_and_flush(out_tx, writer_task, e.to_string()).await;
+        }
+    };
+
     let _ = out_tx
         .send(ControlServerFrame::AuthOk {
             user: user_profile.clone(),
@@ -270,19 +337,27 @@ async fn handle_tcp_client(
             .broadcast(ControlServerFrame::PeerBundleUpdated(bundle))
             .await;
     }
-    state.broadcast_presence().await;
+    state.broadcast_presence_delta(user_profile.id).await;
 
-    let mut bucket = TokenBucket::new(30.0);
+    let mut bucket = TokenBucket::new(40.0);
     let mut pending_upload: Option<PendingUpload> = None;
+    let idle_dur = Duration::from_secs(state.limits.idle_timeout_secs);
 
     loop {
         let raw = tokio::select! {
-            _ = kick_notify.notified() => break,
-            res = tcp_rx.recv_raw() => match res {
-                Ok(r) => r,
-                Err(_) => break,
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            _ = evict.notified() => break,
+            res = tokio::time::timeout(idle_dur, tcp_rx.recv_raw()) => match res {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) | Err(_) => break,
             }
         };
+
         let Ok(frame) = decode_client_frame(&raw) else {
             let _ = out_tx
                 .send(ControlServerFrame::ActionError(
@@ -291,6 +366,10 @@ async fn handle_tcp_client(
                 .await;
             continue;
         };
+
+        if let Some(c) = state.clients.read().await.get(&conn_id) {
+            user_profile.role = c.profile.role;
+        }
 
         let control_frame = match handle_text_plane_frame(
             frame,
@@ -306,7 +385,11 @@ async fn handle_tcp_client(
             Err(ctrl) => *ctrl,
         };
 
-        if !matches!(control_frame, ControlClientFrame::Ping(_)) && !bucket.allow(30.0, 12.0) {
+        if !matches!(control_frame, ControlClientFrame::Ping(_)) && !bucket.allow(40.0, 15.0) {
+            state.audit.record(
+                SecurityEventKind::ActionRateLimited,
+                format!("Rate limited control command UID {}", user_profile.id),
+            );
             let _ = out_tx
                 .send(ControlServerFrame::ActionError(
                     "Santai dulu, terlalu cepat mengirim perintah!".into(),
@@ -332,9 +415,16 @@ async fn handle_tcp_client(
                         .await;
                     continue;
                 }
-                match state.storage.topology().create_guild(&name, &motto) {
-                    Ok(g) => state.broadcast(ControlServerFrame::GuildCreated(g)).await,
-                    Err(e) => {
+                let st = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    st.storage.topology().create_guild(&name, &motto)
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+                match res {
+                    Ok(Ok(g)) => state.broadcast(ControlServerFrame::GuildCreated(g)).await,
+                    Ok(Err(e)) | Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                     }
                 }
@@ -354,17 +444,22 @@ async fn handle_tcp_client(
                         .await;
                     continue;
                 }
-                match state
-                    .storage
-                    .topology()
-                    .create_channel(guild_id, &category, &name, kind, &topic)
-                {
-                    Ok(ch) => {
+                let st = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    st.storage
+                        .topology()
+                        .create_channel(guild_id, &category, &name, kind, &topic)
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+                match res {
+                    Ok(Ok(ch)) => {
                         state
                             .broadcast(ControlServerFrame::ChannelCreated(ch))
-                            .await
+                            .await;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) | Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                     }
                 }
@@ -378,13 +473,28 @@ async fn handle_tcp_client(
                         .await;
                     continue;
                 }
-                match state.storage.topology().delete_channel(channel_id) {
-                    Ok(()) => {
+                let st = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    let blobs = st.storage.topology().delete_channel(channel_id)?;
+                    let _ = st.storage.blobs().delete_if_unreferenced(&blobs);
+                    Ok::<_, String>(())
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+                match res {
+                    Ok(Ok(())) => {
+                        if user_profile.voice_channel == Some(channel_id) {
+                            user_profile.voice_channel = None;
+                        }
+                        state
+                            .evict_users_from_deleted_voice_channel(channel_id)
+                            .await;
                         state
                             .broadcast(ControlServerFrame::ChannelDeleted(channel_id))
-                            .await
+                            .await;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) | Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                     }
                 }
@@ -398,41 +508,154 @@ async fn handle_tcp_client(
                         .await;
                     continue;
                 }
+                let st = Arc::clone(&state);
+                let target_opt = tokio::task::spawn_blocking(move || {
+                    st.storage.users().get_user_profile(user_id)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+
+                let Some(target) = target_opt else {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(
+                            "Pengguna target tidak ditemukan.".into(),
+                        ))
+                        .await;
+                    continue;
+                };
+                if role_rank(user_profile.role) <= role_rank(target.role) {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(
+                            "Tidak boleh mengeluarkan pengguna dengan jabatan setara atau lebih tinggi."
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
                 state
-                    .kick_user(user_id, &user_profile.display_name, &reason)
+                    .kick_and_ban_user(user_id, &user_profile.display_name, &reason)
                     .await;
             }
-            ControlClientFrame::UpdateStatus { status_line } => {
-                if let Ok(updated) = state
-                    .storage
-                    .users()
-                    .update_status(user_profile.id, &status_line)
+            ControlClientFrame::UnbanUser { user_id } => {
+                if !user_profile.role.can_moderate_messages() {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(
+                            "Hanya Moderator/Owner yang boleh membuka blokir pengguna.".into(),
+                        ))
+                        .await;
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let res =
+                    tokio::task::spawn_blocking(move || st.storage.users().unban_user(user_id))
+                        .await
+                        .map_err(|e| e.to_string());
+                match res {
+                    Ok(Ok(())) => {
+                        state.audit.record(
+                            SecurityEventKind::UserUnbanned,
+                            format!("UID {user_id} unbanned by {}", user_profile.display_name),
+                        );
+                        state.broadcast_presence_delta(user_id).await;
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    }
+                }
+            }
+            ControlClientFrame::SetUserRole { user_id, role } => {
+                if user_profile.role != Role::KetuaTongkrongan
+                    || user_id == user_profile.id
+                    || role == Role::KetuaTongkrongan
                 {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(
+                            "Hanya Ketua Tongkrongan yang dapat mengatur jabatan Hansip/Warga."
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    st.storage.users().set_user_role(user_id, role)
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+                match res {
+                    Ok(Ok(updated)) => {
+                        {
+                            let mut clients = state.clients.write().await;
+                            for c in clients.values_mut() {
+                                if c.profile.id == user_id {
+                                    c.profile.role = updated.role;
+                                }
+                            }
+                        }
+                        state.audit.record(
+                            SecurityEventKind::RoleUpdated,
+                            format!(
+                                "UID {user_id} role set to {:?} by {}",
+                                updated.role, user_profile.display_name
+                            ),
+                        );
+                        state.broadcast_presence_delta(user_id).await;
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    }
+                }
+            }
+            ControlClientFrame::UpdateStatus { status_line } => {
+                let st = Arc::clone(&state);
+                let uid = user_profile.id;
+                let updated = tokio::task::spawn_blocking(move || {
+                    st.storage.users().update_status(uid, &status_line)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+
+                if let Some(updated) = updated {
                     user_profile.status_line = updated.status_line;
                     if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
                         c.profile.status_line = user_profile.status_line.clone();
                     }
-                    state.broadcast_presence().await;
+                    state.broadcast_presence_delta(user_profile.id).await;
                 }
             }
             ControlClientFrame::SetPresenceStatus { status } => {
-                if let Ok(updated) = state
-                    .storage
-                    .users()
-                    .set_presence_status(user_profile.id, status)
-                {
+                let st = Arc::clone(&state);
+                let uid = user_profile.id;
+                let updated = tokio::task::spawn_blocking(move || {
+                    st.storage.users().set_presence_status(uid, status)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+
+                if let Some(updated) = updated {
                     user_profile.presence = updated.presence;
                     if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
                         c.profile.presence = updated.presence;
                     }
-                    state.broadcast_presence().await;
+                    state.broadcast_presence_delta(user_profile.id).await;
                 }
             }
             ControlClientFrame::JoinVoice { channel_id } => {
-                let valid = matches!(
-                    state.storage.topology().get_channel(channel_id),
-                    Ok(Some(ch)) if ch.kind == ChannelKind::WarungSuara
-                );
+                let st = Arc::clone(&state);
+                let valid = tokio::task::spawn_blocking(move || {
+                    matches!(
+                        st.storage.topology().get_channel(channel_id),
+                        Ok(Some(ch)) if ch.kind == ChannelKind::WarungSuara
+                    )
+                })
+                .await
+                .unwrap_or(false);
+
                 if !valid {
                     let _ = out_tx
                         .send(ControlServerFrame::ActionError(
@@ -445,20 +668,16 @@ async fn handle_tcp_client(
                 if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
                     c.profile.voice_channel = Some(channel_id);
                 }
-                if let Some(p) = state.udp_peers.lock().await.get_mut(&udp_session_id) {
-                    p.voice_channel = Some(channel_id);
-                }
-                state.broadcast_presence().await;
+                udp_peer.set_voice_channel(Some(channel_id));
+                state.broadcast_presence_delta(user_profile.id).await;
             }
             ControlClientFrame::LeaveVoice => {
                 user_profile.voice_channel = None;
                 if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
                     c.profile.voice_channel = None;
                 }
-                if let Some(p) = state.udp_peers.lock().await.get_mut(&udp_session_id) {
-                    p.voice_channel = None;
-                }
-                state.broadcast_presence().await;
+                udp_peer.set_voice_channel(None);
+                state.broadcast_presence_delta(user_profile.id).await;
             }
             ControlClientFrame::SetVoiceFlags { muted, deafened } => {
                 user_profile.muted = muted;
@@ -467,10 +686,8 @@ async fn handle_tcp_client(
                     c.profile.muted = muted;
                     c.profile.deafened = deafened;
                 }
-                if let Some(p) = state.udp_peers.lock().await.get_mut(&udp_session_id) {
-                    p.deafened = deafened;
-                }
-                state.broadcast_presence().await;
+                udp_peer.deafened.store(deafened, Ordering::Relaxed);
+                state.broadcast_presence_delta(user_profile.id).await;
             }
             ControlClientFrame::Register { .. }
             | ControlClientFrame::Login { .. }
@@ -486,8 +703,9 @@ async fn handle_tcp_client(
     }
 
     state.clients.write().await.remove(&conn_id);
-    state.udp_peers.lock().await.remove(&udp_session_id);
-    state.broadcast_presence().await;
-    let _ = writer_task.await;
+    state.udp_peers.write().await.remove(&udp_session_id);
+    state.broadcast_presence_delta(user_profile.id).await;
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
     Ok(())
 }

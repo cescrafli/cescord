@@ -1,4 +1,4 @@
-use crate::ui::theme::{ACCENT_BLURPLE, TEXT_MUTED, TEXT_NORMAL, TEXT_PRIMARY};
+use crate::ui::theme::{ACCENT_BLURPLE, BOLD_FONT_FAMILY, TEXT_MUTED, TEXT_NORMAL, TEXT_PRIMARY};
 use cescord_client_core::markdown_parser::{MdSpanKind, parse_markdown_spans};
 use egui::{Color32, FontFamily, FontId, TextFormat, text::LayoutJob};
 
@@ -13,8 +13,8 @@ pub fn build_markdown_layout(input: &str, base_size: f32) -> LayoutJob {
                 ..Default::default()
             },
             MdSpanKind::Bold => TextFormat {
-                font_id: FontId::new(base_size + 0.2, FontFamily::Proportional),
-                color: TEXT_PRIMARY,
+                font_id: FontId::new(base_size, FontFamily::Name(BOLD_FONT_FAMILY.into())),
+                color: Color32::WHITE,
                 ..Default::default()
             },
             MdSpanKind::Italic => TextFormat {
@@ -41,6 +41,9 @@ pub fn build_markdown_layout(input: &str, base_size: f32) -> LayoutJob {
                 ..Default::default()
             },
         };
+        if !matches!(span.kind, MdSpanKind::Newline) && span.kind != MdSpanKind::Plain {
+            let _ = TEXT_PRIMARY;
+        }
         job.append(&span.text, 0.0, fmt);
     }
     job

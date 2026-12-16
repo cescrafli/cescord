@@ -31,7 +31,7 @@ pub(crate) fn render_channel_sidebar(sess: &mut ActiveSession, ui: &mut egui::Ui
                             .fill(Color32::from_rgb(30, 31, 34)),
                         );
                         if resp.clicked() {
-                            sess.show_quick_switcher = true;
+                            sess.ui.show_quick_switcher = true;
                         }
                     }
                     ViewMode::Guild(guild_id) => {
@@ -39,14 +39,17 @@ pub(crate) fn render_channel_sidebar(sess: &mut ActiveSession, ui: &mut egui::Ui
                             .guilds
                             .iter()
                             .find(|g| g.id == guild_id)
-                            .map(|g| g.name.clone())
-                            .unwrap_or_else(|| sess.server_name.clone());
+                            .map(|g| g.name.as_str())
+                            .unwrap_or(sess.server_name.as_str());
                         ui.horizontal_centered(|ui| {
-                            ui.label(
-                                RichText::new(&guild_name)
-                                    .strong()
-                                    .size(15.0)
-                                    .color(TEXT_PRIMARY),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(guild_name)
+                                        .strong()
+                                        .size(15.0)
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if sess.me.role.can_manage_channels()
@@ -55,7 +58,7 @@ pub(crate) fn render_channel_sidebar(sess: &mut ActiveSession, ui: &mut egui::Ui
                                         .on_hover_text("Create Channel")
                                         .clicked()
                                 {
-                                    sess.show_create_channel = true;
+                                    sess.ui.show_create_channel = true;
                                 }
                             });
                         });

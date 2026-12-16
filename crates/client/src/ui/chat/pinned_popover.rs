@@ -2,10 +2,11 @@ use crate::ui::cache::UiCaches;
 use crate::ui::theme::{ACCENT_DUCK_GOLD, BG_FLOATING, BG_SECONDARY, TEXT_MUTED};
 use cescord_client_core::core::state::ActiveSession;
 use cescord_proto::ControlClientFrame;
-use egui::{Align, Frame, Layout, RichText, ScrollArea};
+use egui::{Align, Frame, Layout, RichText, ScrollArea, WidgetText};
+use std::sync::Arc;
 
 pub fn render_pinned_popover(sess: &mut ActiveSession, caches: &mut UiCaches, ui: &mut egui::Ui) {
-    let mut open = sess.show_pinned_popover;
+    let mut open = sess.ui.show_pinned_popover;
     let ch_id = sess.selected_channel;
     let pinned: Vec<_> = sess
         .messages
@@ -52,12 +53,12 @@ pub fn render_pinned_popover(sess: &mut ActiveSession, caches: &mut UiCaches, ui
                                     });
                                 });
                                 let job = caches.markdown_job(pm.id, &pm.body, 13.0);
-                                ui.label((*job).clone());
+                                ui.label(WidgetText::LayoutJob(Arc::clone(&job)));
                             });
                         ui.add_space(6.0);
                     }
                 });
             }
         });
-    sess.show_pinned_popover = open;
+    sess.ui.show_pinned_popover = open;
 }

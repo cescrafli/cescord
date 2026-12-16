@@ -1,19 +1,24 @@
 use crate::audio::VoiceEngine;
-use crate::net::{AuthRequest, ClientConnection, ClientEvent, LocalServerProcess};
+use crate::net::{
+    AuthRequest, ClientConnection, ClientEvent, EncryptedUploadTicket, LocalServerProcess,
+};
+use crate::store::TofuTrustStore;
 use cescord_crypto::group_keys::ChannelKeyring;
 use cescord_crypto::identity::HybridUserIdentity;
 use cescord_crypto::tofu::PeerTrustDirectory;
 use cescord_proto::{
-    ChannelId, ChannelInfo, ChannelKind, EncryptedAttachmentRef, EncryptedChatMessage, EpochId,
-    GuildId, GuildInfo, MessageId, PlainChatContent, ReactionCount, Role, UserId, UserProfile,
+    ChannelId, ChannelInfo, ChannelKind, EncryptedAttachmentRef, EncryptedChatMessage,
+    EncryptedChatPayload, EpochId, GuildId, GuildInfo, MessageId, PlainChatContent, ReactionCount,
+    Role, SignedGroupEpoch, UserId, UserProfile,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Instant;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 #[derive(PartialEq, Eq)]
 pub enum AuthTab {
@@ -77,14 +82,107 @@ pub struct DecodedImageReady {
     pub height: u32,
 }
 
+pub enum BgOpResult {
+    PreparedUpload {
+        ticket: EncryptedUploadTicket,
+        cipher_bytes: Vec<u8>,
+        expected_blake3: [u8; 32],
+    },
+    ImageDecoded(DecodedImageReady),
+    AudioDevicesListed {
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    },
+    Error(String),
+}
+
+pub struct PendingEditRetry {
+    pub channel_id: ChannelId,
+    pub message_id: MessageId,
+    pub edited_at_ms: u64,
+    pub envelope: EncryptedChatPayload,
+}
+
+/// Pure GUI presentation/modal/draft state cleanly isolated from domain E2EE & network session state.
+pub struct UiViewState {
+    pub show_voice_stage: bool,
+    pub show_member_list: bool,
+    pub collapsed_categories: HashSet<String>,
+
+    pub reply_to: Option<MessageId>,
+    pub editing_message: Option<(ChannelId, MessageId)>,
+    pub editing_draft: String,
+    pub draft: String,
+    pub status_draft: String,
+    pub search_query: String,
+
+    pub settings_tab: Option<SettingsTab>,
+    pub show_quantum_modal: bool,
+    pub show_pinned_popover: bool,
+    pub show_soundboard_bar: bool,
+    pub show_self_status_menu: bool,
+    pub show_quick_switcher: bool,
+    pub quick_switcher_query: String,
+    pub selected_profile_popover: Option<UserId>,
+    pub show_dm_safety_modal: bool,
+    pub confirm_delete_channel: Option<(ChannelId, String)>,
+
+    pub show_create_guild: bool,
+    pub new_guild_name: String,
+    pub new_guild_motto: String,
+    pub show_create_channel: bool,
+    pub new_channel_category: String,
+    pub new_channel_name: String,
+    pub new_channel_kind: ChannelKind,
+    pub new_channel_topic: String,
+}
+
+impl UiViewState {
+    pub fn new(status_draft: String) -> Self {
+        Self {
+            show_voice_stage: false,
+            show_member_list: true,
+            collapsed_categories: HashSet::new(),
+            reply_to: None,
+            editing_message: None,
+            editing_draft: String::new(),
+            draft: String::new(),
+            status_draft,
+            search_query: String::new(),
+            settings_tab: None,
+            show_quantum_modal: false,
+            show_pinned_popover: false,
+            show_soundboard_bar: false,
+            show_self_status_menu: false,
+            show_quick_switcher: false,
+            quick_switcher_query: String::new(),
+            selected_profile_popover: None,
+            show_dm_safety_modal: false,
+            confirm_delete_channel: None,
+            show_create_guild: false,
+            new_guild_name: String::new(),
+            new_guild_motto: String::new(),
+            show_create_channel: false,
+            new_channel_category: "TEXT CHANNELS".into(),
+            new_channel_name: String::new(),
+            new_channel_kind: ChannelKind::WarungTeks,
+            new_channel_topic: String::new(),
+        }
+    }
+}
+
 pub enum SessionMode {
     Disconnected,
     Connecting(String),
     Connected(Box<ActiveSession>),
 }
 
+pub type WakeupSlot = Arc<StdRwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 pub struct ActiveSession {
     pub conn: ClientConnection,
+    pub rt_handle: tokio::runtime::Handle,
+    pub trust_store: Option<Arc<TofuTrustStore>>,
     pub server_addr: String,
     pub server_name: String,
     pub me: UserProfile,
@@ -94,12 +192,14 @@ pub struct ActiveSession {
     pub verified_safety_peers: HashSet<UserId>,
     pub epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
+    pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
     pub equivocation_alerts: Vec<String>,
     pub kicked_users: HashSet<UserId>,
-    pub epoch_proposal_inflight: HashSet<ChannelId>,
+    pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
     pub pending_outgoing: HashMap<ChannelId, Vec<QueuedE2eeWrite>>,
     pub pending_decrypt_raw: Vec<EncryptedChatMessage>,
-    pub pending_uploads: HashMap<u64, crate::net::EncryptedUploadTicket>,
+    pub pending_edit_retries: Vec<PendingEditRetry>,
+    pub pending_uploads: HashMap<u64, EncryptedUploadTicket>,
     pub attachment_keys: HashMap<[u8; 32], EncryptedAttachmentRef>,
 
     pub guilds: Vec<GuildInfo>,
@@ -111,16 +211,6 @@ pub struct ActiveSession {
     pub view_mode: ViewMode,
     pub selected_guild: GuildId,
     pub selected_channel: ChannelId,
-    pub show_voice_stage: bool,
-    pub show_member_list: bool,
-    pub collapsed_categories: HashSet<String>,
-
-    pub reply_to: Option<MessageId>,
-    pub editing_message: Option<(ChannelId, MessageId)>,
-    pub editing_draft: String,
-    pub draft: String,
-    pub status_draft: String,
-    pub search_query: String,
     pub typing_users: HashMap<(UserId, ChannelId), (String, Instant)>,
     pub last_typing_sent: Instant,
 
@@ -130,64 +220,142 @@ pub struct ActiveSession {
     pub mic_test_active: bool,
     pub audio_inputs_cache: Vec<String>,
     pub audio_outputs_cache: Vec<String>,
+    pub audio_devices_loading: bool,
     pub selected_input_device: Option<String>,
     pub selected_output_device: Option<String>,
     pub latency_ms: u64,
     pub rekey_epoch: u32,
     pub voice: Option<VoiceEngine>,
 
-    pub settings_tab: Option<SettingsTab>,
-    pub show_quantum_modal: bool,
-    pub show_pinned_popover: bool,
-    pub show_soundboard_bar: bool,
-    pub show_self_status_menu: bool,
-    pub show_quick_switcher: bool,
-    pub quick_switcher_query: String,
-    pub selected_profile_popover: Option<UserId>,
-    pub show_create_guild: bool,
-    pub new_guild_name: String,
-    pub new_guild_motto: String,
-    pub show_create_channel: bool,
-    pub new_channel_category: String,
-    pub new_channel_name: String,
-    pub new_channel_kind: ChannelKind,
-    pub new_channel_topic: String,
-
     pub next_transfer_id: u64,
-    pub pending_attachment_name: Option<String>,
-    pub pending_attachment_ref: Option<EncryptedAttachmentRef>,
+    pub pending_attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
     pub requested_attachments: HashMap<[u8; 32], bool>,
     pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
+    pub file_download_order: VecDeque<[u8; 32]>,
     pub pending_save_dialog_hash: Option<[u8; 32]>,
+
+    pub self_initiated_dm: Option<UserId>,
+    pub self_pending_create_guild: bool,
+    pub self_pending_create_channel: bool,
+
+    pub bg_tx: mpsc::UnboundedSender<BgOpResult>,
+    pub bg_rx: mpsc::UnboundedReceiver<BgOpResult>,
+    pub wakeup: WakeupSlot,
+
+    pub ui: UiViewState,
 }
 
 pub struct AppController {
     pub rt: Arc<Runtime>,
     pub data_root: PathBuf,
+    pub trust_store: Option<Arc<TofuTrustStore>>,
     pub local_server: Option<LocalServerProcess>,
     pub event_tx: mpsc::UnboundedSender<ClientEvent>,
     pub event_rx: mpsc::UnboundedReceiver<ClientEvent>,
+    pub wakeup: WakeupSlot,
 
     pub auth_tab: AuthTab,
     pub server_addr_input: String,
     pub username_input: String,
     pub display_name_input: String,
     pub password_input: String,
+    pub password_confirm_input: String,
     pub duck_color_rgb: [u8; 3],
-    pub saved_session: Option<crate::store::SavedClientSession>,
+    pub saved_session: Option<(crate::store::SavedClientSession, Zeroizing<[u8; 32]>)>,
     pub banner_message: Option<(String, bool)>,
     pub tofu_conflict: Option<TofuConflict>,
     pub pending_identity: Option<HybridUserIdentity>,
     pub pending_pinned_peers: Vec<(UserId, [u8; 32])>,
     pub pending_verified_safety: HashSet<UserId>,
+    pub pending_epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub pending_conn: Option<ClientConnection>,
     pub pending_auth: Option<AuthRequest>,
     pub pending_connect_task: Option<JoinHandle<()>>,
+
+    pub reconnect_attempts: u8,
+    pub next_reconnect_at: Option<Instant>,
+    pub manual_disconnect: bool,
+
     pub session: SessionMode,
 }
 
 impl ActiveSession {
     pub fn can_moderate(&self) -> bool {
         matches!(self.me.role, Role::KetuaTongkrongan | Role::Hansip)
+    }
+
+    pub fn notify_wakeup(&self) {
+        if let Ok(guard) = self.wakeup.read()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb();
+        }
+    }
+
+    pub fn pending_attachment_for_active(&self) -> Option<(&str, &EncryptedAttachmentRef)> {
+        self.pending_attachment
+            .as_ref()
+            .filter(|(cid, _, _)| *cid == self.selected_channel)
+            .map(|(_, name, att)| (name.as_str(), att))
+    }
+
+    pub fn clear_pending_attachment(&mut self) {
+        self.pending_attachment = None;
+    }
+
+    pub fn trim_channel_messages(&mut self, channel_id: ChannelId, max_len: usize) {
+        if let Some(list) = self.messages.get_mut(&channel_id)
+            && list.len() > max_len
+        {
+            let overflow = list.len() - max_len;
+            list.drain(..overflow);
+        }
+    }
+
+    pub fn insert_downloaded_file(&mut self, hash: [u8; 32], filename: String, data: Vec<u8>) {
+        const MAX_CACHED_DOWNLOADS: usize = 32;
+        if !self.file_downloads.contains_key(&hash) {
+            while self.file_download_order.len() >= MAX_CACHED_DOWNLOADS {
+                if let Some(oldest) = self.file_download_order.pop_front() {
+                    self.file_downloads.remove(&oldest);
+                }
+            }
+            self.file_download_order.push_back(hash);
+        }
+        self.file_downloads.insert(hash, (filename, data));
+    }
+
+    pub fn request_audio_devices_refresh(&mut self) {
+        if self.audio_devices_loading {
+            return;
+        }
+        self.audio_devices_loading = true;
+        let tx = self.bg_tx.clone();
+        let wakeup = Arc::clone(&self.wakeup);
+        self.rt_handle.spawn_blocking(move || {
+            let (inputs, outputs) = crate::audio::list_audio_devices();
+            let _ = tx.send(BgOpResult::AudioDevicesListed { inputs, outputs });
+            if let Ok(g) = wakeup.read()
+                && let Some(cb) = g.as_ref()
+            {
+                cb();
+            }
+        });
+    }
+}
+
+impl AppController {
+    pub fn install_wakeup_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.wakeup.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn notify_wakeup(&self) {
+        if let Ok(guard) = self.wakeup.read()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb();
+        }
     }
 }

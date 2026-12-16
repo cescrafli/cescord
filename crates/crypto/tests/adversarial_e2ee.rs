@@ -6,10 +6,12 @@ use cescord_crypto::e2ee_text::{
     decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_live,
     open_chat_payload_stateless, seal_chat_payload,
 };
-use cescord_crypto::e2ee_voice::{UdpVoiceCipher, open_voice_e2ee, seal_voice_e2ee};
+use cescord_crypto::e2ee_voice::{
+    UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee, seal_voice_e2ee,
+};
 use cescord_crypto::group_keys::{
     ChannelEpochKey, ChannelKeyring, ReplayWindow, create_epoch_proposal, group_proposal_hash,
-    open_epoch_proposal,
+    open_epoch_proposal, verify_epoch_proposal_signature,
 };
 use cescord_crypto::identity::{
     HybridServerIdentity, HybridUserIdentity, compute_safety_number, user_bundle_fingerprint,
@@ -29,13 +31,12 @@ fn hybrid_handshake_rejects_partial_signature_tamper_and_server_tofu_change() {
     let srv = HybridServerIdentity::generate().unwrap();
     let fp = srv.fingerprint();
 
-    // Happy path
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (s_hello, s_keys) = server_respond_handshake(&srv, &c_hello).unwrap();
     let c_keys = client_finish_handshake(c_st, &s_hello, Some(&fp)).unwrap();
     assert_eq!(c_keys.transcript_hash, s_keys.transcript_hash);
 
-    // Tamper ML-DSA-65 only
+    // Tamper ServerHello version after server response must break transcript signature
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (mut s_hello, _) = server_respond_handshake(&srv, &c_hello).unwrap();
     s_hello.mldsa65_sig[15] ^= 0xFF;
@@ -44,7 +45,6 @@ fn hybrid_handshake_rejects_partial_signature_tamper_and_server_tofu_change() {
         .unwrap();
     assert!(err.contains("ML-DSA-65"));
 
-    // Tamper Ed25519 only
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (mut s_hello, _) = server_respond_handshake(&srv, &c_hello).unwrap();
     s_hello.ed25519_sig[3] ^= 0x01;
@@ -53,7 +53,6 @@ fn hybrid_handshake_rejects_partial_signature_tamper_and_server_tofu_change() {
         .unwrap();
     assert!(err.contains("Ed25519"));
 
-    // Server TOFU mismatch
     let rogue = HybridServerIdentity::generate().unwrap();
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (s_hello, _) = server_respond_handshake(&rogue, &c_hello).unwrap();
@@ -73,20 +72,16 @@ fn transcript_bound_auth_proof_prevents_replay_across_sessions_and_tamper() {
     let proof1 = sign_auth_proof(&user, &ck1.transcript_hash, "login:cescr");
     assert!(verify_auth_proof(&pub_keys, &sk1.transcript_hash, "login:cescr", &proof1).is_ok());
 
-    // Wrong username context rejected
     assert!(verify_auth_proof(&pub_keys, &sk1.transcript_hash, "login:attacker", &proof1).is_err());
 
-    // Replay on a fresh session transcript MUST fail
     let (_c2, h2) = client_begin_handshake().unwrap();
     let (_sh2, sk2) = server_respond_handshake(&srv, &h2).unwrap();
     assert!(verify_auth_proof(&pub_keys, &sk2.transcript_hash, "login:cescr", &proof1).is_err());
 
-    // Tampered ML-DSA-65 proof rejected
     let mut bad_pq = proof1.clone();
     bad_pq.mldsa65_sig[50] ^= 0x80;
     assert!(verify_auth_proof(&pub_keys, &sk1.transcript_hash, "login:cescr", &bad_pq).is_err());
 
-    // Vault encryption & password check
     let vault = seal_identity_vault(&user, b"super-rahasia-123").unwrap();
     let restored = open_identity_vault(&vault, b"super-rahasia-123").unwrap();
     assert_eq!(restored.fingerprint(), user.fingerprint());
@@ -98,7 +93,7 @@ fn transcript_bound_auth_proof_prevents_replay_across_sessions_and_tamper() {
 }
 
 #[test]
-fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
+fn bit_flip_overflow_and_duplicate_recipient_in_e2ee_envelopes_fail() {
     let alice = HybridUserIdentity::generate().unwrap();
     let bob = HybridUserIdentity::generate().unwrap();
     let alice_pk = alice.public_keys();
@@ -115,7 +110,17 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
     )
     .unwrap();
 
-    // 1. Tamper every section of GroupEpochProposal
+    // Overflow bypass (`u64::MAX -> u64::MAX`) MUST be rejected
+    let mut overflow_prop = prop.clone();
+    overflow_prop.expected_prev_epoch = u64::MAX;
+    overflow_prop.new_epoch = u64::MAX;
+    assert!(verify_epoch_proposal_signature(&overflow_prop, &alice_pk).is_err());
+
+    // Duplicate recipient_id MUST be rejected even before crypto verification
+    let mut dup_prop = prop.clone();
+    dup_prop.envelopes.push(prop.envelopes[0].clone());
+    assert!(verify_epoch_proposal_signature(&dup_prop, &alice_pk).is_err());
+
     let mut prop_bad_sig = prop.clone();
     prop_bad_sig.ed25519_sig[0] ^= 1;
     assert!(open_epoch_proposal(&bob, 2, &prop_bad_sig, &alice_pk).is_err());
@@ -128,16 +133,13 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
     prop_bad_roster.roster_hash[0] ^= 1;
     assert!(open_epoch_proposal(&bob, 2, &prop_bad_roster, &alice_pk).is_err());
 
-    // Tamper prev_epoch_hash (non-zero for epoch 1 must fail invariant)
     let mut prop_bad_chain = prop.clone();
     prop_bad_chain.prev_epoch_hash[0] ^= 1;
     assert!(open_epoch_proposal(&bob, 2, &prop_bad_chain, &alice_pk).is_err());
 
-    // Tamper ML-KEM-768 ciphertext inside Bob's wrapped envelope
     prop.envelopes[1].mlkem768_ct[33] ^= 0x55;
     assert!(open_epoch_proposal(&bob, 2, &prop, &alice_pk).is_err());
 
-    // Clean unwrap + hash-chained epoch 2 verification
     let (clean_key, clean_prop) = create_epoch_proposal(
         &alice,
         1,
@@ -165,20 +167,12 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
     assert_eq!(prop2.prev_epoch_hash, chain_hash);
     assert!(open_epoch_proposal(&bob, 2, &prop2, &alice_pk).is_ok());
 
-    // 2. Attachment E2EE bit-flip & cross-channel blob swap MUST fail!
     let (mut att_ct, fkey, fnonce) = encrypt_attachment_bytes(b"rahasia gambar", 10, 1).unwrap();
-    assert!(
-        decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 99, 1).is_err(),
-        "cross-channel swap must fail"
-    );
-    assert!(
-        decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 2).is_err(),
-        "wrong sender swap must fail"
-    );
+    assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 99, 1).is_err());
+    assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 2).is_err());
     att_ct[0] ^= 0x01;
     assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 1).is_err());
 
-    // 3. Text E2EE every byte bit-flip & AAD forgery
     let plain = PlainChatContent {
         body: "pesan E2EE sangat rahasia".into(),
         reply_to: Some(1),
@@ -195,22 +189,18 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
             file_nonce: fnonce,
         }),
     };
-    let payload = seal_chat_payload(&clean_key, 1, 0, &plain).unwrap();
+    let payload = seal_chat_payload(&clean_key, 1, 1001, 0, &plain).unwrap();
     for i in 0..payload.ciphertext.len() {
         let mut flipped = payload.clone();
         flipped.ciphertext[i] ^= 0x01;
-        assert!(
-            open_chat_payload_stateless(&bob_key, 1, &flipped).is_err(),
-            "byte {i} flip must fail AEAD"
-        );
+        assert!(open_chat_payload_stateless(&bob_key, 1, &flipped).is_err());
     }
-    // Wrong sender_id AAD fails
     assert!(open_chat_payload_stateless(&bob_key, 2, &payload).is_err());
 
-    // 4. Voice E2EE every byte bit-flip
     let vpkt = seal_voice_e2ee(
         &clean_key,
         1,
+        2002,
         0,
         &VoicePayloadKind::Soundboard(SoundEffect::LaserKuantum),
     )
@@ -219,11 +209,93 @@ fn bit_flip_across_all_e2ee_text_voice_group_envelopes_fails() {
         let mut flipped = vpkt.clone();
         flipped.ciphertext[i] ^= 0x02;
         let mut guard = ReplayWindow::default();
-        assert!(
-            open_voice_e2ee(&bob_key, &flipped, &mut guard).is_err(),
-            "voice byte {i} flip must fail AEAD"
-        );
+        assert!(open_voice_e2ee(&bob_key, &flipped, &mut guard).is_err());
     }
+}
+
+#[test]
+fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_reflection() {
+    let key = ChannelEpochKey::from_raw(5, 1, [0x42u8; 32]);
+    let mut bob_ring = ChannelKeyring::default();
+
+    // Two consecutive client instances in the SAME epoch both start seq = 0, but different sender_instance_id!
+    let inst1: u64 = 0x1111_2222_3333_4444;
+    let inst2: u64 = 0xAAAA_BBBB_CCCC_DDDD;
+
+    let m1 = seal_chat_payload(
+        &key,
+        1,
+        inst1,
+        0,
+        &PlainChatContent {
+            body: "sesi pertama".into(),
+            reply_to: None,
+            attachment: None,
+        },
+    )
+    .unwrap();
+    let m2 = seal_chat_payload(
+        &key,
+        1,
+        inst2,
+        0,
+        &PlainChatContent {
+            body: "sesi pertama".into(),
+            reply_to: None,
+            attachment: None,
+        },
+    )
+    .unwrap();
+    // Same plaintext & same seq=0, MUST produce distinct ciphertexts (zero nonce+key reuse)!
+    assert_ne!(m1.ciphertext, m2.ciphertext);
+
+    let g1 = bob_ring.live_text_replay_mut(5, 1, 1, m1.sender_instance_id);
+    assert_eq!(
+        open_chat_payload_live(&key, 1, &m1, g1).unwrap().body,
+        "sesi pertama"
+    );
+    let g2 = bob_ring.live_text_replay_mut(5, 1, 1, m2.sender_instance_id);
+    assert_eq!(
+        open_chat_payload_live(&key, 1, &m2, g2).unwrap().body,
+        "sesi pertama"
+    );
+
+    // Bidirectional UDP separation & reflection defense
+    let srv = HybridServerIdentity::generate().unwrap();
+    let (c_st, c_hello) = client_begin_handshake().unwrap();
+    let (s_hello, sk) = server_respond_handshake(&srv, &c_hello).unwrap();
+    let ck = client_finish_handshake(c_st, &s_hello, None).unwrap();
+
+    let mut client_tx = UdpVoiceSender::new(ck.c2s_udp_voice_cipher, UDP_DIR_C2S);
+    let mut client_rx = UdpVoiceReceiver::new(ck.s2c_udp_voice_cipher, UDP_DIR_S2C);
+    let mut server_rx = UdpVoiceReceiver::new(sk.c2s_udp_voice_cipher, UDP_DIR_C2S);
+    let mut server_tx = UdpVoiceSender::new(sk.s2c_udp_voice_cipher, UDP_DIR_S2C);
+
+    let c2s_pkt0 = client_tx.seal_packet(77, b"c2s-0").unwrap();
+    let s2c_pkt0 = server_tx.seal_packet(77, b"s2c-0").unwrap();
+
+    // Reflecting client's own C2S packet back to client RX MUST fail even though both use seq=0!
+    assert!(client_rx.open_packet(77, &c2s_pkt0).is_err());
+    // Cross-direction S2C into Server RX MUST fail!
+    assert!(server_rx.open_packet(77, &s2c_pkt0).is_err());
+
+    assert_eq!(server_rx.open_packet(77, &c2s_pkt0).unwrap(), b"c2s-0");
+    assert!(server_rx.open_packet(77, &c2s_pkt0).is_err());
+    assert_eq!(client_rx.open_packet(77, &s2c_pkt0).unwrap(), b"s2c-0");
+
+    // Out-of-order 128-packet ReplayWindow check
+    let mut rw = ReplayWindow::default();
+    assert!(rw.check_candidate(150));
+    rw.commit(150);
+    assert!(rw.check_candidate(50)); // diff = 100 < 128 -> allowed once
+    rw.commit(50);
+    assert!(!rw.check_candidate(50)); // duplicate rejected
+    assert!(!rw.check_candidate(20)); // diff = 130 >= 128 -> too old, rejected
+
+    let mut stx = DirectionalStreamState::new(ck.c2s_tcp_cipher, ck.rekey_chain_key, "c2s");
+    let mut srx = DirectionalStreamState::new(sk.c2s_tcp_cipher, sk.rekey_chain_key, "c2s");
+    let ct = stx.seal_bytes(b"ping").unwrap();
+    assert_eq!(srx.open_bytes(&ct).unwrap(), b"ping");
 }
 
 #[test]
@@ -233,6 +305,7 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
     let msg0 = seal_chat_payload(
         &key,
         1,
+        10,
         0,
         &PlainChatContent {
             body: "msg0".into(),
@@ -242,14 +315,13 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
     )
     .unwrap();
     assert!(open_chat_payload_live(&key, 1, &msg0, &mut text_guard).is_ok());
-    // Live replay rejected!
     assert!(open_chat_payload_live(&key, 1, &msg0, &mut text_guard).is_err());
 
-    // Forged high-seq voice packet MUST NOT poison the replay window for legitimate seq 0..2
     let mut voice_guard = ReplayWindow::default();
     let mut forged = seal_voice_e2ee(
         &key,
         1,
+        20,
         9999,
         &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
     )
@@ -260,30 +332,13 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
     let legit0 = seal_voice_e2ee(
         &key,
         1,
+        20,
         0,
         &VoicePayloadKind::Soundboard(SoundEffect::Boing),
     )
     .unwrap();
     assert!(open_voice_e2ee(&key, &legit0, &mut voice_guard).is_ok());
     assert!(open_voice_e2ee(&key, &legit0, &mut voice_guard).is_err());
-
-    // Transport UDP replay + forged high seq check
-    let srv = HybridServerIdentity::generate().unwrap();
-    let (c_st, c_hello) = client_begin_handshake().unwrap();
-    let (s_hello, sk) = server_respond_handshake(&srv, &c_hello).unwrap();
-    let ck = client_finish_handshake(c_st, &s_hello, None).unwrap();
-
-    let mut udp_tx = UdpVoiceCipher::new(ck.udp_voice_cipher);
-    let mut udp_rx = UdpVoiceCipher::new(sk.udp_voice_cipher);
-    let p0 = udp_tx.seal_packet(77, b"audio-frame-0").unwrap();
-    assert_eq!(udp_rx.open_packet(77, &p0).unwrap(), b"audio-frame-0");
-    assert!(udp_rx.open_packet(77, &p0).is_err());
-
-    // Transport TCP stream ratchet sync check
-    let mut stx = DirectionalStreamState::new(ck.c2s_tcp_cipher, ck.rekey_chain_key, "c2s");
-    let mut srx = DirectionalStreamState::new(sk.c2s_tcp_cipher, sk.rekey_chain_key, "c2s");
-    let ct = stx.seal_bytes(b"ping").unwrap();
-    assert_eq!(srx.open_bytes(&ct).unwrap(), b"ping");
 }
 
 #[test]
@@ -295,7 +350,6 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     let bob_pk = bob.public_keys();
     let eve_pk = eve.public_keys();
 
-    // Epoch 1 includes Alice, Bob, and Eve
     let (k1_alice, p1) = create_epoch_proposal(
         &alice,
         1,
@@ -311,6 +365,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     let msg_ep1 = seal_chat_payload(
         &k1_alice,
         1,
+        101,
         0,
         &PlainChatContent {
             body: "sebelum eve di-kick".into(),
@@ -326,7 +381,6 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         "sebelum eve di-kick"
     );
 
-    // Kick Eve -> Epoch 2 ONLY includes Alice and Bob, chained cleanly to hash(p1)
     let (k2_alice, p2) = create_epoch_proposal(
         &alice,
         1,
@@ -340,7 +394,6 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     let k2_bob = open_epoch_proposal(&bob, 2, &p2, &alice_pk).unwrap();
     assert!(open_epoch_proposal(&eve, 3, &p2, &alice_pk).is_err());
 
-    // Live post-kick epoch floor enforcement on ChannelKeyring
     let mut ring = ChannelKeyring::default();
     ring.insert_epoch(k2_alice.clone());
     ring.raise_min_live_epoch(2, 2);
@@ -350,6 +403,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     let msg_ep2 = seal_chat_payload(
         &k2_alice,
         1,
+        101,
         0,
         &PlainChatContent {
             body: "rahasia pasca kick eve".into(),
@@ -364,12 +418,12 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
             .body,
         "rahasia pasca kick eve"
     );
-    // Eve cannot decrypt using k1_eve
     assert!(open_chat_payload_stateless(&k1_eve, 1, &msg_ep2).is_err());
 
     let voice_ep2 = seal_voice_e2ee(
         &k2_alice,
         1,
+        101,
         0,
         &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
     )
@@ -393,7 +447,6 @@ fn peer_tofu_directory_blocks_key_substitution_until_confirmed() {
     assert_eq!(d1, TofuDecision::FirstUsePin);
     assert!(dir.get_verified_keys(2).is_ok());
 
-    // Attacker swaps Bob's public keys!
     let d2 = dir.ingest_bundle(UserPublicBundle {
         user_id: 2,
         key_version: 2,
@@ -403,12 +456,10 @@ fn peer_tofu_directory_blocks_key_substitution_until_confirmed() {
     assert!(dir.has_conflict(2));
     assert!(dir.get_verified_keys(2).is_err());
 
-    // After manual user trust confirmation, new key becomes active
     let new_fp = dir.accept_conflict(2).unwrap();
     assert_eq!(new_fp, user_bundle_fingerprint(&bob2.public_keys()));
     assert!(dir.get_verified_keys(2).is_ok());
 
-    // Symmetric Safety Number check
     let fp_a = bob1.fingerprint();
     let sn_ab = compute_safety_number(&fp_a, &new_fp);
     let sn_ba = compute_safety_number(&new_fp, &fp_a);
@@ -419,11 +470,7 @@ fn peer_tofu_directory_blocks_key_substitution_until_confirmed() {
 #[test]
 fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
     use cescord_crypto::auth::{EncryptedIdentityVault, open_vault_with_raw_key};
-    use cescord_crypto::e2ee_text::decrypt_attachment_bytes;
-    use cescord_crypto::e2ee_voice::{UdpVoiceCipher, open_voice_e2ee};
-    use cescord_crypto::group_keys::{
-        create_epoch_proposal, open_epoch_proposal, verify_epoch_proposal_signature,
-    };
+    use cescord_crypto::group_keys::verify_epoch_proposal_signature;
     use cescord_proto::codec::{decode_client_hello, decode_server_hello};
     use cescord_proto::{EncryptedChatPayload, GroupEpochProposal, VoiceE2eePacket};
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -453,8 +500,9 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
             let _ = client_finish_handshake(st, &sh, None);
         }
 
-        let mut udp = UdpVoiceCipher::new(ChaCha20Poly1305::new(&[0x33u8; 32].into()));
-        let _ = UdpVoiceCipher::peek_session_id(&data);
+        let mut udp =
+            UdpVoiceReceiver::new(ChaCha20Poly1305::new(&[0x33u8; 32].into()), UDP_DIR_C2S);
+        let _ = UdpVoiceSender::peek_session_id(&data);
         let _ = udp.open_packet(1, &data);
 
         if let Ok(prop) = postcard::from_bytes::<GroupEpochProposal>(&data) {

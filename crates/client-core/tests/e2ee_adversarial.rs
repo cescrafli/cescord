@@ -3,9 +3,10 @@ use cescord_client_core::core::e2ee_ctrl::{
     apply_signed_epoch, peer_safety_number, verify_peer_safety_number,
 };
 use cescord_client_core::core::state::{AppController, AuthTab, DecodedImageReady, SessionMode};
-use cescord_client_core::core::{ensure_channel_epoch, join_voice_channel, send_active_message};
+use cescord_client_core::core::{
+    ensure_channel_epoch, join_voice_channel, leave_voice_channel, send_active_message,
+};
 use cescord_client_core::net::{AuthRequest, ClientEvent, connect_client};
-use cescord_client_core::store::TofuTrustStore;
 use cescord_crypto::group_keys::{create_epoch_proposal, open_epoch_proposal};
 use cescord_crypto::identity::HybridUserIdentity;
 use cescord_proto::{
@@ -60,7 +61,7 @@ where
             "Connected(uid={}, ep2={:?}, inflight={:?}, banner={:?})",
             s.me.id,
             s.keyring.active_epoch(2),
-            s.epoch_proposal_inflight,
+            s.epoch_proposal_inflight.keys().collect::<Vec<_>>(),
             ctrl.banner_message
         ),
     };
@@ -109,6 +110,10 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app1.password_input = "pass-ketua-pqc".into();
         let auth1 = app1.build_auth_request().unwrap();
         app1.begin_connect(auth1, false);
+        assert!(
+            app1.password_input.is_empty(),
+            "password buffer must be zeroized right on begin_connect"
+        );
         pump_until(&mut app1, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1)
         })
@@ -154,6 +159,17 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         })
         .await;
 
+        // Verify on-demand audio: VoiceEngine is NOT running while idle in text chat!
+        {
+            let SessionMode::Connected(ref s1) = app1.session else {
+                panic!()
+            };
+            assert!(
+                s1.voice.is_none(),
+                "VoiceEngine must stay stopped when not in voice channel or mic test"
+            );
+        }
+
         // Test Safety Number symmetry & out-of-band verification persistence
         {
             let SessionMode::Connected(ref mut s1) = app1.session else {
@@ -170,7 +186,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             assert!(peer_safety_number(s1, 2).unwrap().1);
         }
 
-        // Test client-side server equivocation detection via mismatched prev_epoch_hash
+        // Test client-side server equivocation & gap-skipping rejection
         {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
@@ -205,6 +221,28 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 cur,
                 "Forked epoch must NEVER install into keyring"
             );
+
+            // Gap-skip attempt (ep cur+2 without cur+1): must be buffered, NOT installed bypassing chain!
+            let (_, skip_prop) = create_epoch_proposal(
+                &s1.user_identity,
+                1,
+                2,
+                cur + 1,
+                [0x44u8; 32],
+                cur + 2,
+                &roster,
+            )
+            .unwrap();
+            apply_signed_epoch(
+                s1,
+                &SignedGroupEpoch {
+                    proposal: skip_prop,
+                    confirmed_at_ms: 2,
+                },
+            );
+            assert_eq!(s1.keyring.active_epoch(2), cur);
+            assert!(s1.pending_epochs.contains_key(&(2, cur + 2)));
+            s1.pending_epochs.remove(&(2, cur + 2));
         }
 
         // 2. Ensure both Ketua & Warga have converged on the same active epoch hash before competing rotation.
@@ -303,7 +341,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             tid
         };
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&ticket) && s.pending_attachment_ref.is_some())
+            matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&ticket) && s.pending_attachment.is_some())
         })
         .await;
 
@@ -312,7 +350,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 panic!()
             };
             s1.selected_channel = 2;
-            s1.draft = "Pesan **rahasia E2EE** sebelum kick!".into();
+            s1.ui.draft = "Pesan **rahasia E2EE** sebelum kick!".into();
             send_active_message(s1);
         }
 
@@ -331,7 +369,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             assert_ne!(raw_disk, secret_file, "Server disk blob must be E2EE ciphertext!");
         }
 
-        // 4. Test KICK MEMBER: Ketua kicks Eve (uid=3) -> Eve disconnects, epoch advances, min_live_epoch enforced!
+        // 4. Test KICK MEMBER: Ketua kicks Eve (uid=3) -> Eve disconnects, banned, epoch advances, min_live_epoch enforced!
         let eve_identity = {
             let SessionMode::Connected(ref s3) = app3.session else {
                 panic!()
@@ -380,7 +418,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
             };
-            s1.draft = "Rahasia setelah Eve di-kick!".into();
+            s1.ui.draft = "Rahasia setelah Eve di-kick!".into();
             send_active_message(s1);
         }
         pump_until(&mut app2, |a| {
@@ -390,10 +428,10 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         // Verify Eve's saved token was revoked & sealed key is not raw plaintext in SavedClientSession
         {
-            let tofu3 = TofuTrustStore::open(&c3_root.join("client")).unwrap();
-            let saved3 = tofu3.load_last_session().unwrap().unwrap();
+            let tofu3 = app3.trust_store.as_deref().unwrap();
+            let (saved3, eve_tok) = tofu3.load_last_session().unwrap().unwrap();
             assert!(!saved3.sealed_auto_key.is_empty());
-            let eve_tok = saved3.token;
+            assert!(!saved3.sealed_token.is_empty());
             let (eve_tx, _) = mpsc::unbounded_channel();
             assert!(
                 connect_client(
@@ -402,7 +440,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                         username: "eve".into(),
                         token: eve_tok,
                     },
-                    Some(&tofu3),
+                    Some(tofu3),
                     false,
                     eve_tx,
                 )
@@ -414,15 +452,15 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel();
         let raw_client = {
-            let tofu2 = TofuTrustStore::open(&c2_root.join("client")).unwrap();
-            let tok2 = tofu2.load_last_session().unwrap().unwrap().token;
+            let tofu2 = app2.trust_store.as_deref().unwrap();
+            let (_, tok2) = tofu2.load_last_session().unwrap().unwrap();
             connect_client(
                 &addr,
                 AuthRequest::LoginWithToken {
                     username: "warga".into(),
                     token: tok2,
                 },
-                Some(&tofu2),
+                Some(tofu2),
                 false,
                 raw_tx,
             )
@@ -449,7 +487,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             );
         }
 
-        // 5. Test LIVE UDP E2EE VOICE encryption between client1 & client2
+        // 5. Test LIVE UDP E2EE VOICE encryption between client1 & client2 (VoiceEngine starts on demand!)
         {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
@@ -475,6 +513,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 panic!()
             };
             join_voice_channel(s2, 5);
+            assert!(s2.voice.is_some());
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
         {
@@ -517,6 +556,16 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             got_voice,
             "E2EE UDP audio must be relayed and decrypted by peer in voice room"
         );
+        {
+            let SessionMode::Connected(ref mut s2) = app2.session else {
+                panic!()
+            };
+            leave_voice_channel(s2);
+            assert!(
+                s2.voice.is_none(),
+                "VoiceEngine must shut down when leaving voice channel"
+            );
+        }
 
         // 6. Test PEER TOFU KEY CHANGE REJECTION inside AppController
         {
@@ -555,7 +604,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         }
 
         // 7. Test SERVER TOFU MISMATCH rejection on swapped server identity
-        srv.shutdown();
+        srv.shutdown_graceful().await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut rogue = start_server(ServerConfig::local_default(
             addr.parse().unwrap(),
@@ -568,15 +617,15 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         let (mitm_tx, mut mitm_rx) = mpsc::unbounded_channel();
         let mitm_res = {
-            let tofu2 = TofuTrustStore::open(&c2_root.join("client")).unwrap();
-            let tok2 = tofu2.load_last_session().unwrap().unwrap().token;
+            let tofu2 = app2.trust_store.as_deref().unwrap();
+            let (_, tok2) = tofu2.load_last_session().unwrap().unwrap();
             connect_client(
                 &addr,
                 AuthRequest::LoginWithToken {
                     username: "warga".into(),
                     token: tok2,
                 },
-                Some(&tofu2),
+                Some(tofu2),
                 false,
                 mitm_tx,
             )
@@ -599,7 +648,11 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         let _ = ChannelKind::WarungTeks;
         let _ = MessageBody::SystemNotice(String::new());
 
-        rogue.shutdown();
+        rogue.shutdown_graceful().await;
+        drop(raw_client);
+        drop(app1);
+        drop(app2);
+        drop(app3);
         let _ = fs::remove_dir_all(&root);
     });
 }

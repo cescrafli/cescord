@@ -1,67 +1,91 @@
 //! Lock-free, allocation-free, safe single-producer single-consumer (SPSC) audio ring buffer.
-//! Backed by a fixed `Box<[AtomicU32]>` storing `f32::to_bits()`, eliminating `Mutex` contention
-//! and heap allocations inside real-time `cpal` audio hardware callbacks.
+//! Uses cache-line padded indices and power-of-2 bitmask indexing with race-free snapshot clearing.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+#[repr(align(64))]
+struct CachePaddedUsize(AtomicUsize);
 
 pub struct SpscRing {
     buf: Box<[AtomicU32]>,
     capacity: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    mask: usize,
+    head: CachePaddedUsize,
+    tail: CachePaddedUsize,
+    clear_target: AtomicUsize,
     clear_requested: AtomicBool,
 }
 
 impl SpscRing {
     pub fn with_capacity(capacity: usize) -> Self {
-        let cap = capacity.max(64);
+        let cap = capacity.max(64).next_power_of_two();
         let buf: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
         Self {
             buf: buf.into_boxed_slice(),
             capacity: cap,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            mask: cap - 1,
+            head: CachePaddedUsize(AtomicUsize::new(0)),
+            tail: CachePaddedUsize(AtomicUsize::new(0)),
+            clear_target: AtomicUsize::new(0),
             clear_requested: AtomicBool::new(false),
         }
     }
 
-    /// Requests the single consumer thread to discard queued samples atomically on next read.
+    /// Snapshots `tail` before raising the clear flag so any fresh samples pushed strictly
+    /// after `request_clear()` are preserved instead of being accidentally discarded.
     pub fn request_clear(&self) {
+        let snap = self.tail.0.load(Ordering::Acquire);
+        self.clear_target.store(snap, Ordering::Release);
         self.clear_requested.store(true, Ordering::Release);
     }
 
     pub fn available_read(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Acquire);
         tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    fn apply_pending_clear(&self) {
+        if self.clear_requested.swap(false, Ordering::Acquire) {
+            let head = self.head.0.load(Ordering::Relaxed);
+            let tail = self.tail.0.load(Ordering::Acquire);
+            let target = self.clear_target.load(Ordering::Acquire);
+            let new_head = if target.wrapping_sub(head) <= tail.wrapping_sub(head) {
+                target
+            } else {
+                tail
+            };
+            self.head.0.store(new_head, Ordering::Release);
+        }
     }
 
     /// Producer-only: pushes one sample; returns `false` if full (drops newest sample rather than blocking).
     #[inline]
     pub fn push_one(&self, sample: f32) -> bool {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
         if tail.wrapping_sub(head) >= self.capacity {
             return false;
         }
-        let idx = tail % self.capacity;
+        let idx = tail & self.mask;
         self.buf[idx].store(sample.to_bits(), Ordering::Relaxed);
-        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
     /// Producer-only: pushes a slice of samples; stops cleanly if buffer fills.
     pub fn push_slice(&self, samples: &[f32]) -> usize {
-        let mut tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
         let free = self.capacity.saturating_sub(tail.wrapping_sub(head));
         let count = samples.len().min(free);
         for &s in &samples[..count] {
-            self.buf[tail % self.capacity].store(s.to_bits(), Ordering::Relaxed);
+            self.buf[tail & self.mask].store(s.to_bits(), Ordering::Relaxed);
             tail = tail.wrapping_add(1);
         }
         if count > 0 {
-            self.tail.store(tail, Ordering::Release);
+            self.tail.0.store(tail, Ordering::Release);
         }
         count
     }
@@ -69,37 +93,29 @@ impl SpscRing {
     /// Consumer-only: pops one sample if available; respects pending `request_clear()`.
     #[inline]
     pub fn pop_one(&self) -> Option<f32> {
-        if self.clear_requested.swap(false, Ordering::Acquire) {
-            let tail = self.tail.load(Ordering::Acquire);
-            self.head.store(tail, Ordering::Release);
-            return None;
-        }
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
+        self.apply_pending_clear();
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
         if head == tail {
             return None;
         }
-        let val = f32::from_bits(self.buf[head % self.capacity].load(Ordering::Relaxed));
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        let val = f32::from_bits(self.buf[head & self.mask].load(Ordering::Relaxed));
+        self.head.0.store(head.wrapping_add(1), Ordering::Release);
         Some(val)
     }
 
     /// Consumer-only: pops up to `dst.len()` samples into `dst`, returning the number read.
     pub fn pop_slice(&self, dst: &mut [f32]) -> usize {
-        if self.clear_requested.swap(false, Ordering::Acquire) {
-            let tail = self.tail.load(Ordering::Acquire);
-            self.head.store(tail, Ordering::Release);
-            return 0;
-        }
-        let mut head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
+        self.apply_pending_clear();
+        let mut head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head).min(dst.len());
         for out in &mut dst[..avail] {
-            *out = f32::from_bits(self.buf[head % self.capacity].load(Ordering::Relaxed));
+            *out = f32::from_bits(self.buf[head & self.mask].load(Ordering::Relaxed));
             head = head.wrapping_add(1);
         }
         if avail > 0 {
-            self.head.store(head, Ordering::Release);
+            self.head.0.store(head, Ordering::Release);
         }
         avail
     }
@@ -110,7 +126,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spsc_ring_wraparound_overrun_and_clear_semantics() {
+    fn spsc_ring_wraparound_overrun_and_clear_preserves_subsequent_writes() {
         let ring = SpscRing::with_capacity(64);
         let input: Vec<f32> = (0..100).map(|i| i as f32 * 0.1).collect();
         let written = ring.push_slice(&input);
@@ -131,8 +147,11 @@ mod tests {
         assert!((out2[0] - 3.2).abs() < 1e-5);
         assert!((out2[63] - 9.5).abs() < 1e-5);
 
-        ring.push_one(1.23);
+        // Samples written strictly AFTER `request_clear()` survive consumer clear.
+        ring.push_one(9.99);
         ring.request_clear();
+        ring.push_one(1.23);
+        assert_eq!(ring.pop_one(), Some(1.23));
         assert_eq!(ring.pop_one(), None);
     }
 }

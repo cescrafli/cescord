@@ -4,7 +4,7 @@ use crate::e2ee::{
 use crate::text::{EncryptedChatMessage, EncryptedChatPayload};
 use crate::types::{
     AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EpochId, GuildId, GuildInfo, MessageId,
-    PresenceStatus, ReactionCount, ReactionKind, UserId, UserProfile,
+    PresenceStatus, ReactionCount, ReactionKind, Role, UserId, UserProfile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +108,13 @@ pub enum ControlClientFrame {
         user_id: UserId,
         reason: String,
     },
+    UnbanUser {
+        user_id: UserId,
+    },
+    SetUserRole {
+        user_id: UserId,
+        role: Role,
+    },
     UpdateStatus {
         status_line: String,
     },
@@ -163,8 +170,10 @@ pub enum ControlServerFrame {
     },
     AuthError(String),
     ActionError(String),
-    Snapshot(ServerSnapshot),
     PeerBundleUpdated(UserPublicBundle),
+    PresenceDelta {
+        user: UserProfile,
+    },
     GroupEpochConfirmed(SignedGroupEpoch),
     EpochCollision {
         channel_id: ChannelId,
@@ -212,10 +221,6 @@ pub enum ControlServerFrame {
     GuildCreated(GuildInfo),
     ChannelCreated(ChannelInfo),
     ChannelDeleted(ChannelId),
-    PresenceUpdated {
-        users: Vec<UserProfile>,
-        peer_bundles: Vec<UserPublicBundle>,
-    },
     OlderMessages {
         channel_id: ChannelId,
         epochs: Vec<SignedGroupEpoch>,

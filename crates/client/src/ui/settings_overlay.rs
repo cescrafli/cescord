@@ -5,9 +5,8 @@ use crate::ui::theme::{
     BG_MODIFIER_SELECTED, BG_PRIMARY, BG_SECONDARY, BG_TERTIARY, STATUS_DND, STATUS_IDLE,
     STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
-use cescord_client_core::audio::{VoiceEngine, list_audio_devices};
-use cescord_client_core::core::ensure_channel_epoch;
 use cescord_client_core::core::state::{ActiveSession, SettingsTab};
+use cescord_client_core::core::{apply_voice_devices, ensure_channel_epoch, set_mic_test_enabled};
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
 use cescord_proto::ControlClientFrame;
 use egui::{
@@ -20,7 +19,7 @@ pub(crate) fn render_settings_overlay(
     ram_mb: f64,
     fps: f32,
 ) -> bool {
-    let Some(mut active_tab) = sess.settings_tab else {
+    let Some(mut active_tab) = sess.ui.settings_tab else {
         return false;
     };
     let mut want_logout = false;
@@ -124,7 +123,7 @@ pub(crate) fn render_settings_overlay(
             });
         });
 
-    sess.settings_tab = if want_close { None } else { Some(active_tab) };
+    sess.ui.settings_tab = if want_close { None } else { Some(active_tab) };
     want_logout
 }
 
@@ -179,13 +178,13 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     .color(TEXT_MUTED),
             );
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut sess.status_draft).desired_width(280.0));
+                ui.add(egui::TextEdit::singleline(&mut sess.ui.status_draft).desired_width(280.0));
                 if ui
                     .add(Button::new("Save Status").fill(ACCENT_BLURPLE))
                     .clicked()
                 {
                     sess.conn.send(ControlClientFrame::UpdateStatus {
-                        status_line: sess.status_draft.clone(),
+                        status_line: sess.ui.status_draft.clone(),
                     });
                 }
             });
@@ -193,10 +192,11 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
 }
 
 fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
-    if sess.audio_inputs_cache.is_empty() && sess.audio_outputs_cache.is_empty() {
-        let (ins, outs) = list_audio_devices();
-        sess.audio_inputs_cache = ins;
-        sess.audio_outputs_cache = outs;
+    if sess.audio_inputs_cache.is_empty()
+        && sess.audio_outputs_cache.is_empty()
+        && !sess.audio_devices_loading
+    {
+        sess.request_audio_devices_refresh();
     }
 
     Frame::NONE
@@ -206,26 +206,29 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("AUDIO DEVICES (WASAPI)")
+                    RichText::new("AUDIO DEVICES (CPAL)")
                         .size(12.0)
                         .strong()
                         .color(TEXT_MUTED),
                 );
-                if ui.small_button("Refresh Devices").clicked() {
-                    let (ins, outs) = list_audio_devices();
-                    sess.audio_inputs_cache = ins;
-                    sess.audio_outputs_cache = outs;
+                if sess.audio_devices_loading {
+                    ui.spinner();
+                } else if ui.small_button("Refresh Devices").clicked() {
+                    sess.request_audio_devices_refresh();
                 }
             });
             ui.add_space(8.0);
 
             let mut dev_changed = false;
+            let mut next_input = sess.selected_input_device.clone();
+            let mut next_output = sess.selected_output_device.clone();
+
             ui.horizontal(|ui| {
                 ui.label("Input (Microphone):");
                 let cur = sess
                     .selected_input_device
-                    .clone()
-                    .unwrap_or_else(|| "System Default".into());
+                    .as_deref()
+                    .unwrap_or("System Default");
                 egui::ComboBox::from_id_salt("mic_dev_combo")
                     .selected_text(cur)
                     .show_ui(ui, |ui| {
@@ -236,7 +239,7 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             )
                             .clicked()
                         {
-                            sess.selected_input_device = None;
+                            next_input = None;
                             dev_changed = true;
                         }
                         for name in &sess.audio_inputs_cache {
@@ -247,7 +250,7 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 )
                                 .clicked()
                             {
-                                sess.selected_input_device = Some(name.clone());
+                                next_input = Some(name.clone());
                                 dev_changed = true;
                             }
                         }
@@ -258,8 +261,8 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                 ui.label("Output (Speaker):   ");
                 let cur = sess
                     .selected_output_device
-                    .clone()
-                    .unwrap_or_else(|| "System Default".into());
+                    .as_deref()
+                    .unwrap_or("System Default");
                 egui::ComboBox::from_id_salt("spk_dev_combo")
                     .selected_text(cur)
                     .show_ui(ui, |ui| {
@@ -270,7 +273,7 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             )
                             .clicked()
                         {
-                            sess.selected_output_device = None;
+                            next_output = None;
                             dev_changed = true;
                         }
                         for name in &sess.audio_outputs_cache {
@@ -281,7 +284,7 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 )
                                 .clicked()
                             {
-                                sess.selected_output_device = Some(name.clone());
+                                next_output = Some(name.clone());
                                 dev_changed = true;
                             }
                         }
@@ -289,18 +292,7 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
             });
 
             if dev_changed {
-                let engine = VoiceEngine::start_with_devices(
-                    sess.conn.voice_tx.clone(),
-                    sess.selected_input_device.as_deref(),
-                    sess.selected_output_device.as_deref(),
-                );
-                engine.set_muted(sess.me.muted);
-                engine.set_deafened(sess.me.deafened);
-                engine.set_mic_gain(sess.mic_gain);
-                engine.set_vad_threshold(sess.vad_threshold);
-                engine.set_push_to_talk(sess.push_to_talk);
-                engine.set_mic_test(sess.mic_test_active);
-                sess.voice = Some(engine);
+                apply_voice_devices(sess, next_input, next_output);
             }
 
             ui.add_space(12.0);
@@ -327,10 +319,8 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     }))
                     .clicked()
                 {
-                    sess.mic_test_active = !sess.mic_test_active;
-                    if let Some(ref voice) = sess.voice {
-                        voice.set_mic_test(sess.mic_test_active);
-                    }
+                    let next = !sess.mic_test_active;
+                    set_mic_test_enabled(sess, next);
                 }
                 let level = sess
                     .voice
@@ -405,10 +395,18 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
                     .color(ACCENT_QUANTUM),
             );
             ui.add_space(8.0);
-            ui.label("Key Exchange (KEM)   : X25519 + NIST FIPS 203 ML-KEM-768 (Transport & Group Wrap)");
-            ui.label("Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Transcript-Bound AuthProof)");
-            ui.label("E2EE Text & Voice     : Per-Channel Epoch Key + Sender KDF (ChaCha20-Poly1305)");
-            ui.label("Dual-Level TOFU       : Server Pinning + Per-User Bundle Pinning + Password Key Vault");
+            ui.label(
+                "Key Exchange (KEM)   : X25519 + NIST FIPS 203 ML-KEM-768 (Transport & Group Wrap)",
+            );
+            ui.label(
+                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Transcript-Bound AuthProof)",
+            );
+            ui.label(
+                "E2EE Text & Voice     : Per-Channel Epoch Key + Sender KDF (ChaCha20-Poly1305)",
+            );
+            ui.label(
+                "Dual-Level TOFU       : Server Pinning + Per-User Bundle Pinning + Sealed Key Vault",
+            );
             ui.add_space(10.0);
             ui.label(RichText::new(format!("My User TOFU FP      : {my_fp}")).strong());
             ui.label(RichText::new(format!("Server TOFU FP       : {short_fp}")).strong());
@@ -417,10 +415,16 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
             ui.label(format!("Transport Ratchet Epoch : #{}", sess.rekey_epoch));
             ui.label(format!("Channel Group Epoch     : #{group_epoch}"));
             ui.horizontal(|ui| {
-                if ui.add(Button::new("Rotate Transport Keys").fill(ACCENT_BLURPLE)).clicked() {
+                if ui
+                    .add(Button::new("Rotate Transport Keys").fill(ACCENT_BLURPLE))
+                    .clicked()
+                {
                     sess.conn.send(ControlClientFrame::RekeyNotice);
                 }
-                if ui.add(Button::new("Rotate Group E2EE Epoch").fill(ACCENT_BLURPLE)).clicked() {
+                if ui
+                    .add(Button::new("Rotate Group E2EE Epoch").fill(ACCENT_BLURPLE))
+                    .clicked()
+                {
                     ensure_channel_epoch(sess, sess.selected_channel, true);
                 }
             });
@@ -428,9 +432,17 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
             ui.add_space(14.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(RichText::new("HONEST REAL-TIME TELEMETRY").size(12.0).strong().color(ACCENT_DUCK_GOLD));
-            ui.label(format!("Windows Process Working Set : {:.1} MB", ram_mb));
-            ui.label(format!("UI Frame Rate               : {:.0} FPS", fps));
-            ui.label(format!("Server TCP Round-Trip Ping  : {} ms", sess.latency_ms));
+            ui.label(
+                RichText::new("HONEST REAL-TIME TELEMETRY")
+                    .size(12.0)
+                    .strong()
+                    .color(ACCENT_DUCK_GOLD),
+            );
+            ui.label(format!("Process Memory (RSS / WS)  : {:.1} MB", ram_mb));
+            ui.label(format!("UI Frame Rate              : {:.0} FPS", fps));
+            ui.label(format!(
+                "Server TCP Round-Trip Ping : {} ms",
+                sess.latency_ms
+            ));
         });
 }

@@ -1,9 +1,11 @@
 use crate::ui::theme::{
-    ACCENT_BLURPLE, ACCENT_QUANTUM, BG_FLOATING, BG_SECONDARY, STATUS_DND, TEXT_MUTED,
+    ACCENT_BLURPLE, ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_FLOATING, BG_SECONDARY, STATUS_DND,
+    STATUS_ONLINE, TEXT_MUTED,
 };
 use cescord_client_core::core::state::ActiveSession;
 use cescord_client_core::core::{
-    accept_peer_tofu_conflict, ensure_channel_epoch, join_voice_channel, switch_text_or_dm_channel,
+    accept_peer_tofu_conflict, ensure_channel_epoch, join_voice_channel, peer_safety_number,
+    switch_text_or_dm_channel, verify_peer_safety_number,
 };
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
 use cescord_proto::{ChannelKind, ControlClientFrame};
@@ -15,8 +17,8 @@ pub(crate) fn render_workspace_modals(
     ctx: &egui::Context,
     data_root: &Path,
 ) {
-    if sess.show_quick_switcher {
-        let mut open = sess.show_quick_switcher;
+    if sess.ui.show_quick_switcher {
+        let mut open = sess.ui.show_quick_switcher;
         egui::Window::new("Quick Switcher (Ctrl+K)")
             .open(&mut open)
             .collapsible(false)
@@ -30,51 +32,181 @@ pub(crate) fn render_workspace_modals(
             )
             .show(ctx, |ui| {
                 let edit = ui.add(
-                    egui::TextEdit::singleline(&mut sess.quick_switcher_query)
+                    egui::TextEdit::singleline(&mut sess.ui.quick_switcher_query)
                         .hint_text("Where would you like to go?")
                         .desired_width(f32::INFINITY),
                 );
                 edit.request_focus();
+                let pressed_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(6.0);
-                let q = sess.quick_switcher_query.trim().to_ascii_lowercase();
-                let chs = sess.channels.clone();
-                for ch in chs
-                    .into_iter()
-                    .filter(|c| q.is_empty() || c.name.to_ascii_lowercase().contains(&q))
+                let q = sess.ui.quick_switcher_query.trim().to_ascii_lowercase();
+
+                let my_id = sess.me.id;
+                let matches: Vec<(cescord_proto::ChannelInfo, String)> = sess
+                    .channels
+                    .iter()
+                    .filter_map(|c| {
+                        let label = match c.kind {
+                            ChannelKind::WarungTeks => format!("# {}", c.name),
+                            ChannelKind::WarungSuara => format!("Voice: {}", c.name),
+                            ChannelKind::DirectMessage => {
+                                let peer = c.dm_participants.and_then(|(a, b)| {
+                                    let pid = if a == my_id { b } else { a };
+                                    sess.users.iter().find(|u| u.id == pid)
+                                });
+                                if let Some(u) = peer {
+                                    format!("DM: {} (@{})", u.display_name, u.username)
+                                } else {
+                                    format!("DM: {}", c.name)
+                                }
+                            }
+                        };
+                        if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
+                            Some((c.clone(), label))
+                        } else {
+                            None
+                        }
+                    })
                     .take(8)
-                {
-                    let label = match ch.kind {
-                        ChannelKind::WarungTeks => format!("# {}", ch.name),
-                        ChannelKind::WarungSuara => format!("Voice: {}", ch.name),
-                        ChannelKind::DirectMessage => format!("DM: {}", ch.name),
-                    };
-                    if ui
+                    .collect();
+
+                let mut chosen = None;
+                for (idx, (ch, label)) in matches.into_iter().enumerate() {
+                    let clicked = ui
                         .add_sized(
                             [ui.available_width(), 28.0],
                             Button::new(label).fill(BG_SECONDARY),
                         )
-                        .clicked()
-                    {
-                        match ch.kind {
-                            ChannelKind::WarungSuara => join_voice_channel(sess, ch.id),
-                            ChannelKind::DirectMessage => {
-                                switch_text_or_dm_channel(sess, ch.id, true)
-                            }
-                            ChannelKind::WarungTeks => {
-                                sess.selected_guild = ch.guild_id;
-                                switch_text_or_dm_channel(sess, ch.id, false);
-                            }
-                        }
-                        sess.quick_switcher_query.clear();
-                        sess.show_quick_switcher = false;
+                        .clicked();
+                    if clicked || (pressed_enter && idx == 0) {
+                        chosen = Some(ch);
+                        break;
                     }
                 }
+                if let Some(ch) = chosen {
+                    match ch.kind {
+                        ChannelKind::WarungSuara => join_voice_channel(sess, ch.id),
+                        ChannelKind::DirectMessage => switch_text_or_dm_channel(sess, ch.id, true),
+                        ChannelKind::WarungTeks => {
+                            sess.selected_guild = ch.guild_id;
+                            switch_text_or_dm_channel(sess, ch.id, false);
+                        }
+                    }
+                    sess.ui.quick_switcher_query.clear();
+                    sess.ui.show_quick_switcher = false;
+                }
             });
-        sess.show_quick_switcher = open;
+        if !open {
+            sess.ui.quick_switcher_query.clear();
+            sess.ui.show_quick_switcher = false;
+        }
     }
 
-    if sess.show_quantum_modal {
-        let mut open = sess.show_quantum_modal;
+    if sess.ui.show_dm_safety_modal {
+        let dm_peer = sess
+            .channels
+            .iter()
+            .find(|c| c.id == sess.selected_channel && c.kind == ChannelKind::DirectMessage)
+            .and_then(|c| c.dm_participants)
+            .and_then(|(a, b)| {
+                let pid = if a == sess.me.id { b } else { a };
+                sess.users.iter().find(|u| u.id == pid).cloned()
+            });
+
+        if let Some(peer) = dm_peer {
+            let mut open = sess.ui.show_dm_safety_modal;
+            egui::Window::new(format!("Verify Safety Number — {}", peer.display_name))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(360.0)
+                .frame(
+                    Frame::NONE
+                        .fill(BG_FLOATING)
+                        .corner_radius(10.0)
+                        .inner_margin(14.0),
+                )
+                .show(ctx, |ui| {
+                    if let Some((digits, verified)) = peer_safety_number(sess, peer.id) {
+                        ui.label(
+                            RichText::new(if verified {
+                                "STATUS: TERVERIFIKASI (Out-of-Band)"
+                            } else {
+                                "BANDINGKAN ANGKA INI SECARA LANGSUNG / CALL:"
+                            })
+                            .strong()
+                            .color(if verified {
+                                STATUS_ONLINE
+                            } else {
+                                ACCENT_DUCK_GOLD
+                            }),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(digits).monospace().size(13.5));
+                        ui.add_space(8.0);
+                        if !verified
+                            && ui
+                                .add(Button::new("Mark Safety Number Verified").fill(STATUS_ONLINE))
+                                .clicked()
+                        {
+                            let _ = verify_peer_safety_number(sess, data_root, peer.id);
+                        }
+                    } else if sess.peer_trust.has_conflict(peer.id) {
+                        ui.colored_label(
+                            STATUS_DND,
+                            "PERINGATAN: Kunci identitas peer berubah (TOFU conflict)!",
+                        );
+                        if ui.button("Trust New Peer Key").clicked() {
+                            accept_peer_tofu_conflict(sess, data_root, peer.id);
+                        }
+                    } else {
+                        ui.colored_label(TEXT_MUTED, "Kunci publik peer belum tersedia.");
+                    }
+                });
+            sess.ui.show_dm_safety_modal = open;
+        } else {
+            sess.ui.show_dm_safety_modal = false;
+        }
+    }
+
+    if let Some((del_id, del_name)) = sess.ui.confirm_delete_channel.clone() {
+        let mut open = true;
+        egui::Window::new("Delete Channel Confirmation")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(BG_FLOATING)
+                    .corner_radius(10.0)
+                    .inner_margin(14.0),
+            )
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Hapus channel '#{del_name}' secara permanen beserta seluruh riwayat pesan?"
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(Button::new("Delete Permanently").fill(STATUS_DND))
+                        .clicked()
+                    {
+                        sess.conn
+                            .send(ControlClientFrame::DeleteChannel { channel_id: del_id });
+                        sess.ui.confirm_delete_channel = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        sess.ui.confirm_delete_channel = None;
+                    }
+                });
+            });
+        if !open {
+            sess.ui.confirm_delete_channel = None;
+        }
+    }
+
+    if sess.ui.show_quantum_modal {
+        let mut open = sess.ui.show_quantum_modal;
         let short_fp = format_fingerprint_short(&sess.conn.server_fingerprint);
         let hex_fp = format_fingerprint_hex(&sess.conn.server_fingerprint);
         let user_fp = format_fingerprint_short(&sess.user_identity.fingerprint());
@@ -165,11 +297,11 @@ pub(crate) fn render_workspace_modals(
                     }
                 }
             });
-        sess.show_quantum_modal = open;
+        sess.ui.show_quantum_modal = open;
     }
 
-    if sess.show_create_guild {
-        let mut open = sess.show_create_guild;
+    if sess.ui.show_create_guild {
+        let mut open = sess.ui.show_create_guild;
         egui::Window::new("Create a Server")
             .open(&mut open)
             .collapsible(false)
@@ -181,25 +313,32 @@ pub(crate) fn render_workspace_modals(
                     .inner_margin(14.0),
             )
             .show(ctx, |ui| {
-                ui.label("Server Name:");
-                ui.text_edit_singleline(&mut sess.new_guild_name);
+                ui.label("Server Name (min 2 karakter):");
+                ui.text_edit_singleline(&mut sess.ui.new_guild_name);
                 ui.label("Motto / Description:");
-                ui.text_edit_singleline(&mut sess.new_guild_motto);
-                if ui.add(Button::new("Create").fill(ACCENT_BLURPLE)).clicked() {
+                ui.text_edit_singleline(&mut sess.ui.new_guild_motto);
+                let valid = sess.ui.new_guild_name.trim().chars().count() >= 2;
+                if ui
+                    .add_enabled(valid, Button::new("Create").fill(ACCENT_BLURPLE))
+                    .clicked()
+                {
+                    sess.self_pending_create_guild = true;
                     sess.conn.send(ControlClientFrame::CreateGuild {
-                        name: sess.new_guild_name.clone(),
-                        motto: sess.new_guild_motto.clone(),
+                        name: sess.ui.new_guild_name.clone(),
+                        motto: sess.ui.new_guild_motto.clone(),
                     });
-                    sess.new_guild_name.clear();
-                    sess.new_guild_motto.clear();
-                    sess.show_create_guild = false;
+                    sess.ui.new_guild_name.clear();
+                    sess.ui.new_guild_motto.clear();
+                    sess.ui.show_create_guild = false;
                 }
             });
-        sess.show_create_guild = open;
+        if !open {
+            sess.ui.show_create_guild = false;
+        }
     }
 
-    if sess.show_create_channel {
-        let mut open = sess.show_create_channel;
+    if sess.ui.show_create_channel {
+        let mut open = sess.ui.show_create_channel;
         egui::Window::new("Create Channel")
             .open(&mut open)
             .collapsible(false)
@@ -213,38 +352,42 @@ pub(crate) fn render_workspace_modals(
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
-                        &mut sess.new_channel_kind,
+                        &mut sess.ui.new_channel_kind,
                         ChannelKind::WarungTeks,
                         "Text Channel",
                     );
                     ui.selectable_value(
-                        &mut sess.new_channel_kind,
+                        &mut sess.ui.new_channel_kind,
                         ChannelKind::WarungSuara,
                         "Voice Channel",
                     );
                 });
                 ui.label("Category:");
-                ui.text_edit_singleline(&mut sess.new_channel_category);
-                ui.label("Channel Name:");
-                ui.text_edit_singleline(&mut sess.new_channel_name);
+                ui.text_edit_singleline(&mut sess.ui.new_channel_category);
+                ui.label("Channel Name (min 2 karakter):");
+                ui.text_edit_singleline(&mut sess.ui.new_channel_name);
                 ui.label("Topic:");
-                ui.text_edit_singleline(&mut sess.new_channel_topic);
+                ui.text_edit_singleline(&mut sess.ui.new_channel_topic);
+                let valid = sess.ui.new_channel_name.trim().chars().count() >= 2;
                 if ui
-                    .add(Button::new("Create Channel").fill(ACCENT_BLURPLE))
+                    .add_enabled(valid, Button::new("Create Channel").fill(ACCENT_BLURPLE))
                     .clicked()
                 {
+                    sess.self_pending_create_channel = true;
                     sess.conn.send(ControlClientFrame::CreateChannel {
                         guild_id: sess.selected_guild,
-                        category: sess.new_channel_category.clone(),
-                        name: sess.new_channel_name.clone(),
-                        kind: sess.new_channel_kind,
-                        topic: sess.new_channel_topic.clone(),
+                        category: sess.ui.new_channel_category.clone(),
+                        name: sess.ui.new_channel_name.clone(),
+                        kind: sess.ui.new_channel_kind,
+                        topic: sess.ui.new_channel_topic.clone(),
                     });
-                    sess.new_channel_name.clear();
-                    sess.new_channel_topic.clear();
-                    sess.show_create_channel = false;
+                    sess.ui.new_channel_name.clear();
+                    sess.ui.new_channel_topic.clear();
+                    sess.ui.show_create_channel = false;
                 }
             });
-        sess.show_create_channel = open;
+        if !open {
+            sess.ui.show_create_channel = false;
+        }
     }
 }

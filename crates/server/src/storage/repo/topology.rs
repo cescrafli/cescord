@@ -1,5 +1,11 @@
-use crate::storage::schema::{CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE, USERS_TABLE, alloc_id};
-use cescord_proto::{ChannelId, ChannelInfo, ChannelKind, GuildId, GuildInfo, UserId};
+use crate::storage::schema::{
+    BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE,
+    CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE, MESSAGES_TABLE, MSG_BLOBS_TABLE, USERS_TABLE,
+    alloc_id, encode_row,
+};
+use cescord_proto::{
+    ChannelId, ChannelInfo, ChannelKind, GuildId, GuildInfo, MAX_NAME_LEN, MAX_TOPIC_LEN, UserId,
+};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub struct TopologyRepo<'a> {
@@ -8,11 +14,21 @@ pub struct TopologyRepo<'a> {
 
 impl<'a> TopologyRepo<'a> {
     pub fn create_guild(&self, name: &str, motto: &str) -> Result<GuildInfo, String> {
-        let clean_name: String = name.trim().chars().take(36).collect();
-        if clean_name.len() < 2 {
-            return Err("Nama server minimal 2 huruf.".into());
+        let clean_name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME_LEN)
+            .collect();
+        if clean_name.chars().count() < 2 {
+            return Err("Nama server minimal 2 karakter.".into());
         }
-        let clean_motto: String = motto.trim().chars().take(80).collect();
+        let clean_motto: String = motto
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TOPIC_LEN)
+            .collect();
         let badge_text: String = clean_name
             .split_whitespace()
             .filter_map(|w| w.chars().next())
@@ -35,12 +51,13 @@ impl<'a> TopologyRepo<'a> {
                 badge_text
             },
         };
+        let encoded = encode_row(&guild)?;
         {
             let mut guilds = write_txn
                 .open_table(GUILDS_TABLE)
                 .map_err(|e| e.to_string())?;
             guilds
-                .insert(id, postcard::to_allocvec(&guild).unwrap().as_slice())
+                .insert(id, encoded.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -63,12 +80,16 @@ impl<'a> TopologyRepo<'a> {
                 .to_ascii_lowercase()
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .take(32)
+                .take(MAX_NAME_LEN)
                 .collect()
         } else {
-            name.trim().chars().take(32).collect()
+            name.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_NAME_LEN)
+                .collect()
         };
-        if clean.len() < 2 {
+        if clean.chars().count() < 2 {
             return Err("Nama channel minimal 2 karakter.".into());
         }
         let clean_cat: String = {
@@ -80,7 +101,12 @@ impl<'a> TopologyRepo<'a> {
                     ChannelKind::DirectMessage => "DIRECT MESSAGES".into(),
                 }
             } else {
-                trimmed.to_uppercase().chars().take(28).collect()
+                trimmed
+                    .to_uppercase()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_NAME_LEN)
+                    .collect()
             }
         };
 
@@ -100,15 +126,21 @@ impl<'a> TopologyRepo<'a> {
             category: clean_cat,
             name: clean,
             kind,
-            topic: topic.trim().chars().take(96).collect(),
+            topic: topic
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_TOPIC_LEN)
+                .collect(),
             dm_participants: None,
         };
+        let encoded = encode_row(&ch)?;
         {
             let mut channels = write_txn
                 .open_table(CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
             channels
-                .insert(id, postcard::to_allocvec(&ch).unwrap().as_slice())
+                .insert(id, encoded.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -157,6 +189,7 @@ impl<'a> TopologyRepo<'a> {
                 topic: "Percakapan Pribadi True E2EE Hybrid PQC".into(),
                 dm_participants: Some(pair),
             };
+            let encoded = encode_row(&ch)?;
             {
                 let mut pairs = write_txn
                     .open_table(DM_PAIRS_TABLE)
@@ -166,7 +199,7 @@ impl<'a> TopologyRepo<'a> {
                     .open_table(CHANNELS_TABLE)
                     .map_err(|e| e.to_string())?;
                 channels
-                    .insert(cid, postcard::to_allocvec(&ch).unwrap().as_slice())
+                    .insert(cid, encoded.as_slice())
                     .map_err(|e| e.to_string())?;
             }
             ch
@@ -175,8 +208,11 @@ impl<'a> TopologyRepo<'a> {
         Ok(ch)
     }
 
-    pub fn delete_channel(&self, channel_id: ChannelId) -> Result<(), String> {
+    /// Cascades deletion of channel metadata, messages, blob references, and epoch chain,
+    /// returning candidate blob hashes so the caller can unlink unreferenced `.bin` files.
+    pub fn delete_channel(&self, channel_id: ChannelId) -> Result<Vec<[u8; 32]>, String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let mut freed_blobs = Vec::new();
         {
             let mut channels = write_txn
                 .open_table(CHANNELS_TABLE)
@@ -190,9 +226,83 @@ impl<'a> TopologyRepo<'a> {
                 return Err("Channel DM tidak dapat dihapus melalui perintah ini.".into());
             }
             channels.remove(channel_id).map_err(|e| e.to_string())?;
+
+            let mut msgs = write_txn
+                .open_table(MESSAGES_TABLE)
+                .map_err(|e| e.to_string())?;
+            let msg_keys: Vec<(u64, u64)> = msgs
+                .range((channel_id, 0)..=(channel_id, u64::MAX))
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+                .collect();
+            for k in msg_keys {
+                let _ = msgs.remove(k);
+            }
+
+            let mut mblobs = write_txn
+                .open_table(MSG_BLOBS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut brefs = write_txn
+                .open_table(BLOB_REFS_TABLE)
+                .map_err(|e| e.to_string())?;
+            type MsgBlobRow = ((u64, u64), Vec<[u8; 32]>);
+            let mb_rows: Vec<MsgBlobRow> = mblobs
+                .range((channel_id, 0)..=(channel_id, u64::MAX))
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| {
+                    let (k, v) = e.ok()?;
+                    let list: Vec<[u8; 32]> = postcard::from_bytes(v.value()).ok()?;
+                    Some((k.value(), list))
+                })
+                .collect();
+            for ((cid, mid), list) in mb_rows {
+                let _ = mblobs.remove((cid, mid));
+                for h in list {
+                    let _ = brefs.remove((&h, cid, mid));
+                    if !freed_blobs.contains(&h) {
+                        freed_blobs.push(h);
+                    }
+                }
+            }
+
+            let mut bch = write_txn
+                .open_table(BLOB_CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let bch_hashes: Vec<[u8; 32]> = bch
+                .iter()
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| {
+                    let (k, _) = e.ok()?;
+                    let (h, cid) = k.value();
+                    (cid == channel_id).then_some(*h)
+                })
+                .collect();
+            for h in bch_hashes {
+                let _ = bch.remove((&h, channel_id));
+                if !freed_blobs.contains(&h) {
+                    freed_blobs.push(h);
+                }
+            }
+
+            let mut ep_tbl = write_txn
+                .open_table(CHANNEL_EPOCHS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let ep_keys: Vec<(u64, u64)> = ep_tbl
+                .range((channel_id, 0)..=(channel_id, u64::MAX))
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+                .collect();
+            for k in ep_keys {
+                let _ = ep_tbl.remove(k);
+            }
+
+            let mut act_tbl = write_txn
+                .open_table(CHANNEL_ACTIVE_EPOCH_TABLE)
+                .map_err(|e| e.to_string())?;
+            let _ = act_tbl.remove(channel_id);
         }
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(freed_blobs)
     }
 
     pub fn get_channel(&self, channel_id: ChannelId) -> Result<Option<ChannelInfo>, String> {

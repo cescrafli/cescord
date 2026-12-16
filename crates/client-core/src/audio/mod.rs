@@ -30,7 +30,9 @@ pub const MAX_PEER_SLOTS: usize = 16;
 #[derive(Clone, Debug)]
 pub struct DecodedVoiceEvent {
     pub sender_id: UserId,
+    pub sender_instance_id: u64,
     pub channel_id: ChannelId,
+    pub seq: u64,
     pub kind: VoicePayloadKind,
 }
 
@@ -52,6 +54,8 @@ pub struct SharedAudioState {
     pub vad_threshold_bits: AtomicU32,
     pub local_level_bits: AtomicU32,
     pub local_speaking: AtomicBool,
+    pub capture_error: AtomicBool,
+    pub playback_error: AtomicBool,
     pub mic_raw_ring: SpscRing,
     pub loopback_ring: SpscRing,
     pub local_sb_ring: SpscRing,
@@ -82,6 +86,8 @@ impl SharedAudioState {
             vad_threshold_bits: AtomicU32::new(0.015f32.to_bits()),
             local_level_bits: AtomicU32::new(0.0f32.to_bits()),
             local_speaking: AtomicBool::new(false),
+            capture_error: AtomicBool::new(false),
+            playback_error: AtomicBool::new(false),
             mic_raw_ring: SpscRing::with_capacity(96_000),
             loopback_ring: SpscRing::with_capacity(cap),
             local_sb_ring: SpscRing::with_capacity(cap * 2),
@@ -103,7 +109,7 @@ pub struct VoiceEngine {
     _output_stream: Option<Stream>,
     capture_thread: Option<JoinHandle<()>>,
     mixer_thread: Option<JoinHandle<()>>,
-    mixer_tx: std_mpsc::Sender<DecodedVoiceEvent>,
+    mixer_tx: std_mpsc::SyncSender<DecodedVoiceEvent>,
     pub status_message: String,
 }
 
@@ -130,8 +136,6 @@ impl VoiceEngine {
         output_name: Option<&str>,
     ) -> Self {
         let host = cpal::default_host();
-        // Open output first with temporary state to probe hardware rate?
-        // Actually probe default_output_config rate cleanly via a tiny pre-check so all rings share exact `out_rate`.
         let probed_rate = self::device::pick_output_device(&host, output_name)
             .and_then(|d| d.default_output_config().ok())
             .map(|c| c.sample_rate().max(8000))
@@ -163,11 +167,11 @@ impl VoiceEngine {
             }
         };
 
-        let (mixer_tx, mixer_rx) = std_mpsc::channel();
+        let (mixer_tx, mixer_rx) = std_mpsc::sync_channel(256);
         let mixer_thread = spawn_mixer_worker(Arc::clone(&shared), out_rate, mixer_rx).ok();
 
         let status_message = if notes.is_empty() {
-            "Audio WASAPI aktif (Lock-Free SPSC + Jitter Buffer E2EE)".into()
+            "Audio aktif (Lock-Free SPSC + Sequence Jitter E2EE)".into()
         } else {
             notes.join(" | ")
         };
@@ -182,6 +186,30 @@ impl VoiceEngine {
             mixer_tx,
             status_message,
         }
+    }
+
+    pub fn has_input_stream(&self) -> bool {
+        self._input_stream.is_some()
+    }
+
+    pub fn has_output_stream(&self) -> bool {
+        self._output_stream.is_some()
+    }
+
+    pub fn active_peer_slots(&self) -> Vec<UserId> {
+        self.shared
+            .peer_slots
+            .iter()
+            .filter_map(|slot| {
+                let uid = slot.user_id.load(Ordering::Acquire);
+                (uid != 0).then_some(uid)
+            })
+            .collect()
+    }
+
+    pub fn has_stream_error(&self) -> bool {
+        self.shared.capture_error.load(Ordering::Acquire)
+            || self.shared.playback_error.load(Ordering::Acquire)
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -259,35 +287,12 @@ impl VoiceEngine {
         }
     }
 
+    /// Enqueues incoming remote audio into the bounded mixer channel; drops on overflow
+    /// without mutating `peer_slots` atomics directly (mixer owns all slot assignments).
     pub fn push_remote_payload(&self, payload: DecodedVoiceEvent) {
         if self.shared.deafened.load(Ordering::Relaxed) {
             return;
         }
-        let now = self.shared.elapsed_ms();
-        for slot in &self.shared.peer_slots {
-            if slot.user_id.load(Ordering::Relaxed) == payload.sender_id {
-                slot.last_heard_ms.store(now, Ordering::Relaxed);
-                break;
-            }
-        }
-        // Also eagerly record speaker timestamp on free slot if first packet before mixer assigns one.
-        if !self
-            .shared
-            .peer_slots
-            .iter()
-            .any(|s| s.user_id.load(Ordering::Relaxed) == payload.sender_id)
-        {
-            for slot in &self.shared.peer_slots {
-                if slot
-                    .user_id
-                    .compare_exchange(0, payload.sender_id, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    slot.last_heard_ms.store(now, Ordering::Relaxed);
-                    break;
-                }
-            }
-        }
-        let _ = self.mixer_tx.send(payload);
+        let _ = self.mixer_tx.try_send(payload);
     }
 }

@@ -1,47 +1,42 @@
 # CesCord
 
-**CesCord** is a fast, lightweight, 100% pure-Rust local chat and voice desktop application built with native GPU rendering and **True End-to-End Encryption (E2EE)** backed by Hybrid Classical + Post-Quantum Cryptography.
+CesCord is a Windows desktop chat and voice app written in Rust. Messages, file attachments, and voice audio are encrypted end to end using classical cryptography paired with post quantum primitives (`X25519` alongside `ML-KEM-768`, and `Ed25519` alongside `ML-DSA-65`).
 
-## Workspace Architecture
+## Project layout
 
-CesCord is organized into five decoupled workspace crates plus standalone `cargo-fuzz` targets:
+The repository contains five workspace crates plus a standalone fuzzing package:
 
-- `crates/proto` (`cescord-proto`) — Wire protocol `v4` definitions for Control, Text E2EE, Blind Voice E2EE, and Hash-Chained Group Epochs with strict bounds (`limits.rs`) and golden wire round-trip tests.
-- `crates/crypto` (`cescord-crypto`) — Hybrid PQC transport handshake (`X25519 + ML-KEM-768`, `Ed25519 + ML-DSA-65`), encrypted identity vaults (`Argon2id` + `ChaCha20-Poly1305`), transcript-bound `AuthProof`, Dual-Level TOFU + 60-digit Safety Numbers, hash-chained `GroupEpochProposal`, and channel/sender-isolated E2EE keys.
-- `crates/server` (`cescord-server`) — Headless local/LAN server with transactional `redb` `v2/v3 -> v4` migrations, orphan blob GC, bounded rate limiters & Argon2id concurrency semaphores, slow-consumer eviction, CAS + `prev_epoch_hash` chain validation, security audit logging, and a hardened blind UDP voice relay.
-- `crates/client-core` (`cescord-client-core`) — Zero-GUI client engine encapsulating Windows DPAPI-sealed session storage (`keystore.rs`), Job-Object-managed local host lifecycle (`KILL_ON_JOB_CLOSE`), structured task cancellation, lock-free atomic SPSC audio rings + `AdaptiveJitterBuffer` + VAD (`audio/`), UTF-8-safe Markdown parsing, and domain controllers (`session_ctrl`, `e2ee_ctrl`, `chat_ctrl`, `voice_ctrl`).
-- `crates/client` (`cescord-client`) — Slim native `egui`/`eframe` desktop shell with cached Markdown layout & viewport-culled chat feeds (`ui/cache.rs`, `ui/chat/`), modular sidebars (`ui/sidebar/`), and out-of-band Safety Number verification.
-- `fuzz/` — Fuzz targets covering wire framing (`fuzz_protocol`), Markdown parsing (`fuzz_markdown`), transport handshake & UDP AEAD (`fuzz_crypto_transport`), E2EE epochs/messages/vaults (`fuzz_crypto_e2ee`), and IMA-ADPCM audio decoding (`fuzz_audio_codec`).
+1. `crates/proto` (`cescord-proto`) defines the `v5` wire protocol for control frames, encrypted chat payloads, voice packets, and chained group epochs, with size caps in `limits.rs`, strict `postcard::take_from_bytes` decoding, and fixed byte vector golden tests.
+2. `crates/crypto` (`cescord-crypto`) handles the hybrid transport handshake, directional TCP and UDP AEAD ciphers (`UdpVoiceSender` and `UdpVoiceReceiver`), Argon2id key vaults with saved cost parameters, transcript bound `AuthProof` login checks, server and peer TOFU checks, 60 digit Safety Numbers, and `GroupEpochProposal` wrapping.
+3. `crates/server` (`cescord-server`) runs the local or LAN relay server backed by `redb` (`v5` staging migrations), persistent bans, role hierarchy checks, orphan blob cleanup, sharded handshake and per action rate limiters, Argon2id concurrency caps, nonblocking slow consumer eviction, JSONL audit logging (`security_audit.jsonl`), and supply chain verification against `deny.toml`.
+4. `crates/client-core` (`cescord-client-core`) holds core client logic separate from the GUI: Windows DPAPI keystore storage (`keystore.rs`), persisted epoch hash verification (`client_trust_v5.redb`), Win32 Job Object child server management, atomic SPSC audio rings, streaming resampler, sequence ordered jitter buffer, adaptive VAD, WASAPI stream telemetry, Markdown parser, reconnect backoff, and domain controllers.
+5. `crates/client` (`cescord-client`) implements the native `egui` and `eframe` desktop interface on OpenGL, storing profile data inside `%LOCALAPPDATA%\CesCord\cescord_data` (`CESCORD_DATA_DIR`), caching decoded images and message layouts, picking files asynchronously, switching WASAPI devices cleanly, and providing both headless UI tests and `--smoke-test-windows` live GPU plus hardware audio verification.
+6. `fuzz` holds targets for wire decoding (`fuzz_protocol`), Markdown parsing (`fuzz_markdown`), transport AEAD and handshakes (`fuzz_crypto_transport`), group E2EE and attachments (`fuzz_crypto_e2ee`), and ADPCM plus sample rate resampling (`fuzz_audio_codec`), driven on Windows by a standalone pure Rust mutation runner.
 
-## Security Documentation
+More details live in [SECURITY.md](SECURITY.md) and [docs/SPEC.md](docs/SPEC.md).
 
-- Threat model & security invariants: [SECURITY.md](SECURITY.md)
-- Wire protocol & cryptographic specification: [docs/SPEC.md](docs/SPEC.md)
+## Building and testing
 
-## Building & Running
-
-Requires Rust (`1.89+`, tested on Windows).
+You need Rust 1.89 or newer on Windows (`x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc`).
 
 ```sh
-# Run unit, migration, integration, adversarial E2EE, and in-tree corpus tests
 cargo test --workspace
-
-# Run strict lint & formatting checks
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-
-# Build optimized release binaries
 cargo build --release --workspace
 ```
 
-Release executables are produced at:
-- `target/release/cescord.exe` — Desktop client (can spawn local `cescord-server.exe` on demand)
-- `target/release/cescord-server.exe` — Standalone local/LAN server
+You can also run any fuzz target or the live OpenGL plus WASAPI hardware smoke check directly:
 
-### Keyboard Shortcuts
+```sh
+cargo run --manifest-path fuzz/Cargo.toml --bin fuzz_protocol -- --runs=25000
+target\release\cescord.exe --smoke-test-windows
+```
 
-- `Enter` / `Shift+Enter`: Send message / insert newline
-- `Up Arrow` (empty composer): Edit your last sent message
-- `Ctrl+K`: Quick Switcher
-- `Ctrl+Shift+M` / `Ctrl+Shift+D`: Toggle Mute / Deafen
-- `Esc`: Close overlays, modals, or cancel reply/edit
+Release binaries land under `target\release\` as `cescord.exe` for the desktop client and `cescord-server.exe` for the standalone server. Starting local host mode from the desktop app launches `cescord-server.exe` beside it automatically under a `KILL_ON_JOB_CLOSE` Win32 Job Object.
+
+By default, client databases and local vaults live in `%LOCALAPPDATA%\CesCord\cescord_data`. Set `CESCORD_DATA_DIR` to use a custom folder.
+
+## Keyboard shortcuts
+
+When the message composer has focus, `Enter` sends the message, `Shift+Enter` inserts a newline, and `Up Arrow` on an empty box opens your last message to edit. Anywhere in a session, `Ctrl+K` opens the quick switcher, `Ctrl+Shift+M` toggles mute, `Ctrl+Shift+D` toggles deafen, and `Esc` closes open modals, popovers, or active reply and edit bars.

@@ -12,7 +12,7 @@ use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed, ke
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-const DOMAIN_SERVER_FP: &str = "CesCord-v1-ServerCompositeIdentity";
+const DOMAIN_SERVER_FP: &str = "CesCord-v5-ServerCompositeIdentity";
 const DOMAIN_USER_FP: &str = "CesCord-v3-UserCompositeIdentity";
 
 /// Generates `N` bytes from the OS cryptographic RNG.
@@ -22,10 +22,11 @@ pub fn csprng_bytes<const N: usize>() -> Result<[u8; N], String> {
     Ok(out)
 }
 
-/// Computes the 256-bit BLAKE3 composite fingerprint of a server's `Ed25519 || ML-DSA-65` keys.
+/// Computes the 256-bit BLAKE3 composite fingerprint of a server's `Ed25519 || len || ML-DSA-65` keys.
 pub fn composite_identity_fingerprint(ed_vk: &[u8; 32], pq_vk_bytes: &[u8]) -> [u8; 32] {
     let mut h = Hasher::new_derive_key(DOMAIN_SERVER_FP);
     h.update(ed_vk);
+    h.update(&(pq_vk_bytes.len() as u32).to_le_bytes());
     h.update(pq_vk_bytes);
     *h.finalize().as_bytes()
 }
@@ -54,35 +55,29 @@ pub fn format_fingerprint_hex(fp: &[u8; 32]) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Derives a symmetric 60-digit (12 x 5) out-of-band Safety Number comparing two identity fingerprints.
+/// Derives a symmetric 60-digit (12 x 5) out-of-band Safety Number without modulo bias.
 pub fn compute_safety_number(fp_a: &[u8; 32], fp_b: &[u8; 32]) -> String {
     let (low, high) = if fp_a <= fp_b {
         (fp_a, fp_b)
     } else {
         (fp_b, fp_a)
     };
-    let mut h1 = Hasher::new_derive_key("CesCord-v4-SafetyNumber-A");
-    h1.update(low);
-    h1.update(high);
-    let d1 = *h1.finalize().as_bytes();
+    let mut h = Hasher::new_derive_key("CesCord-v5-SafetyNumber-XOF");
+    h.update(low);
+    h.update(high);
+    let mut xof = h.finalize_xof();
 
-    let mut h2 = Hasher::new_derive_key("CesCord-v4-SafetyNumber-B");
-    h2.update(&d1);
-    h2.update(low);
-    h2.update(high);
-    let d2 = *h2.finalize().as_bytes();
-
-    let mut stream = [0u8; 64];
-    stream[..32].copy_from_slice(&d1);
-    stream[32..64].copy_from_slice(&d2);
-
-    (0..12)
-        .map(|i| {
-            let chunk = u32::from_le_bytes(stream[i * 4..i * 4 + 4].try_into().unwrap());
-            format!("{:05}", chunk % 100_000)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    const UNBIASED_CEIL: u32 = (u32::MAX / 100_000) * 100_000;
+    let mut groups = Vec::with_capacity(12);
+    while groups.len() < 12 {
+        let mut buf = [0u8; 4];
+        xof.fill(&mut buf);
+        let val = u32::from_le_bytes(buf);
+        if val < UNBIASED_CEIL {
+            groups.push(format!("{:05}", val % 100_000));
+        }
+    }
+    groups.join(" ")
 }
 
 /// Long-term hybrid server identity combining Classical Ed25519 + NIST FIPS 204 ML-DSA-65.
@@ -90,14 +85,41 @@ pub fn compute_safety_number(fp_a: &[u8; 32], fp_b: &[u8; 32]) -> String {
 pub struct HybridServerIdentity {
     ed_seed: [u8; 32],
     pq_seed: [u8; 32],
+    #[zeroize(skip)]
+    cached_ed_vk: [u8; 32],
+    #[zeroize(skip)]
+    cached_pq_vk: Vec<u8>,
+    #[zeroize(skip)]
+    cached_fp: [u8; 32],
 }
 
 impl HybridServerIdentity {
+    fn from_seeds(ed_seed: [u8; 32], pq_seed: [u8; 32]) -> Self {
+        let cached_ed_vk = EdSigningKey::from_bytes(&ed_seed)
+            .verifying_key()
+            .to_bytes();
+        let pq_s =
+            ml_dsa::Seed::try_from(pq_seed.as_slice()).expect("32-byte ML-DSA seed always fits");
+        let cached_pq_vk = PqSigningKey::<MlDsa65>::from_seed(&pq_s)
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .to_vec();
+        let cached_fp = composite_identity_fingerprint(&cached_ed_vk, &cached_pq_vk);
+        Self {
+            ed_seed,
+            pq_seed,
+            cached_ed_vk,
+            cached_pq_vk,
+            cached_fp,
+        }
+    }
+
     pub fn generate() -> Result<Self, String> {
-        Ok(Self {
-            ed_seed: csprng_bytes::<32>()?,
-            pq_seed: csprng_bytes::<32>()?,
-        })
+        Ok(Self::from_seeds(
+            csprng_bytes::<32>()?,
+            csprng_bytes::<32>()?,
+        ))
     }
 
     pub fn from_seed_bytes(bytes: &[u8]) -> Result<Self, String> {
@@ -108,7 +130,7 @@ impl HybridServerIdentity {
         let mut pq_seed = [0u8; 32];
         ed_seed.copy_from_slice(&bytes[..32]);
         pq_seed.copy_from_slice(&bytes[32..64]);
-        Ok(Self { ed_seed, pq_seed })
+        Ok(Self::from_seeds(ed_seed, pq_seed))
     }
 
     pub fn to_seed_bytes(&self) -> Zeroizing<[u8; 64]> {
@@ -128,10 +150,16 @@ impl HybridServerIdentity {
         PqSigningKey::<MlDsa65>::from_seed(&seed)
     }
 
+    pub fn cached_ed25519_vk(&self) -> [u8; 32] {
+        self.cached_ed_vk
+    }
+
+    pub fn cached_mldsa65_vk(&self) -> &[u8] {
+        &self.cached_pq_vk
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
-        let ed_vk = self.ed25519_signing_key().verifying_key().to_bytes();
-        let pq_vk = self.mldsa65_signing_key().verifying_key().encode();
-        composite_identity_fingerprint(&ed_vk, pq_vk.as_slice())
+        self.cached_fp
     }
 }
 
@@ -142,27 +170,71 @@ pub struct HybridUserIdentity {
     pq_seed: [u8; 32],
     x25519_seed: [u8; 32],
     mlkem_seed: [u8; 64],
+    #[zeroize(skip)]
+    cached_pub: CachedPubKeys,
+    #[zeroize(skip)]
+    cached_fp: [u8; 32],
 }
+
+#[derive(Clone)]
+struct CachedPubKeys(PublicIdentityKeys);
 
 impl std::fmt::Debug for HybridUserIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridUserIdentity")
-            .field(
-                "fingerprint",
-                &format_fingerprint_short(&self.fingerprint()),
-            )
+            .field("fingerprint", &format_fingerprint_short(&self.cached_fp))
             .finish_non_exhaustive()
     }
 }
 
 impl HybridUserIdentity {
+    fn from_seeds(
+        ed_seed: [u8; 32],
+        pq_seed: [u8; 32],
+        x25519_seed: [u8; 32],
+        mlkem_seed: [u8; 64],
+    ) -> Self {
+        let ed_vk = EdSigningKey::from_bytes(&ed_seed)
+            .verifying_key()
+            .to_bytes();
+        let pq_s = ml_dsa::Seed::try_from(pq_seed.as_slice()).expect("32-byte seed fits");
+        let pq_vk = PqSigningKey::<MlDsa65>::from_seed(&pq_s)
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .to_vec();
+        let x25519_pk = X25519PublicKey::from(&X25519StaticSecret::from(x25519_seed)).to_bytes();
+        let mlkem_s = MlKemSeed::try_from(mlkem_seed.as_slice()).expect("64-byte seed fits");
+        let mlkem768_ek = DecapsulationKey::<MlKem768>::from_seed(mlkem_s)
+            .encapsulation_key()
+            .to_bytes()
+            .as_slice()
+            .to_vec();
+
+        let pub_keys = PublicIdentityKeys {
+            ed25519_vk: ed_vk,
+            mldsa65_vk: pq_vk,
+            x25519_pk,
+            mlkem768_ek,
+        };
+        let cached_fp = user_bundle_fingerprint(&pub_keys);
+        Self {
+            ed_seed,
+            pq_seed,
+            x25519_seed,
+            mlkem_seed,
+            cached_pub: CachedPubKeys(pub_keys),
+            cached_fp,
+        }
+    }
+
     pub fn generate() -> Result<Self, String> {
-        Ok(Self {
-            ed_seed: csprng_bytes::<32>()?,
-            pq_seed: csprng_bytes::<32>()?,
-            x25519_seed: csprng_bytes::<32>()?,
-            mlkem_seed: csprng_bytes::<64>()?,
-        })
+        Ok(Self::from_seeds(
+            csprng_bytes::<32>()?,
+            csprng_bytes::<32>()?,
+            csprng_bytes::<32>()?,
+            csprng_bytes::<64>()?,
+        ))
     }
 
     pub fn to_secret_bytes(&self) -> Zeroizing<[u8; 160]> {
@@ -178,17 +250,15 @@ impl HybridUserIdentity {
         if bytes.len() != 160 {
             return Err("Ukuran vault kunci identitas user tidak valid (harus 160 byte).".into());
         }
-        let mut id = Self {
-            ed_seed: [0u8; 32],
-            pq_seed: [0u8; 32],
-            x25519_seed: [0u8; 32],
-            mlkem_seed: [0u8; 64],
-        };
-        id.ed_seed.copy_from_slice(&bytes[..32]);
-        id.pq_seed.copy_from_slice(&bytes[32..64]);
-        id.x25519_seed.copy_from_slice(&bytes[64..96]);
-        id.mlkem_seed.copy_from_slice(&bytes[96..160]);
-        Ok(id)
+        let mut ed_seed = [0u8; 32];
+        let mut pq_seed = [0u8; 32];
+        let mut x25519_seed = [0u8; 32];
+        let mut mlkem_seed = [0u8; 64];
+        ed_seed.copy_from_slice(&bytes[..32]);
+        pq_seed.copy_from_slice(&bytes[32..64]);
+        x25519_seed.copy_from_slice(&bytes[64..96]);
+        mlkem_seed.copy_from_slice(&bytes[96..160]);
+        Ok(Self::from_seeds(ed_seed, pq_seed, x25519_seed, mlkem_seed))
     }
 
     pub fn x25519_secret(&self) -> X25519StaticSecret {
@@ -202,27 +272,11 @@ impl HybridUserIdentity {
     }
 
     pub fn public_keys(&self) -> PublicIdentityKeys {
-        let ed_vk = EdSigningKey::from_bytes(&self.ed_seed)
-            .verifying_key()
-            .to_bytes();
-        let pq_seed = ml_dsa::Seed::try_from(self.pq_seed.as_slice()).unwrap();
-        let pq_vk = PqSigningKey::<MlDsa65>::from_seed(&pq_seed)
-            .verifying_key()
-            .encode();
-        let x25519_pk = X25519PublicKey::from(&self.x25519_secret()).to_bytes();
-        let dk = self.mlkem_decapsulation_key();
-        let mlkem768_ek = dk.encapsulation_key().to_bytes().as_slice().to_vec();
-
-        PublicIdentityKeys {
-            ed25519_vk: ed_vk,
-            mldsa65_vk: pq_vk.as_slice().to_vec(),
-            x25519_pk,
-            mlkem768_ek,
-        }
+        self.cached_pub.0.clone()
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
-        user_bundle_fingerprint(&self.public_keys())
+        self.cached_fp
     }
 
     /// Dual-signs a message using Classical Ed25519 AND Post-Quantum ML-DSA-65.
@@ -238,12 +292,16 @@ impl HybridUserIdentity {
     }
 }
 
-/// Validates that a peer's `PublicIdentityKeys` contains well-formed FIPS 203/204 & Curve keys.
+/// Validates that a peer's `PublicIdentityKeys` contains well-formed FIPS 203/204 & Curve25519 keys.
 pub fn validate_public_identity_keys(keys: &PublicIdentityKeys) -> Result<(), String> {
     EdVerifyingKey::from_bytes(&keys.ed25519_vk)
         .map_err(|_| "Kunci publik Ed25519 user tidak valid.".to_string())?;
-    let _pq_vk = EncodedVerifyingKey::<MlDsa65>::try_from(keys.mldsa65_vk.as_slice())
+    let pq_vk_arr = EncodedVerifyingKey::<MlDsa65>::try_from(keys.mldsa65_vk.as_slice())
         .map_err(|_| "Panjang kunci publik ML-DSA-65 user tidak valid.".to_string())?;
+    let _pq_decoded = PqVerifyingKey::<MlDsa65>::decode(&pq_vk_arr);
+    if keys.x25519_pk.iter().fold(0u8, |acc, &b| acc | b) == 0 {
+        return Err("Kunci publik X25519 user nol tidak diizinkan.".into());
+    }
     let ek_arr =
         ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(keys.mlkem768_ek.as_slice())
             .map_err(|_| "Panjang kunci publik ML-KEM-768 user tidak valid.".to_string())?;

@@ -1,11 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(windows))]
+compile_error!("CesCord saat ini dikhususkan untuk platform Windows.");
+
+mod smoke_test;
+
 use cescord_client::ui::CesCordApp;
 use cescord_client::ui::mascot::build_window_icon;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
-fn main() -> eframe::Result {
+fn resolve_data_root() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("CESCORD_DATA_DIR")
+        && !override_dir.is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA")
+        && !local_app.is_empty()
+    {
+        return PathBuf::from(local_app)
+            .join("CesCord")
+            .join("cescord_data");
+    }
+    PathBuf::from("cescord_data")
+}
+
+fn main() -> ExitCode {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -13,11 +35,16 @@ fn main() -> eframe::Result {
             .expect("Gagal membuat tokio runtime"),
     );
 
-    let data_root = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("cescord_data")))
-        .unwrap_or_else(|| PathBuf::from("cescord_data"));
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--smoke-test-windows") {
+        let report_path = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--smoke-test-report="))
+            .map(PathBuf::from);
+        return smoke_test::run_windows_smoke_test(rt, report_path);
+    }
 
+    let data_root = resolve_data_root();
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([900.0, 580.0])
@@ -29,9 +56,15 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    match eframe::run_native(
         "CesCord",
         native_options,
         Box::new(move |cc| Ok(Box::new(CesCordApp::new(cc, Arc::clone(&rt), data_root)))),
-    )
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Gagal menjalankan window CesCord: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

@@ -10,22 +10,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fmt-clippy-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  fmt-clippy-test-build:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux audio development headers (ALSA)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -36,8 +28,31 @@ jobs:
       - name: Run workspace test suites
         run: cargo test --workspace
 
+      - name: Build optimized workspace binaries
+        run: cargo build --release --workspace
+
+  fuzz-check-and-run:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify fuzz formatting, clippy, and standalone runs
+        shell: pwsh
+        run: |
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+          cargo build --manifest-path fuzz/Cargo.toml --release --bins
+          foreach ($t in @('fuzz_protocol','fuzz_markdown','fuzz_crypto_transport','fuzz_crypto_e2ee','fuzz_audio_codec')) {
+            & "fuzz\target\release\$t.exe" --runs=5000
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
   security-audit:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2

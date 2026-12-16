@@ -18,15 +18,20 @@ use crate::voice_relay::run_udp_relay;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Mutex, RwLock, Semaphore, oneshot};
+use tokio::sync::{RwLock, Semaphore, watch};
+use tokio::task::JoinHandle;
 
 pub struct ServerHandle {
     pub tcp_addr: SocketAddr,
     pub udp_port: u16,
     pub fingerprint: [u8; 32],
     state: Arc<SharedState>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    accept_join: Option<JoinHandle<()>>,
+    udp_join: Option<JoinHandle<()>>,
+    gc_join: Option<JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -36,7 +41,20 @@ impl ServerHandle {
 
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
+        }
+    }
+
+    pub async fn shutdown_graceful(&mut self) {
+        self.shutdown();
+        if let Some(h) = self.accept_join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
+        if let Some(h) = self.udp_join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        if let Some(h) = self.gc_join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
         }
     }
 }
@@ -48,11 +66,14 @@ impl Drop for ServerHandle {
 }
 
 pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> {
-    let (storage, identity) = ServerStorage::open(
-        &config.data_dir,
-        config.server_name,
-        config.limits.orphan_blob_ttl_ms,
-    )?;
+    let data_dir_for_open = config.data_dir.clone();
+    let server_name = config.server_name.clone();
+    let orphan_ttl = config.limits.orphan_blob_ttl_ms;
+    let (storage, identity) = tokio::task::spawn_blocking(move || {
+        ServerStorage::open(&data_dir_for_open, server_name, orphan_ttl)
+    })
+    .await
+    .map_err(|e| format!("Gagal join storage init worker: {e}"))??;
     let fingerprint = identity.fingerprint();
 
     let tcp_listener = TcpListener::bind(config.tcp_bind)
@@ -67,26 +88,56 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
     );
     let udp_port = udp_socket.local_addr().map_err(|e| e.to_string())?.port();
 
+    let max_conns = config.limits.max_connections.max(1);
     let max_argon2 = config.limits.max_argon2_concurrent.max(1);
+    let audit_path = config.data_dir.join("security_audit.jsonl");
+
     let state = Arc::new(SharedState {
         storage,
         identity,
         udp_port,
         limits: config.limits,
+        connection_semaphore: Arc::new(Semaphore::new(max_conns)),
         argon2_semaphore: Arc::new(Semaphore::new(max_argon2)),
-        audit: SecurityAuditLog::default(),
+        audit: SecurityAuditLog::with_jsonl_file(audit_path),
         clients: RwLock::new(HashMap::new()),
-        udp_peers: Mutex::new(HashMap::new()),
+        udp_peers: RwLock::new(HashMap::new()),
     });
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let udp_task = tokio::spawn(run_udp_relay(udp_socket, Arc::clone(&state)));
-    tokio::spawn(run_tcp_accept_loop(
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let udp_join = tokio::spawn(run_udp_relay(
+        udp_socket,
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    ));
+    let accept_join = tokio::spawn(run_tcp_accept_loop(
         tcp_listener,
         Arc::clone(&state),
-        shutdown_rx,
-        udp_task,
+        shutdown_rx.clone(),
     ));
+
+    let gc_state = Arc::clone(&state);
+    let mut gc_shutdown = shutdown_rx;
+    let gc_join = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = gc_shutdown.changed() => {
+                    if *gc_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let st = Arc::clone(&gc_state);
+                    let ttl = st.limits.orphan_blob_ttl_ms;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        st.storage.blobs().gc_orphan_blobs(ttl)
+                    }).await;
+                }
+            }
+        }
+    });
 
     Ok(ServerHandle {
         tcp_addr,
@@ -94,5 +145,8 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         fingerprint,
         state,
         shutdown_tx: Some(shutdown_tx),
+        accept_join: Some(accept_join),
+        udp_join: Some(udp_join),
+        gc_join: Some(gc_join),
     })
 }

@@ -1,12 +1,12 @@
 //! Explicit protocol sizing and rate/capacity bounds to defeat memory-exhaustion inputs.
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Hard cap before handshake authentication so unauthenticated LAN peers cannot exhaust memory.
 pub const MAX_PREAUTH_FRAME_LEN: usize = 16 * 1024;
 /// Hard cap after authentication for client requests (covers 128-member epochs + 32 KiB upload chunks).
 pub const MAX_AUTH_FRAME_LEN: usize = 256 * 1024;
-/// Hard cap for server-to-client responses (covers initial snapshot + 8 MiB attachment downloads).
+/// Hard cap for server-to-client responses (covers paginated initial snapshot + 8 MiB attachment downloads).
 pub const MAX_SERVER_FRAME_LEN: usize = 9 * 1024 * 1024;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -17,11 +17,21 @@ pub const MAX_UDP_PACKET_LEN: usize = 1200;
 
 pub const MAX_USERNAME_LEN: usize = 24;
 pub const MAX_DISPLAY_NAME_LEN: usize = 32;
+pub const MAX_PASSWORD_LEN: usize = 128;
+pub const MAX_REASON_LEN: usize = 256;
+pub const MAX_STATUS_LINE_LEN: usize = 128;
+pub const MAX_NAME_LEN: usize = 48;
+pub const MAX_TOPIC_LEN: usize = 256;
 pub const MAX_PLAINTEXT_BODY_LEN: usize = 2000;
 pub const MAX_CIPHERTEXT_MSG_LEN: usize = 8 * 1024;
 pub const MAX_MEMBERS_PER_EPOCH: usize = 128;
 pub const MAX_BLOBS_PER_MESSAGE: usize = 4;
 
+pub const ED25519_SIG_LEN: usize = 64;
 pub const MAX_PQC_KEY_LEN: usize = 4096;
 pub const MAX_PQC_SIG_LEN: usize = 4096;
 pub const MAX_WRAPPED_KEY_LEN: usize = 256;
+
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 96_000;
+pub const MAX_ADPCM_FRAME_BYTES: usize = 512;

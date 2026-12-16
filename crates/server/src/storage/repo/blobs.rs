@@ -1,11 +1,17 @@
 use crate::storage::schema::{
-    ATTACHMENTS_TABLE, MSG_BLOBS_TABLE, StoredBlobRecord, hex_blake3, now_unix_ms,
+    ATTACHMENTS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNELS_TABLE, StoredBlobRecord,
+    encode_row, hex_blake3, now_unix_ms,
 };
-use cescord_proto::{AttachmentMeta, ChannelId, MAX_ATTACHMENT_BYTES, UserId};
+use cescord_proto::{AttachmentMeta, ChannelId, ChannelInfo, MAX_ATTACHMENT_BYTES, UserId};
 use redb::{Database, ReadableDatabase, ReadableTable};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+static TMP_BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct BlobsRepo<'a> {
     pub(crate) db: &'a Database,
@@ -13,7 +19,8 @@ pub struct BlobsRepo<'a> {
 }
 
 impl<'a> BlobsRepo<'a> {
-    /// Stores a channel-scoped encrypted attachment blob strictly by its verified BLAKE3 digest.
+    /// Stores a channel-scoped encrypted attachment blob atomically by its verified BLAKE3 digest,
+    /// recording multi-channel ACL membership without clobbering existing channels.
     pub fn store_blob(
         &self,
         channel_id: ChannelId,
@@ -23,8 +30,8 @@ impl<'a> BlobsRepo<'a> {
         expected_blake3: [u8; 32],
         bytes: &[u8],
     ) -> Result<AttachmentMeta, String> {
-        if bytes.len() > MAX_ATTACHMENT_BYTES + 64 {
-            return Err("Lampiran melebihi batas 8 MiB.".into());
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES + 64 {
+            return Err("Ukuran lampiran harus 1 B - 8 MiB.".into());
         }
         let actual = *blake3::hash(bytes).as_bytes();
         if actual != expected_blake3 {
@@ -45,34 +52,62 @@ impl<'a> BlobsRepo<'a> {
             } else {
                 safe_name
             },
-            mime: mime.chars().take(64).collect(),
+            mime: mime.chars().filter(|c| !c.is_control()).take(64).collect(),
             size_bytes: bytes.len() as u64,
         };
-        let disk_path = self
-            .attachments_dir
-            .join(format!("{}.bin", hex_blake3(&actual)));
-        if !disk_path.exists() {
-            fs::write(&disk_path, bytes).map_err(|e| format!("Gagal tulis blob: {e}"))?;
+
+        let hex = hex_blake3(&actual);
+        let disk_path = self.attachments_dir.join(format!("{hex}.bin"));
+        let needs_write = match fs::metadata(&disk_path) {
+            Ok(md) => md.len() != bytes.len() as u64,
+            Err(_) => true,
+        };
+        if needs_write {
+            let seq = TMP_BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = self
+                .attachments_dir
+                .join(format!("{hex}.bin.tmp.{}.{seq}", std::process::id()));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut f = fs::File::create(&tmp_path)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp_path, &disk_path)
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Gagal tulis blob atomik: {e}"));
+            }
         }
+
+        let now = now_unix_ms();
         let rec = StoredBlobRecord {
             meta: meta.clone(),
             channel_id,
             uploader_id,
-            created_unix_ms: now_unix_ms(),
+            created_unix_ms: now,
         };
+        let encoded = encode_row(&rec)?;
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut tbl = write_txn
                 .open_table(ATTACHMENTS_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert(&actual, postcard::to_allocvec(&rec).unwrap().as_slice())
+            if tbl.get(&actual).map_err(|e| e.to_string())?.is_none() {
+                tbl.insert(&actual, encoded.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut bch = write_txn
+                .open_table(BLOB_CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
+            bch.insert((&actual, channel_id), now)
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(meta)
     }
 
-    /// Loads blob verifying digest AND confirming it belongs to `allowed_channel`.
+    /// Loads blob verifying digest without channel user check (for internal/test callers).
     pub fn load_blob(&self, hash: &[u8; 32]) -> Result<(StoredBlobRecord, Vec<u8>), String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let tbl = read_txn
@@ -85,6 +120,68 @@ impl<'a> BlobsRepo<'a> {
         let rec: StoredBlobRecord = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
         drop(read_txn);
 
+        let bytes = self.read_and_verify_disk_blob(hash)?;
+        Ok((rec, bytes))
+    }
+
+    /// Checks multi-channel ACLs BEFORE reading up to 8 MiB from disk.
+    pub fn load_blob_for_user(
+        &self,
+        hash: &[u8; 32],
+        user_id: UserId,
+    ) -> Result<(AttachmentMeta, Vec<u8>), String> {
+        let rec = {
+            let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+            let tbl = read_txn
+                .open_table(ATTACHMENTS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let raw = tbl
+                .get(hash)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Lampiran tidak ditemukan.".to_string())?;
+            let rec: StoredBlobRecord =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+
+            let bch = read_txn
+                .open_table(BLOB_CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let channels = read_txn
+                .open_table(CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
+
+            let mut candidate_cids = Vec::new();
+            for entry in bch
+                .range((hash, 0)..=(hash, u64::MAX))
+                .map_err(|e| e.to_string())?
+            {
+                let (k, _) = entry.map_err(|e| e.to_string())?;
+                candidate_cids.push(k.value().1);
+            }
+            if candidate_cids.is_empty() {
+                candidate_cids.push(rec.channel_id);
+            }
+
+            let mut permitted = false;
+            for cid in candidate_cids {
+                if let Some(ch_raw) = channels.get(cid).map_err(|e| e.to_string())?
+                    && let Ok(ch) = postcard::from_bytes::<ChannelInfo>(ch_raw.value())
+                    && ch.allows_user(user_id)
+                {
+                    permitted = true;
+                    break;
+                }
+            }
+            if !permitted {
+                return Err("Tidak diizinkan mengunduh lampiran dari channel ini.".into());
+            }
+            rec
+        };
+
+        let bytes = self.read_and_verify_disk_blob(hash)?;
+        Ok((rec.meta, bytes))
+    }
+
+    fn read_and_verify_disk_blob(&self, hash: &[u8; 32]) -> Result<Vec<u8>, String> {
         let disk_path = self
             .attachments_dir
             .join(format!("{}.bin", hex_blake3(hash)));
@@ -92,64 +189,93 @@ impl<'a> BlobsRepo<'a> {
         if *blake3::hash(&bytes).as_bytes() != *hash {
             return Err("Integritas blob lampiran di disk rusak.".into());
         }
-        Ok((rec, bytes))
+        Ok(bytes)
     }
 
-    /// Removes any `<hash>.bin` files and metadata rows that are no longer referenced by any message
-    /// and older than `max_age_ms`.
+    /// Removes unreferenced blobs older than `max_age_ms`, plus any untracked `.bin`/`.tmp` files on disk.
     pub fn gc_orphan_blobs(&self, max_age_ms: u64) -> Result<usize, String> {
         let now = now_unix_ms();
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let mut removed = Vec::new();
-        {
-            let msg_blobs = write_txn
-                .open_table(MSG_BLOBS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let mut referenced: HashSet<[u8; 32]> = HashSet::new();
-            for entry in msg_blobs.iter().map_err(|e| e.to_string())? {
-                let (_, val) = entry.map_err(|e| e.to_string())?;
-                if let Ok(list) = postcard::from_bytes::<Vec<[u8; 32]>>(val.value()) {
-                    for h in list {
-                        referenced.insert(h);
-                    }
-                }
-            }
+        let mut active_hexes: HashSet<String> = HashSet::new();
 
+        {
+            let brefs = write_txn
+                .open_table(BLOB_REFS_TABLE)
+                .map_err(|e| e.to_string())?;
             let mut att_tbl = write_txn
                 .open_table(ATTACHMENTS_TABLE)
                 .map_err(|e| e.to_string())?;
-            let candidates: Vec<[u8; 32]> = att_tbl
+            let mut bch_tbl = write_txn
+                .open_table(BLOB_CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
+
+            let all_entries: Vec<([u8; 32], u64)> = att_tbl
                 .iter()
                 .map_err(|e| e.to_string())?
                 .filter_map(|entry| {
                     let (k, v) = entry.ok()?;
-                    let h = *k.value();
-                    if referenced.contains(&h) {
-                        return None;
-                    }
                     let rec: StoredBlobRecord = postcard::from_bytes(v.value()).ok()?;
-                    if now.saturating_sub(rec.created_unix_ms) >= max_age_ms {
-                        Some(h)
-                    } else {
-                        None
-                    }
+                    Some((*k.value(), rec.created_unix_ms))
                 })
                 .collect();
 
-            for h in candidates {
-                let _ = att_tbl.remove(&h);
-                removed.push(h);
+            for (h, created_ms) in all_entries {
+                let is_ref = brefs
+                    .range((&h, 0, 0)..=(&h, u64::MAX, u64::MAX))
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .is_some();
+                if !is_ref && now.saturating_sub(created_ms) >= max_age_ms {
+                    let _ = att_tbl.remove(&h);
+                    let ch_keys: Vec<u64> = bch_tbl
+                        .range((&h, 0)..=(&h, u64::MAX))
+                        .map_err(|e| e.to_string())?
+                        .filter_map(|e| e.ok().map(|(k, _)| k.value().1))
+                        .collect();
+                    for cid in ch_keys {
+                        let _ = bch_tbl.remove((&h, cid));
+                    }
+                    removed.push(h);
+                } else {
+                    active_hexes.insert(format!("{}.bin", hex_blake3(&h)));
+                }
             }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
 
+        let mut unlinked_count = removed.len();
         for h in &removed {
             let _ = fs::remove_file(self.attachments_dir.join(format!("{}.bin", hex_blake3(h))));
         }
-        Ok(removed.len())
+
+        // Sweep untracked `.bin` or stale `.tmp` files on disk not registered in `ATTACHMENTS_TABLE`.
+        let cutoff = Duration::from_millis(max_age_ms);
+        let sys_now = SystemTime::now();
+        if let Ok(entries) = fs::read_dir(self.attachments_dir) {
+            for entry in entries.flatten() {
+                let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if active_hexes.contains(&fname) {
+                    continue;
+                }
+                let is_stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| sys_now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= cutoff);
+                if is_stale && fs::remove_file(entry.path()).is_ok() && fname.ends_with(".bin") {
+                    unlinked_count += 1;
+                }
+            }
+        }
+
+        Ok(unlinked_count)
     }
 
-    /// Deletes candidate blob hashes immediately after a message deletion if no other message references them.
+    /// O(log N) indexed deletion of candidate blob hashes immediately after message/channel deletion.
     pub fn delete_if_unreferenced(&self, candidates: &[[u8; 32]]) -> Result<(), String> {
         if candidates.is_empty() {
             return Ok(());
@@ -157,24 +283,32 @@ impl<'a> BlobsRepo<'a> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let mut deleted = Vec::new();
         {
-            let msg_blobs = write_txn
-                .open_table(MSG_BLOBS_TABLE)
+            let brefs = write_txn
+                .open_table(BLOB_REFS_TABLE)
                 .map_err(|e| e.to_string())?;
-            let mut referenced: HashSet<[u8; 32]> = HashSet::new();
-            for entry in msg_blobs.iter().map_err(|e| e.to_string())? {
-                let (_, val) = entry.map_err(|e| e.to_string())?;
-                if let Ok(list) = postcard::from_bytes::<Vec<[u8; 32]>>(val.value()) {
-                    for h in list {
-                        referenced.insert(h);
-                    }
-                }
-            }
             let mut att_tbl = write_txn
                 .open_table(ATTACHMENTS_TABLE)
                 .map_err(|e| e.to_string())?;
+            let mut bch_tbl = write_txn
+                .open_table(BLOB_CHANNELS_TABLE)
+                .map_err(|e| e.to_string())?;
+
             for h in candidates {
-                if !referenced.contains(h) {
+                let still_referenced = brefs
+                    .range((h, 0, 0)..=(h, u64::MAX, u64::MAX))
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .is_some();
+                if !still_referenced {
                     let _ = att_tbl.remove(h);
+                    let ch_keys: Vec<u64> = bch_tbl
+                        .range((h, 0)..=(h, u64::MAX))
+                        .map_err(|e| e.to_string())?
+                        .filter_map(|e| e.ok().map(|(k, _)| k.value().1))
+                        .collect();
+                    for cid in ch_keys {
+                        let _ = bch_tbl.remove((h, cid));
+                    }
                     deleted.push(*h);
                 }
             }

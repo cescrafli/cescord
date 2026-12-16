@@ -1,15 +1,27 @@
 use crate::storage::schema::{
-    SESSIONS_TABLE, StoredSession, StoredUser, USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE,
-    alloc_id, now_unix_ms,
+    BANNED_USERS_TABLE, SESSIONS_TABLE, StoredBanRecord, StoredSession, StoredUser,
+    USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, alloc_id, encode_row, now_unix_ms,
 };
 use cescord_crypto::auth::{
     hash_password, random_bytes, token_digest, verify_auth_proof, verify_password,
 };
 use cescord_crypto::identity::validate_public_identity_keys;
 use cescord_proto::{
-    AuthProof, PresenceStatus, PublicIdentityKeys, Role, UserId, UserProfile, UserPublicBundle,
+    AuthProof, MAX_DISPLAY_NAME_LEN, MAX_PASSWORD_LEN, MAX_REASON_LEN, MAX_STATUS_LINE_LEN,
+    MAX_USERNAME_LEN, PresenceStatus, PublicIdentityKeys, Role, UserId, UserProfile,
+    UserPublicBundle,
 };
 use redb::{Database, ReadableDatabase, ReadableTable};
+use std::sync::OnceLock;
+
+static DUMMY_ARGON2_PHC: OnceLock<String> = OnceLock::new();
+
+fn dummy_argon2_phc() -> &'static str {
+    DUMMY_ARGON2_PHC.get_or_init(|| {
+        hash_password("cescord_timing_equalizer_dummy_pw_v5")
+            .unwrap_or_else(|_| "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into())
+    })
+}
 
 pub struct UsersRepo<'a> {
     pub(crate) db: &'a Database,
@@ -29,22 +41,33 @@ impl<'a> UsersRepo<'a> {
     ) -> Result<(UserProfile, [u8; 32], UserPublicBundle), String> {
         let clean_user = username.trim();
         if clean_user.len() < 2
-            || clean_user.len() > 24
+            || clean_user.len() > MAX_USERNAME_LEN
             || !clean_user
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            return Err("Username harus 2-24 karakter (huruf, angka, _, -).".into());
+            return Err(format!(
+                "Username harus 2-{MAX_USERNAME_LEN} karakter (huruf, angka, _, -)."
+            ));
+        }
+        if password.chars().count() < 6 || password.len() > MAX_PASSWORD_LEN {
+            return Err(format!("Password harus 6-{MAX_PASSWORD_LEN} karakter."));
         }
         validate_public_identity_keys(public_keys)?;
         let context = format!("register:{}", clean_user.to_ascii_lowercase());
         verify_auth_proof(public_keys, transcript_hash, &context, auth_proof)?;
 
         let lower = clean_user.to_ascii_lowercase();
-        let clean_disp = if display_name.trim().is_empty() {
+        let trimmed_disp: String = display_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_DISPLAY_NAME_LEN)
+            .collect();
+        let clean_disp = if trimmed_disp.is_empty() {
             clean_user.to_string()
         } else {
-            display_name.trim().chars().take(32).collect()
+            trimmed_disp
         };
         let password_phc = hash_password(password)?;
         let token = random_bytes::<32>()?;
@@ -91,7 +114,7 @@ impl<'a> UsersRepo<'a> {
                 .open_table(USERS_TABLE)
                 .map_err(|e| e.to_string())?;
             users
-                .insert(user_id, postcard::to_allocvec(&stored).unwrap().as_slice())
+                .insert(user_id, encode_row(&stored)?.as_slice())
                 .map_err(|e| e.to_string())?;
             let mut usernames = write_txn
                 .open_table(USERNAMES_TABLE)
@@ -103,7 +126,7 @@ impl<'a> UsersRepo<'a> {
                 .open_table(USER_BUNDLES_TABLE)
                 .map_err(|e| e.to_string())?;
             bundles
-                .insert(user_id, postcard::to_allocvec(&bundle).unwrap().as_slice())
+                .insert(user_id, encode_row(&bundle)?.as_slice())
                 .map_err(|e| e.to_string())?;
             let mut sessions = write_txn
                 .open_table(SESSIONS_TABLE)
@@ -113,7 +136,7 @@ impl<'a> UsersRepo<'a> {
                 expires_unix_ms: expires,
             };
             sessions
-                .insert(&t_digest, postcard::to_allocvec(&sess).unwrap().as_slice())
+                .insert(&t_digest, encode_row(&sess)?.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -127,16 +150,29 @@ impl<'a> UsersRepo<'a> {
         transcript_hash: &[u8; 32],
         auth_proof: &AuthProof,
     ) -> Result<(UserProfile, [u8; 32]), String> {
+        if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+            return Err("Username atau password salah.".into());
+        }
         let lower = username.trim().to_ascii_lowercase();
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let usernames = read_txn
             .open_table(USERNAMES_TABLE)
             .map_err(|e| e.to_string())?;
-        let user_id = usernames
-            .get(lower.as_str())
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Username atau password salah.".to_string())?
-            .value();
+        let Some(uid_guard) = usernames.get(lower.as_str()).map_err(|e| e.to_string())? else {
+            drop(usernames);
+            drop(read_txn);
+            // Equalize Argon2id timing against username enumeration probes.
+            let _ = verify_password(password, dummy_argon2_phc());
+            return Err("Username atau password salah.".into());
+        };
+        let user_id = uid_guard.value();
+        drop(uid_guard);
+
+        let banned = read_txn
+            .open_table(BANNED_USERS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let is_user_banned = banned.get(user_id).map_err(|e| e.to_string())?.is_some();
+
         let users = read_txn
             .open_table(USERS_TABLE)
             .map_err(|e| e.to_string())?;
@@ -165,25 +201,41 @@ impl<'a> UsersRepo<'a> {
         if !verify_password(password, &stored.password_phc) {
             return Err("Username atau password salah.".into());
         }
+        if is_user_banned {
+            return Err("Akun Anda telah dikeluarkan dan diblokir dari server ini.".into());
+        }
 
         let context = format!("login:{lower}");
         verify_auth_proof(&bundle.keys, transcript_hash, &context, auth_proof).map_err(|e| {
             format!("Verifikasi kunci identitas Ed25519+ML-DSA-65 user gagal saat login: {e}")
         })?;
 
+        let now = now_unix_ms();
         let token = random_bytes::<32>()?;
         let t_digest = token_digest(&token);
         let sess = StoredSession {
             user_id,
-            expires_unix_ms: now_unix_ms().saturating_add(30 * 24 * 3600 * 1000),
+            expires_unix_ms: now.saturating_add(30 * 24 * 3600 * 1000),
         };
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut sessions = write_txn
                 .open_table(SESSIONS_TABLE)
                 .map_err(|e| e.to_string())?;
+            let expired_keys: Vec<[u8; 32]> = sessions
+                .iter()
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| {
+                    let (k, v) = e.ok()?;
+                    let s: StoredSession = postcard::from_bytes(v.value()).ok()?;
+                    (s.expires_unix_ms < now).then_some(*k.value())
+                })
+                .collect();
+            for ek in expired_keys {
+                let _ = sessions.remove(&ek);
+            }
             sessions
-                .insert(&t_digest, postcard::to_allocvec(&sess).unwrap().as_slice())
+                .insert(&t_digest, encode_row(&sess)?.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -197,6 +249,7 @@ impl<'a> UsersRepo<'a> {
         auth_proof: &AuthProof,
     ) -> Result<UserProfile, String> {
         let t_digest = token_digest(token);
+        let now = now_unix_ms();
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let sessions = read_txn
             .open_table(SESSIONS_TABLE)
@@ -207,9 +260,30 @@ impl<'a> UsersRepo<'a> {
             .ok_or_else(|| "Sesi tidak valid atau kedaluwarsa.".to_string())?;
         let sess: StoredSession =
             postcard::from_bytes(raw_sess.value()).map_err(|e| e.to_string())?;
-        if sess.expires_unix_ms < now_unix_ms() {
+        drop(raw_sess);
+        if sess.expires_unix_ms < now {
+            drop(sessions);
+            drop(read_txn);
+            if let Ok(wtx) = self.db.begin_write() {
+                if let Ok(mut st) = wtx.open_table(SESSIONS_TABLE) {
+                    let _ = st.remove(&t_digest);
+                }
+                let _ = wtx.commit();
+            }
             return Err("Sesi sudah kedaluwarsa. Silakan login ulang.".into());
         }
+
+        let banned = read_txn
+            .open_table(BANNED_USERS_TABLE)
+            .map_err(|e| e.to_string())?;
+        if banned
+            .get(sess.user_id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err("Akun Anda telah dikeluarkan dan diblokir dari server ini.".into());
+        }
+
         let users = read_txn
             .open_table(USERS_TABLE)
             .map_err(|e| e.to_string())?;
@@ -237,8 +311,89 @@ impl<'a> UsersRepo<'a> {
         Ok(stored.to_profile(true))
     }
 
+    pub fn ban_user(
+        &self,
+        target_user_id: UserId,
+        actor_name: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let rec = StoredBanRecord {
+            user_id: target_user_id,
+            banned_by: actor_name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_DISPLAY_NAME_LEN)
+                .collect(),
+            reason: reason
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_REASON_LEN)
+                .collect(),
+            banned_at_ms: now_unix_ms(),
+        };
+        let bytes = encode_row(&rec)?;
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut banned = write_txn
+                .open_table(BANNED_USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            banned
+                .insert(target_user_id, bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn unban_user(&self, target_user_id: UserId) -> Result<(), String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let existed = {
+            let mut banned = write_txn
+                .open_table(BANNED_USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            banned
+                .remove(target_user_id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        };
+        if !existed {
+            return Err("Pengguna tersebut tidak sedang dalam daftar blokir.".into());
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn is_banned(&self, user_id: UserId) -> Result<bool, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let banned = read_txn
+            .open_table(BANNED_USERS_TABLE)
+            .map_err(|e| e.to_string())?;
+        Ok(banned.get(user_id).map_err(|e| e.to_string())?.is_some())
+    }
+
+    pub fn set_user_role(&self, target_user_id: UserId, role: Role) -> Result<UserProfile, String> {
+        self.update_user(target_user_id, |u| u.role = role)
+    }
+
+    pub fn get_user_profile(&self, user_id: UserId) -> Result<Option<UserProfile>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let users = read_txn
+            .open_table(USERS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let Some(raw) = users.get(user_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let stored: StoredUser = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+        Ok(Some(stored.to_profile(false)))
+    }
+
     pub fn update_status(&self, user_id: UserId, status_line: &str) -> Result<UserProfile, String> {
-        let clean: String = status_line.trim().chars().take(64).collect();
+        let clean: String = status_line
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_STATUS_LINE_LEN)
+            .collect();
         self.update_user(user_id, |u| u.status_line = clean)
     }
 
@@ -267,8 +422,9 @@ impl<'a> UsersRepo<'a> {
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
             mutate(&mut stored);
+            let bytes = encode_row(&stored)?;
             users
-                .insert(user_id, postcard::to_allocvec(&stored).unwrap().as_slice())
+                .insert(user_id, bytes.as_slice())
                 .map_err(|e| e.to_string())?;
             stored.to_profile(true)
         };
@@ -294,9 +450,19 @@ impl<'a> UsersRepo<'a> {
         let users = read_txn
             .open_table(USERS_TABLE)
             .map_err(|e| e.to_string())?;
+        let banned = read_txn
+            .open_table(BANNED_USERS_TABLE)
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for entry in users.iter().map_err(|e| e.to_string())? {
-            let (_, val) = entry.map_err(|e| e.to_string())?;
+            let (uid, val) = entry.map_err(|e| e.to_string())?;
+            if banned
+                .get(uid.value())
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                continue;
+            }
             let stored: StoredUser =
                 postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
             out.push(stored.to_profile(false));
@@ -317,7 +483,7 @@ impl<'a> UsersRepo<'a> {
         Ok(out)
     }
 
-    /// Revokes all active session tokens for a kicked user so auto-login cannot reconnect silently.
+    /// Revokes all active session tokens for a kicked/banned user so auto-login cannot reconnect.
     pub fn revoke_user_sessions(&self, target_user_id: UserId) -> Result<(), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {

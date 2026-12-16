@@ -3,12 +3,12 @@ use crate::identity::{
     HybridServerIdentity, composite_identity_fingerprint, format_fingerprint_short,
 };
 use blake3::Hasher;
+use cescord_proto::codec::{decode_client_hello, decode_server_hello};
 use cescord_proto::{ClientHello, MAX_PREAUTH_FRAME_LEN, PROTOCOL_VERSION, ServerHello};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use ml_dsa::Keypair as _;
 use ml_kem::{
     Ciphertext, EncapsulationKey, MlKem768,
     kem::{Decapsulate, Encapsulate, Kem, Key, KeyExport},
@@ -18,17 +18,19 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::{Zeroize, Zeroizing};
 
-const DOMAIN_TRANSCRIPT: &str = "CesCord-v3-HybridPQC-Transcript";
-const DOMAIN_COMBINER: &str = "CesCord-v3-X25519-MLKEM768-MasterSecret";
+const DOMAIN_TRANSCRIPT: &str = "CesCord-v5-HybridPQC-Transcript";
+const DOMAIN_COMBINER: &str = "CesCord-v5-X25519-MLKEM768-MasterSecret";
 
 /// Rekey automatically after 1,048,576 encrypted TCP frames on one key epoch.
 pub const REKEY_INTERVAL_FRAMES: u64 = 1 << 20;
 
-/// Session ciphers + rekey chain derived from the Hybrid X25519 + ML-KEM-768 combiner.
+/// Session ciphers + rekey chain derived from the Hybrid X25519 + ML-KEM-768 combiner,
+/// strictly separating directional C2S and S2C keys for both TCP and UDP transport.
 pub struct SessionKeyMaterial {
     pub c2s_tcp_cipher: ChaCha20Poly1305,
     pub s2c_tcp_cipher: ChaCha20Poly1305,
-    pub udp_voice_cipher: ChaCha20Poly1305,
+    pub c2s_udp_voice_cipher: ChaCha20Poly1305,
+    pub s2c_udp_voice_cipher: ChaCha20Poly1305,
     pub rekey_chain_key: Zeroizing<[u8; 32]>,
     pub server_fingerprint: [u8; 32],
     pub transcript_hash: [u8; 32],
@@ -91,34 +93,36 @@ pub fn server_respond_handshake(
     let s_x25519_pk = X25519PublicKey::from(&s_x25519_sk).to_bytes();
 
     let c_x25519_pk = X25519PublicKey::from(client_hello.x25519_pk);
-    let ss_classic = Zeroizing::new(*s_x25519_sk.diffie_hellman(&c_x25519_pk).as_bytes());
-    if ss_classic.iter().all(|&b| b == 0) {
+    let shared = s_x25519_sk.diffie_hellman(&c_x25519_pk);
+    if !shared.was_contributory() {
         return Err("X25519 menghasilkan shared secret nol (titik lemah ditolak).".into());
     }
+    let ss_classic = Zeroizing::new(*shared.as_bytes());
 
     let (mlkem_ct, ss_pqc_arr) = mlkem_ek.encapsulate();
     let mut ss_pqc = Zeroizing::new([0u8; 32]);
     ss_pqc.copy_from_slice(ss_pqc_arr.as_slice());
 
     let ed_sk = identity.ed25519_signing_key();
-    let ed_vk = ed_sk.verifying_key().to_bytes();
+    let ed_vk = identity.cached_ed25519_vk();
     let pq_sk = identity.mldsa65_signing_key();
-    let pq_vk_enc = pq_sk.verifying_key().encode();
+    let pq_vk = identity.cached_mldsa65_vk();
 
     let transcript = compute_transcript_hash(
         client_hello,
+        PROTOCOL_VERSION,
         &server_random,
         &s_x25519_pk,
         mlkem_ct.as_slice(),
         &ed_vk,
-        pq_vk_enc.as_slice(),
+        pq_vk,
     );
 
     use ed25519_dalek::Signer as _;
     let ed_sig = ed_sk.sign(&transcript).to_bytes().to_vec();
     let pq_sig = pq_sk.sign(&transcript).encode().as_slice().to_vec();
 
-    let server_fp = composite_identity_fingerprint(&ed_vk, pq_vk_enc.as_slice());
+    let server_fp = identity.fingerprint();
     let keys = derive_hybrid_session_keys(
         &ss_classic,
         &client_hello.x25519_pk,
@@ -135,7 +139,7 @@ pub fn server_respond_handshake(
         x25519_pk: s_x25519_pk,
         mlkem768_ct: mlkem_ct.as_slice().to_vec(),
         ed25519_vk: ed_vk,
-        mldsa65_vk: pq_vk_enc.as_slice().to_vec(),
+        mldsa65_vk: pq_vk.to_vec(),
         ed25519_sig: ed_sig,
         mldsa65_sig: pq_sig,
     };
@@ -177,6 +181,7 @@ pub fn client_finish_handshake(
 
     let transcript = compute_transcript_hash(
         &state.client_hello,
+        server_hello.version,
         &server_hello.server_random,
         &server_hello.x25519_pk,
         &server_hello.mlkem768_ct,
@@ -205,10 +210,11 @@ pub fn client_finish_handshake(
         .take()
         .ok_or_else(|| "State handshake X25519 sudah terpakai.".to_string())?;
     let s_x25519_pk = X25519PublicKey::from(server_hello.x25519_pk);
-    let ss_classic = Zeroizing::new(*x25519_sk.diffie_hellman(&s_x25519_pk).as_bytes());
-    if ss_classic.iter().all(|&b| b == 0) {
+    let shared = x25519_sk.diffie_hellman(&s_x25519_pk);
+    if !shared.was_contributory() {
         return Err("X25519 menghasilkan shared secret nol (ditolak).".into());
     }
+    let ss_classic = Zeroizing::new(*shared.as_bytes());
 
     let ct = Ciphertext::<MlKem768>::try_from(server_hello.mlkem768_ct.as_slice())
         .map_err(|_| "Panjang ciphertext ML-KEM-768 tidak valid.".to_string())?;
@@ -229,6 +235,7 @@ pub fn client_finish_handshake(
 
 fn compute_transcript_hash(
     client_hello: &ClientHello,
+    server_version: u16,
     server_random: &[u8; 32],
     server_x25519_pk: &[u8; 32],
     mlkem768_ct: &[u8],
@@ -244,6 +251,7 @@ fn compute_transcript_hash(
     h.update(&client_hello.client_random);
     h.update(&client_hello.x25519_pk);
     update_len_prefixed(&mut h, &client_hello.mlkem768_ek);
+    h.update(&server_version.to_le_bytes());
     h.update(server_random);
     h.update(server_x25519_pk);
     update_len_prefixed(&mut h, mlkem768_ct);
@@ -280,15 +288,17 @@ pub fn derive_hybrid_session_keys(
         Zeroizing::new(*kh.finalize().as_bytes())
     };
 
-    let k_c2s = expand(b"c2s_tcp_aead_256");
-    let k_s2c = expand(b"s2c_tcp_aead_256");
-    let k_udp = expand(b"udp_voice_aead_256");
+    let k_c2s_tcp = expand(b"c2s_tcp_aead_256");
+    let k_s2c_tcp = expand(b"s2c_tcp_aead_256");
+    let k_c2s_udp = expand(b"c2s_udp_voice_aead_256");
+    let k_s2c_udp = expand(b"s2c_udp_voice_aead_256");
     let rekey_chain_key = expand(b"ratchet_rekey_256");
 
     SessionKeyMaterial {
-        c2s_tcp_cipher: ChaCha20Poly1305::new((&*k_c2s).into()),
-        s2c_tcp_cipher: ChaCha20Poly1305::new((&*k_s2c).into()),
-        udp_voice_cipher: ChaCha20Poly1305::new((&*k_udp).into()),
+        c2s_tcp_cipher: ChaCha20Poly1305::new((&*k_c2s_tcp).into()),
+        s2c_tcp_cipher: ChaCha20Poly1305::new((&*k_s2c_tcp).into()),
+        c2s_udp_voice_cipher: ChaCha20Poly1305::new((&*k_c2s_udp).into()),
+        s2c_udp_voice_cipher: ChaCha20Poly1305::new((&*k_s2c_udp).into()),
         rekey_chain_key,
         server_fingerprint,
         transcript_hash: *transcript_hash,
@@ -318,14 +328,13 @@ pub async fn write_preauth_frame<W: AsyncWrite + Unpin, T: Serialize>(
     if payload.len() > MAX_PREAUTH_FRAME_LEN {
         return Err("Handshake frame melebihi batas 16 KiB.".into());
     }
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&payload);
     writer
-        .write_all(&(payload.len() as u32).to_le_bytes())
+        .write_all(&framed)
         .await
-        .map_err(|e| format!("Tulis panjang handshake: {e}"))?;
-    writer
-        .write_all(&payload)
-        .await
-        .map_err(|e| format!("Tulis payload handshake: {e}"))?;
+        .map_err(|e| format!("Tulis handshake: {e}"))?;
     writer
         .flush()
         .await
@@ -333,9 +342,7 @@ pub async fn write_preauth_frame<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
-pub async fn read_preauth_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
-    reader: &mut R,
-) -> Result<T, String> {
+async fn read_preauth_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, String> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
@@ -352,7 +359,28 @@ pub async fn read_preauth_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
         .read_exact(&mut buf)
         .await
         .map_err(|e| format!("Baca payload handshake: {e}"))?;
-    postcard::from_bytes(&buf).map_err(|e| format!("Decode handshake rusak: {e}"))
+    Ok(buf)
+}
+
+pub async fn read_client_hello<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<ClientHello, String> {
+    let buf = read_preauth_bytes(reader).await?;
+    decode_client_hello(&buf)
+}
+
+pub async fn read_server_hello<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<ServerHello, String> {
+    let buf = read_preauth_bytes(reader).await?;
+    decode_server_hello(&buf)
+}
+
+pub async fn read_preauth_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<T, String> {
+    let buf = read_preauth_bytes(reader).await?;
+    cescord_proto::codec::decode_bounded(&buf, MAX_PREAUTH_FRAME_LEN)
 }
 
 pub struct DirectionalStreamState {
@@ -402,10 +430,10 @@ impl DirectionalStreamState {
             self.ratchet();
         }
         let seq = self.seq;
-        self.seq += 1;
         let nonce = make_nonce(self.epoch, seq);
         let aad = make_aad(b"CCORDTCP", self.epoch, seq);
-        self.cipher
+        let ct = self
+            .cipher
             .encrypt(
                 &nonce,
                 Payload {
@@ -413,7 +441,9 @@ impl DirectionalStreamState {
                     aad: &aad,
                 },
             )
-            .map_err(|_| "Enkripsi ChaCha20-Poly1305 gagal.".to_string())
+            .map_err(|_| "Enkripsi ChaCha20-Poly1305 gagal.".to_string())?;
+        self.seq += 1;
+        Ok(ct)
     }
 
     pub fn open_bytes(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
@@ -421,10 +451,10 @@ impl DirectionalStreamState {
             self.ratchet();
         }
         let seq = self.seq;
-        self.seq += 1;
         let nonce = make_nonce(self.epoch, seq);
         let aad = make_aad(b"CCORDTCP", self.epoch, seq);
-        self.cipher
+        let plain = self
+            .cipher
             .decrypt(
                 &nonce,
                 Payload {
@@ -432,7 +462,9 @@ impl DirectionalStreamState {
                     aad: &aad,
                 },
             )
-            .map_err(|_| "Autentikasi frame AEAD TCP gagal (tampering/out-of-sync).".to_string())
+            .map_err(|_| "Autentikasi frame AEAD TCP gagal (tampering/out-of-sync).".to_string())?;
+        self.seq += 1;
+        Ok(plain)
     }
 }
 
@@ -466,7 +498,9 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
     }
 
     pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<(), String> {
-        let plain = postcard::to_allocvec(msg).map_err(|e| format!("Serialize frame: {e}"))?;
+        let plain = Zeroizing::new(
+            postcard::to_allocvec(msg).map_err(|e| format!("Serialize frame: {e}"))?,
+        );
         if plain.len() > self.max_frame_len {
             return Err("Frame terlalu besar untuk dikirim.".into());
         }
@@ -474,12 +508,11 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
         if ct.len() > self.max_frame_len + 32 {
             return Err("Ciphertext melebihi batas.".into());
         }
+        let mut framed = Vec::with_capacity(4 + ct.len());
+        framed.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&ct);
         self.inner
-            .write_all(&(ct.len() as u32).to_le_bytes())
-            .await
-            .map_err(|e| format!("TCP write len: {e}"))?;
-        self.inner
-            .write_all(&ct)
+            .write_all(&framed)
             .await
             .map_err(|e| format!("TCP write frame: {e}"))?;
         self.inner
@@ -533,12 +566,12 @@ impl<R: AsyncRead + Unpin> EncryptedTcpReader<R> {
         self.inner
             .read_exact(&mut ct)
             .await
-            .map_err(|e| format!("TCP read body: {e}"))?;
+            .map_err(|e| format!("TCP read frame: {e}"))?;
         self.state.open_bytes(&ct)
     }
 
     pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<T, String> {
-        let plain = self.recv_raw().await?;
-        postcard::from_bytes(&plain).map_err(|e| format!("Decode frame gagal: {e}"))
+        let raw = self.recv_raw().await?;
+        cescord_proto::codec::decode_bounded(&raw, self.max_frame_len)
     }
 }

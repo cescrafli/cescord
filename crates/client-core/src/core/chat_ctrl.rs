@@ -1,31 +1,49 @@
 use crate::core::e2ee_ctrl::ensure_channel_epoch;
 use crate::core::state::{
-    ActiveSession, DecodedImageReady, DecryptedChatMessage, QueuedE2eeWrite, ViewMode,
+    ActiveSession, BgOpResult, DecodedImageReady, DecryptedChatMessage, PendingEditRetry,
+    QueuedE2eeWrite, ViewMode,
 };
 use cescord_crypto::e2ee_text::{
-    decrypt_attachment_bytes, open_chat_payload_live, open_chat_payload_stateless,
-    seal_chat_payload,
+    decrypt_attachment_bytes, encrypt_attachment_bytes, open_chat_payload_live,
+    open_chat_payload_stateless, seal_chat_payload,
 };
 use cescord_proto::{
     ChannelId, ControlClientFrame, EncryptedAttachmentRef, EncryptedChatMessage,
-    EncryptedChatPayload, MessageBody, MessageId, PlainChatContent, ReactionCount,
+    EncryptedChatPayload, MAX_ATTACHMENT_BYTES, MessageBody, MessageId, PlainChatContent,
+    ReactionCount,
 };
+use image::ImageReader;
+use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+const MAX_CHANNEL_MESSAGES: usize = 600;
+const MAX_PENDING_DECRYPT_QUEUE: usize = 256;
+const MAX_IMAGE_DIM: u32 = 4096;
+const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 
 pub fn send_active_message(sess: &mut ActiveSession) {
-    let body = sess.draft.trim().to_string();
-    let attachment = sess.pending_attachment_ref.take();
-    sess.pending_attachment_name = None;
+    let body = sess.ui.draft.trim().to_string();
+    let attachment = if let Some((att_cid, _, att)) = sess.pending_attachment.take() {
+        if att_cid == sess.selected_channel {
+            Some(att)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if body.is_empty() && attachment.is_none() {
         return;
     }
     let ch_id = sess.selected_channel;
     let content = PlainChatContent {
         body,
-        reply_to: sess.reply_to.take(),
+        reply_to: sess.ui.reply_to.take(),
         attachment,
     };
-    sess.draft.clear();
+    sess.ui.draft.clear();
 
     if ensure_channel_epoch(sess, ch_id, false) {
         encrypt_and_send_now(sess, ch_id, QueuedE2eeWrite::New { content });
@@ -72,40 +90,133 @@ pub fn switch_text_or_dm_channel(sess: &mut ActiveSession, ch_id: ChannelId, is_
     if is_dm {
         sess.view_mode = ViewMode::Home;
     }
+    if sess.selected_channel != ch_id {
+        sess.ui.search_query.clear();
+        sess.ui.show_pinned_popover = false;
+        sess.ui.reply_to = None;
+        sess.ui.editing_message = None;
+    }
     sess.selected_channel = ch_id;
-    sess.show_voice_stage = false;
+    sess.ui.show_voice_stage = false;
     sess.unread_counts.remove(&ch_id);
     ensure_channel_epoch(sess, ch_id, false);
 }
 
-pub fn upload_file_for_session(sess: &mut ActiveSession, path: &Path) {
-    if let Ok(bytes) = std::fs::read(path) {
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file.bin")
-            .to_string();
-        let lower = fname.to_ascii_lowercase();
-        let mime = if lower.ends_with(".png") {
-            "image/png"
-        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-            "image/jpeg"
-        } else {
-            "application/octet-stream"
+fn detect_mime(fname: &str) -> String {
+    let lower = fname.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+    .to_string()
+}
+
+/// Seals `bytes` via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT5`) and posts
+/// the prepared upload onto `bg_tx`, waking the UI event loop cleanly from a background thread.
+pub fn seal_and_send_upload_op(
+    channel_id: ChannelId,
+    sender_id: cescord_proto::UserId,
+    tid: u64,
+    fname: String,
+    bytes: &[u8],
+    bg_tx: &mpsc::UnboundedSender<BgOpResult>,
+    wakeup: &crate::core::state::WakeupSlot,
+) {
+    let op = (|| -> Result<BgOpResult, String> {
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err("Ukuran file harus antara 1 byte sampai 8 MiB.".into());
+        }
+        let mime = detect_mime(&fname);
+        let original_size_bytes = bytes.len() as u64;
+        let (cipher_bytes, file_key, file_nonce) =
+            encrypt_attachment_bytes(bytes, channel_id, sender_id)?;
+        let expected_blake3 = *blake3::hash(&cipher_bytes).as_bytes();
+        let ticket = crate::net::EncryptedUploadTicket {
+            transfer_id: tid,
+            channel_id,
+            sender_id,
+            original_filename: fname,
+            mime,
+            original_size_bytes,
+            file_key,
+            file_nonce,
         };
-        let tid = sess.next_transfer_id;
-        sess.next_transfer_id += 1;
-        if let Ok(ticket) = sess.conn.upload_e2ee_file(
-            sess.selected_channel,
-            sess.me.id,
-            tid,
-            fname,
-            mime.into(),
-            bytes,
-        ) {
-            sess.pending_uploads.insert(tid, ticket);
+        Ok(BgOpResult::PreparedUpload {
+            ticket,
+            cipher_bytes,
+            expected_blake3,
+        })
+    })();
+
+    match op {
+        Ok(res) => {
+            let _ = bg_tx.send(res);
+        }
+        Err(e) => {
+            let _ = bg_tx.send(BgOpResult::Error(e));
         }
     }
+    if let Ok(g) = wakeup.read()
+        && let Some(cb) = g.as_ref()
+    {
+        cb();
+    }
+}
+
+/// Validates file size upfront via metadata, then offloads file I/O + E2EE ChaCha20-Poly1305 encryption
+/// onto the blocking worker pool so large attachments never freeze the UI frame loop.
+pub fn upload_file_for_session(sess: &mut ActiveSession, path: &Path) {
+    let md = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = sess
+                .bg_tx
+                .send(BgOpResult::Error(format!("Gagal mengakses file: {e}")));
+            sess.notify_wakeup();
+            return;
+        }
+    };
+    if md.len() == 0 || md.len() as usize > MAX_ATTACHMENT_BYTES {
+        let _ = sess.bg_tx.send(BgOpResult::Error(
+            "Ukuran file harus antara 1 byte sampai 8 MiB.".into(),
+        ));
+        sess.notify_wakeup();
+        return;
+    }
+
+    let channel_id = sess.selected_channel;
+    let sender_id = sess.me.id;
+    let tid = sess.next_transfer_id;
+    sess.next_transfer_id += 1;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.bin")
+        .to_string();
+
+    let path_owned = path.to_path_buf();
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+
+    sess.rt_handle
+        .spawn_blocking(move || match std::fs::read(&path_owned) {
+            Ok(bytes) => {
+                seal_and_send_upload_op(channel_id, sender_id, tid, fname, &bytes, &tx, &wakeup);
+            }
+            Err(e) => {
+                let _ = tx.send(BgOpResult::Error(format!("Gagal baca file: {e}")));
+                if let Ok(g) = wakeup.read()
+                    && let Some(cb) = g.as_ref()
+                {
+                    cb();
+                }
+            }
+        });
 }
 
 fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: QueuedE2eeWrite) {
@@ -114,6 +225,7 @@ fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: Queued
         return;
     };
     let seq = sess.keyring.next_text_seq(ch_id, epoch_key.epoch);
+    let inst_id = sess.keyring.sender_instance_id();
     let my_id = sess.me.id;
     match item {
         QueuedE2eeWrite::New { content } => {
@@ -122,7 +234,7 @@ fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: Queued
                 .as_ref()
                 .map(|att| vec![att.meta.hash])
                 .unwrap_or_default();
-            if let Ok(envelope) = seal_chat_payload(&epoch_key, my_id, seq, &content) {
+            if let Ok(envelope) = seal_chat_payload(&epoch_key, my_id, inst_id, seq, &content) {
                 sess.conn.send(ControlClientFrame::SendMessage {
                     channel_id: ch_id,
                     envelope,
@@ -134,7 +246,7 @@ fn encrypt_and_send_now(sess: &mut ActiveSession, ch_id: ChannelId, item: Queued
             message_id,
             content,
         } => {
-            if let Ok(envelope) = seal_chat_payload(&epoch_key, my_id, seq, &content) {
+            if let Ok(envelope) = seal_chat_payload(&epoch_key, my_id, inst_id, seq, &content) {
                 sess.conn.send(ControlClientFrame::EditMessage {
                     channel_id: ch_id,
                     message_id,
@@ -163,9 +275,12 @@ pub fn insert_or_buffer_message(sess: &mut ActiveSession, raw: EncryptedChatMess
         Ok(dec) => {
             let cid = dec.channel_id;
             sess.messages.entry(cid).or_default().push(dec);
+            sess.trim_channel_messages(cid, MAX_CHANNEL_MESSAGES);
         }
         Err(need_wait_raw) => {
-            sess.pending_decrypt_raw.push(*need_wait_raw);
+            if sess.pending_decrypt_raw.len() < MAX_PENDING_DECRYPT_QUEUE {
+                sess.pending_decrypt_raw.push(*need_wait_raw);
+            }
         }
     }
 }
@@ -183,11 +298,27 @@ pub fn retry_pending_decrypts(sess: &mut ActiveSession, ch_id: ChannelId) {
                 let list = sess.messages.entry(ch_id).or_default();
                 list.push(dec);
                 list.sort_by_key(|m| m.id);
+                sess.trim_channel_messages(ch_id, MAX_CHANNEL_MESSAGES);
             }
             Err(r) => still_waiting.push(*r),
         }
     }
     sess.pending_decrypt_raw = still_waiting;
+
+    let edit_drained = std::mem::take(&mut sess.pending_edit_retries);
+    for item in edit_drained {
+        if item.channel_id != ch_id {
+            sess.pending_edit_retries.push(item);
+            continue;
+        }
+        decrypt_edit_into_message(
+            sess,
+            item.channel_id,
+            item.message_id,
+            item.edited_at_ms,
+            item.envelope,
+        );
+    }
 }
 
 pub fn decrypt_edit_into_message(
@@ -219,9 +350,12 @@ pub fn decrypt_edit_into_message(
     }
 
     let decrypted = if let Some(key) = sess.keyring.get_key(channel_id, envelope.epoch).cloned() {
-        let guard = sess
-            .keyring
-            .live_text_replay_mut(channel_id, envelope.epoch, sender_id);
+        let guard = sess.keyring.live_text_replay_mut(
+            channel_id,
+            envelope.epoch,
+            sender_id,
+            envelope.sender_instance_id,
+        );
         open_chat_payload_live(&key, sender_id, &envelope, guard).map(Some)
     } else {
         Ok(None)
@@ -243,6 +377,14 @@ pub fn decrypt_edit_into_message(
             }
         }
         Ok(None) => {
+            if sess.pending_edit_retries.len() < MAX_PENDING_DECRYPT_QUEUE {
+                sess.pending_edit_retries.push(PendingEditRetry {
+                    channel_id,
+                    message_id,
+                    edited_at_ms,
+                    envelope,
+                });
+            }
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
             {
@@ -269,6 +411,7 @@ pub fn handle_attachment_uploaded(
     if let Some(ticket) = sess.pending_uploads.remove(&transfer_id) {
         meta.size_bytes = ticket.original_size_bytes;
         meta.filename = ticket.original_filename.clone();
+        meta.mime = ticket.mime.clone();
         let att_ref = EncryptedAttachmentRef {
             meta,
             channel_id: ticket.channel_id,
@@ -278,21 +421,22 @@ pub fn handle_attachment_uploaded(
         };
         sess.attachment_keys
             .insert(att_ref.meta.hash, att_ref.clone());
-        sess.pending_attachment_name = Some(ticket.original_filename);
-        sess.pending_attachment_ref = Some(att_ref);
+        sess.pending_attachment = Some((ticket.channel_id, ticket.original_filename, att_ref));
     }
 }
 
+/// Decrypts attachment ciphertext using E2EE-authenticated `att_ref.meta.{filename, mime}`
+/// (never trusting plaintext server metadata strings) and decodes images asynchronously
+/// with decompression bomb dimension guards.
 pub fn handle_attachment_data(
     sess: &mut ActiveSession,
     hash: [u8; 32],
-    filename: String,
-    mime: String,
+    _server_filename: String,
+    _server_mime: String,
     bytes: Vec<u8>,
-    images: &mut Vec<DecodedImageReady>,
     save_dialogs: &mut Vec<(String, Vec<u8>)>,
 ) {
-    let Some(att_ref) = sess.attachment_keys.get(&hash) else {
+    let Some(att_ref) = sess.attachment_keys.get(&hash).cloned() else {
         return;
     };
     let Ok(plain_bytes) = decrypt_attachment_bytes(
@@ -305,22 +449,42 @@ pub fn handle_attachment_data(
         return;
     };
 
-    if mime.starts_with("image/")
-        && let Ok(img) = image::load_from_memory(&plain_bytes)
-    {
-        let rgba = img.to_rgba8();
-        images.push(DecodedImageReady {
-            hash,
-            width: rgba.width(),
-            height: rgba.height(),
-            rgba: rgba.into_raw(),
-        });
-    }
-    sess.file_downloads
-        .insert(hash, (filename.clone(), plain_bytes.clone()));
+    let trusted_filename = att_ref.meta.filename;
+    let trusted_mime = att_ref.meta.mime;
+
+    sess.insert_downloaded_file(hash, trusted_filename.clone(), plain_bytes.clone());
     if sess.pending_save_dialog_hash == Some(hash) {
         sess.pending_save_dialog_hash = None;
-        save_dialogs.push((filename, plain_bytes));
+        save_dialogs.push((trusted_filename, plain_bytes.clone()));
+    }
+
+    if trusted_mime.starts_with("image/") {
+        let tx = sess.bg_tx.clone();
+        let wakeup = Arc::clone(&sess.wakeup);
+        sess.rt_handle.spawn_blocking(move || {
+            if let Ok(reader) = ImageReader::new(Cursor::new(&plain_bytes)).with_guessed_format()
+                && let Ok((w, h)) = reader.into_dimensions()
+                && w > 0
+                && h > 0
+                && w <= MAX_IMAGE_DIM
+                && h <= MAX_IMAGE_DIM
+                && (w as u64).saturating_mul(h as u64) <= MAX_IMAGE_PIXELS
+                && let Ok(img) = image::load_from_memory(&plain_bytes)
+            {
+                let rgba = img.to_rgba8();
+                let _ = tx.send(BgOpResult::ImageDecoded(DecodedImageReady {
+                    hash,
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: rgba.into_raw(),
+                }));
+                if let Ok(g) = wakeup.read()
+                    && let Some(cb) = g.as_ref()
+                {
+                    cb();
+                }
+            }
+        });
     }
 }
 
@@ -391,9 +555,12 @@ fn decrypt_live_msg(
             let Some(key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() else {
                 return Err(Box::new(raw.clone()));
             };
-            let guard = sess
-                .keyring
-                .live_text_replay_mut(raw.channel_id, env.epoch, raw.sender_id);
+            let guard = sess.keyring.live_text_replay_mut(
+                raw.channel_id,
+                env.epoch,
+                raw.sender_id,
+                env.sender_instance_id,
+            );
             match open_chat_payload_live(&key, raw.sender_id, env, guard) {
                 Ok(plain) => {
                     let valid_att =

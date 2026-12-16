@@ -58,7 +58,7 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                 .on_hover_text("Direct Messages (Home)");
                 if resp.clicked() {
                     sess.view_mode = ViewMode::Home;
-                    sess.show_voice_stage = false;
+                    sess.ui.show_voice_stage = false;
                     if let Some(dm) = sess
                         .channels
                         .iter()
@@ -79,8 +79,8 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            let guilds = sess.guilds.clone();
-                            for guild in guilds {
+                            let mut switch_target = None;
+                            for guild in &sess.guilds {
                                 let active =
                                     matches!(sess.view_mode, ViewMode::Guild(id) if id == guild.id);
                                 let guild_unread: u32 = sess
@@ -90,7 +90,7 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     .map(|c| sess.unread_counts.get(&c.id).copied().unwrap_or(0))
                                     .sum();
 
-                                let badge = guild.badge_text.clone();
+                                let badge = guild.badge_text.as_str();
                                 let resp = draw_rail_icon_slot(
                                     ui,
                                     &ctx,
@@ -98,7 +98,7 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                     active,
                                     guild_unread,
                                     if active { ACCENT_BLURPLE } else { BG_PRIMARY },
-                                    move |p, center, _| {
+                                    |p, center, _| {
                                         p.text(
                                             center,
                                             egui::Align2::CENTER_CENTER,
@@ -111,21 +111,24 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 .on_hover_text(format!("{}\n{}", guild.name, guild.motto));
 
                                 if resp.clicked() {
-                                    sess.view_mode = ViewMode::Guild(guild.id);
-                                    sess.selected_guild = guild.id;
-                                    if let Some(ch_id) = sess
-                                        .channels
-                                        .iter()
-                                        .find(|c| {
-                                            c.guild_id == guild.id
-                                                && c.kind == ChannelKind::WarungTeks
-                                        })
-                                        .map(|c| c.id)
-                                    {
-                                        switch_text_or_dm_channel(sess, ch_id, false);
-                                    }
+                                    switch_target = Some(guild.id);
                                 }
                                 ui.add_space(6.0);
+                            }
+
+                            if let Some(gid) = switch_target {
+                                sess.view_mode = ViewMode::Guild(gid);
+                                sess.selected_guild = gid;
+                                if let Some(ch_id) = sess
+                                    .channels
+                                    .iter()
+                                    .find(|c| {
+                                        c.guild_id == gid && c.kind == ChannelKind::WarungTeks
+                                    })
+                                    .map(|c| c.id)
+                                {
+                                    switch_text_or_dm_channel(sess, ch_id, false);
+                                }
                             }
 
                             if sess.me.role.can_manage_channels() {
@@ -161,13 +164,15 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 )
                                 .on_hover_text("Create a New Server");
                                 if resp.clicked() {
-                                    sess.show_create_guild = true;
+                                    sess.ui.show_create_guild = true;
                                 }
                                 ui.add_space(8.0);
                             }
 
-                            let conflicts = sess.peer_trust.active_conflicts().len() as u32;
-                            let shield_col = if conflicts > 0 {
+                            let alerts_count = (sess.peer_trust.active_conflicts().len()
+                                + sess.equivocation_alerts.len())
+                                as u32;
+                            let shield_col = if alerts_count > 0 {
                                 STATUS_IDLE
                             } else {
                                 ACCENT_QUANTUM
@@ -176,8 +181,8 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 ui,
                                 &ctx,
                                 base_id.with("rail_quantum_shield"),
-                                sess.show_quantum_modal,
-                                conflicts,
+                                sess.ui.show_quantum_modal,
+                                alerts_count,
                                 BG_SECONDARY,
                                 move |p, center, _| {
                                     draw_shield_icon(p, center, 11.0, shield_col);
@@ -185,7 +190,7 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                             )
                             .on_hover_text("Quantum Shield & Peer TOFU Inspector");
                             if resp.clicked() {
-                                sess.show_quantum_modal = !sess.show_quantum_modal;
+                                sess.ui.show_quantum_modal = !sess.ui.show_quantum_modal;
                             }
                         });
                     });
@@ -199,14 +204,17 @@ fn draw_rail_icon_slot(
     id: Id,
     active: bool,
     unread_count: u32,
-    base_bg: Color32,
+    fill: Color32,
     draw_inner: impl FnOnce(&egui::Painter, Pos2, bool),
 ) -> egui::Response {
-    let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 48.0), Sense::click());
+    let (slot_rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 50.0), Sense::click());
     let hovered = resp.hovered();
+    let icon_rect = Rect::from_center_size(slot_rect.center(), Vec2::splat(46.0));
 
-    let target_pill = if active {
-        40.0
+    let rad_t = ctx.animate_bool_with_time(id.with("rad"), active || hovered, 0.14);
+    let corner_radius = 23.0 - (23.0 - 15.0) * rad_t;
+    let bar_h = if active {
+        36.0
     } else if hovered {
         20.0
     } else if unread_count > 0 {
@@ -214,50 +222,43 @@ fn draw_rail_icon_slot(
     } else {
         0.0
     };
-    let pill_h = ctx.animate_value_with_time(id.with("pill"), target_pill, 0.14);
+    let anim_bar = ctx.animate_value_with_time(id.with("bar"), bar_h, 0.14);
 
-    let target_radius = if active || hovered { 16.0 } else { 24.0 };
-    let radius = ctx.animate_value_with_time(id.with("rad"), target_radius, 0.14);
+    if anim_bar > 0.5 {
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(
+                slot_rect.left() - 2.0,
+                slot_rect.center().y - anim_bar * 0.5,
+            ),
+            Vec2::new(6.0, anim_bar),
+        );
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(4), TEXT_PRIMARY);
+    }
 
-    if ui.is_rect_visible(row_rect) {
-        let p = ui.painter();
-        if pill_h > 1.0 {
-            let pill_rect = Rect::from_center_size(
-                Pos2::new(row_rect.left() + 2.0, row_rect.center().y),
-                Vec2::new(4.0, pill_h),
-            );
-            p.rect_filled(pill_rect, CornerRadius::same(2), TEXT_PRIMARY);
-        }
+    let bg = if active {
+        ACCENT_BLURPLE
+    } else if hovered {
+        ACCENT_BLURPLE.linear_multiply(0.85)
+    } else {
+        fill
+    };
+    ui.painter()
+        .rect_filled(icon_rect, CornerRadius::same(corner_radius as u8), bg);
 
-        let icon_rect = Rect::from_center_size(row_rect.center(), Vec2::splat(48.0));
-        let fill = if (active || hovered) && base_bg == BG_PRIMARY && hovered {
-            ACCENT_BLURPLE
-        } else {
-            base_bg
-        };
-        p.rect_filled(icon_rect, radius, fill);
-        draw_inner(p, icon_rect.center(), hovered);
+    draw_inner(ui.painter(), icon_rect.center(), hovered);
 
-        if unread_count > 0 {
-            let label = if unread_count > 99 {
-                "99+".to_string()
-            } else {
-                unread_count.to_string()
-            };
-            let w = (14.0 + (label.len().saturating_sub(1) as f32) * 5.0).max(16.0);
-            let badge_center = icon_rect.right_bottom() + Vec2::new(-4.0, -4.0);
-            let outer = Rect::from_center_size(badge_center, Vec2::new(w + 4.0, 20.0));
-            let inner = Rect::from_center_size(badge_center, Vec2::new(w, 16.0));
-            p.rect_filled(outer, 10.0, BG_TERTIARY);
-            p.rect_filled(inner, 8.0, STATUS_DND);
-            p.text(
-                badge_center,
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(10.5),
-                Color32::WHITE,
-            );
-        }
+    if unread_count > 0 {
+        let badge_c = Pos2::new(icon_rect.right() - 4.0, icon_rect.bottom() - 4.0);
+        ui.painter().circle_filled(badge_c, 10.0, BG_TERTIARY);
+        ui.painter().circle_filled(badge_c, 8.0, STATUS_DND);
+        ui.painter().text(
+            badge_c,
+            egui::Align2::CENTER_CENTER,
+            unread_count.min(99).to_string(),
+            egui::FontId::proportional(10.0),
+            Color32::WHITE,
+        );
     }
 
     resp

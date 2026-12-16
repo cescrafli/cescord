@@ -1,12 +1,15 @@
 use crate::ui::icons::{draw_plus_circle_icon, icon_button};
 use crate::ui::theme::{
     ACCENT_BLURPLE, ACCENT_DUCK_GOLD, ACCENT_QUANTUM, BG_COMPOSER, BG_PRIMARY, BG_SECONDARY,
-    STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
+    STATUS_DND, STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
-use cescord_client_core::core::state::ActiveSession;
-use cescord_client_core::core::{send_active_message, upload_file_for_session};
-use cescord_proto::{ChannelInfo, ChannelKind, ControlClientFrame};
-use egui::{Align, Button, Color32, Frame, Layout, Panel, RichText, Vec2};
+use cescord_client_core::core::state::{ActiveSession, BgOpResult};
+use cescord_client_core::core::{
+    seal_and_send_upload_op, send_active_message, upload_file_for_session,
+};
+use cescord_proto::{ChannelInfo, ChannelKind, ControlClientFrame, MAX_PLAINTEXT_BODY_LEN};
+use egui::{Align, Button, Color32, Frame, Key, Layout, Modifiers, Panel, RichText, Vec2};
+use std::sync::Arc;
 
 pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Option<&ChannelInfo>) {
     Panel::bottom("chat_composer_dock")
@@ -21,8 +24,11 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                 *cid == sess.selected_channel && now.duration_since(*ts).as_secs_f32() < 4.5
             });
             if !sess.typing_users.is_empty() {
-                let names: Vec<String> =
-                    sess.typing_users.values().map(|(n, _)| n.clone()).collect();
+                let names: Vec<&str> = sess
+                    .typing_users
+                    .values()
+                    .map(|(n, _)| n.as_str())
+                    .collect();
                 let t = ui.ctx().input(|i| i.time) as f32;
                 let dots = ".".repeat(((t * 3.0) as usize % 3) + 1);
                 ui.label(
@@ -33,7 +39,7 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                 );
             }
 
-            if let Some(rid) = sess.reply_to {
+            if let Some(rid) = sess.ui.reply_to {
                 Frame::NONE
                     .fill(BG_SECONDARY)
                     .corner_radius(6.0)
@@ -47,7 +53,7 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Cancel").clicked() {
-                                    sess.reply_to = None;
+                                    sess.ui.reply_to = None;
                                 }
                             });
                         });
@@ -55,7 +61,8 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                 ui.add_space(4.0);
             }
 
-            if let Some(fname) = sess.pending_attachment_name.clone() {
+            if let Some((fname, _)) = sess.pending_attachment_for_active() {
+                let fname_owned = fname.to_string();
                 Frame::NONE
                     .fill(BG_SECONDARY)
                     .corner_radius(6.0)
@@ -64,15 +71,14 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Encrypted attachment ready (BLAKE3): {fname}"
+                                    "Encrypted attachment ready (BLAKE3): {fname_owned}"
                                 ))
                                 .size(11.5)
                                 .color(STATUS_ONLINE),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Remove").clicked() {
-                                    sess.pending_attachment_name = None;
-                                    sess.pending_attachment_ref = None;
+                                    sess.clear_pending_attachment();
                                 }
                             });
                         });
@@ -95,10 +101,10 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             TEXT_MUTED,
                             TEXT_PRIMARY,
                         );
-                        if attach.clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_file()
-                        {
-                            upload_file_for_session(sess, &path);
+                        if attach.clicked() {
+                            let tid = sess.next_transfer_id;
+                            sess.next_transfer_id += 1;
+                            spawn_async_pick_and_upload(sess, tid);
                         }
 
                         let hint = ch_info
@@ -114,21 +120,28 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             })
                             .unwrap_or_else(|| "Message...".into());
 
-                        let enter_without_shift =
-                            ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                        let arrow_up_empty = sess.draft.is_empty()
-                            && ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                        let composer_id =
+                            ui.make_persistent_id(("composer_edit", sess.selected_channel));
+                        let had_focus = ui.ctx().memory(|m| m.has_focus(composer_id));
+                        let send_via_enter = had_focus
+                            && ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+
+                        let char_count = sess.ui.draft.chars().count();
+                        let over_limit = char_count > MAX_PLAINTEXT_BODY_LEN;
 
                         let edit_resp = ui.add(
-                            egui::TextEdit::multiline(&mut sess.draft)
+                            egui::TextEdit::multiline(&mut sess.ui.draft)
+                                .id(composer_id)
                                 .hint_text(hint)
                                 .desired_rows(1)
                                 .frame(Frame::NONE)
-                                .desired_width((ui.available_width() - 62.0).max(120.0)),
+                                .desired_width((ui.available_width() - 120.0).max(120.0)),
                         );
 
                         if edit_resp.changed()
-                            && !sess.draft.is_empty()
+                            && !sess.ui.draft.is_empty()
                             && sess.last_typing_sent.elapsed().as_secs_f32() >= 2.8
                         {
                             sess.last_typing_sent = std::time::Instant::now();
@@ -137,6 +150,10 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             });
                         }
 
+                        // Only trigger ArrowUp inline edit while the composer itself is focused and empty.
+                        let arrow_up_empty = edit_resp.has_focus()
+                            && sess.ui.draft.is_empty()
+                            && ui.input(|i| i.key_pressed(Key::ArrowUp));
                         if arrow_up_empty
                             && let Some(last_own) =
                                 sess.messages.get(&sess.selected_channel).and_then(|list| {
@@ -145,31 +162,54 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                                     })
                                 })
                         {
-                            sess.editing_message = Some((sess.selected_channel, last_own.id));
-                            sess.editing_draft = last_own.body.clone();
+                            sess.ui.editing_message = Some((sess.selected_channel, last_own.id));
+                            sess.ui.editing_draft = last_own.body.clone();
                         }
 
-                        if edit_resp.has_focus() && enter_without_shift {
-                            while sess.draft.ends_with('\n') || sess.draft.ends_with('\r') {
-                                sess.draft.pop();
-                            }
-                            if !sess.draft.trim().is_empty()
-                                || sess.pending_attachment_ref.is_some()
-                            {
-                                send_active_message(sess);
-                                edit_resp.request_focus();
-                            }
+                        if char_count > MAX_PLAINTEXT_BODY_LEN * 3 / 4 {
+                            ui.label(
+                                RichText::new(format!("{char_count}/{MAX_PLAINTEXT_BODY_LEN}"))
+                                    .size(10.5)
+                                    .color(if over_limit { STATUS_DND } else { TEXT_MUTED }),
+                            );
                         }
 
-                        if ui.add(Button::new("Send").fill(ACCENT_BLURPLE)).clicked()
-                            && (!sess.draft.trim().is_empty()
-                                || sess.pending_attachment_ref.is_some())
+                        let has_att = sess.pending_attachment_for_active().is_some();
+                        let can_send = !over_limit && (!sess.ui.draft.trim().is_empty() || has_att);
+
+                        if send_via_enter && can_send {
+                            send_active_message(sess);
+                            edit_resp.request_focus();
+                        }
+
+                        if ui
+                            .add_enabled(can_send, Button::new("Send").fill(ACCENT_BLURPLE))
+                            .clicked()
                         {
                             send_active_message(sess);
                         }
                     });
                 });
         });
+}
+
+fn spawn_async_pick_and_upload(sess: &ActiveSession, tid: u64) {
+    let channel_id = sess.selected_channel;
+    let sender_id = sess.me.id;
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+
+    sess.rt_handle.spawn(async move {
+        let Some(handle) = rfd::AsyncFileDialog::new().pick_file().await else {
+            return;
+        };
+        let fname = handle.file_name();
+        let bytes = handle.read().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            seal_and_send_upload_op(channel_id, sender_id, tid, fname, &bytes, &tx, &wakeup);
+        })
+        .await;
+    });
 }
 
 pub fn handle_drag_drop_files(sess: &mut ActiveSession, ui: &egui::Ui) {
@@ -187,7 +227,13 @@ pub fn handle_drag_drop_files(sess: &mut ActiveSession, ui: &egui::Ui) {
         );
     }
     let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
-    if let Some(file) = dropped.first() {
-        upload_file_for_session(sess, file.path());
+    if let Some(first) = dropped.first() {
+        upload_file_for_session(sess, first.path());
+        if dropped.len() > 1 {
+            let _ = sess.bg_tx.send(BgOpResult::Error(
+                "Satu lampiran diunggah per pesan; sisanya diabaikan.".into(),
+            ));
+            sess.notify_wakeup();
+        }
     }
 }

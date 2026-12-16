@@ -1,4 +1,4 @@
-use egui::{Color32, CornerRadius, Margin};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Pos2, Rect};
 
 pub const BG_TERTIARY: Color32 = Color32::from_rgb(30, 31, 34);
 pub const BG_SECONDARY: Color32 = Color32::from_rgb(43, 45, 49);
@@ -27,7 +27,11 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 155, 164);
 pub const TEXT_CHANNEL: Color32 = Color32::from_rgb(128, 132, 142);
 pub const TEXT_LINK: Color32 = Color32::from_rgb(0, 168, 252);
 
+pub const BOLD_FONT_FAMILY: &str = "CesCordBold";
+
 pub fn apply_cescord_theme(ctx: &egui::Context) {
+    install_bold_font(ctx);
+
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = egui::vec2(6.0, 4.0);
     style.spacing.button_padding = egui::vec2(8.0, 5.0);
@@ -71,12 +75,46 @@ pub fn apply_cescord_theme(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
-pub fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(BG_FLOATING)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(48, 50, 56)))
+fn install_bold_font(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+    ];
+
+    let mut fonts = FontDefinitions::default();
+    let mut bold_chain = Vec::new();
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "cescord_bold_ttf".into(),
+                FontData::from_owned(bytes).into(),
+            );
+            bold_chain.push("cescord_bold_ttf".into());
+            break;
+        }
+    }
+    if let Some(prop_list) = fonts.families.get(&FontFamily::Proportional) {
+        bold_chain.extend(prop_list.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name(BOLD_FONT_FAMILY.into()), bold_chain);
+    ctx.set_fonts(fonts);
+}
+
+/// Paints single-line text strictly clipped inside `clip_rect` so long labels never overflow adjacent icons.
+pub fn paint_clipped_text(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    pos: Pos2,
+    align: egui::Align2,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+) {
+    painter
+        .with_clip_rect(clip_rect)
+        .text(pos, align, text, font_id, color);
 }
 
 #[cfg(windows)]
@@ -98,6 +136,4 @@ pub fn current_process_ram_mb() -> f64 {
 }
 
 #[cfg(not(windows))]
-pub fn current_process_ram_mb() -> f64 {
-    0.0
-}
+compile_error!("CesCord saat ini dikhususkan untuk platform Windows.");

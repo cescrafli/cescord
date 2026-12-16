@@ -1,8 +1,10 @@
 //! Lock-free, allocation-free microphone capture stream pushing raw mono samples into an `SpscRing`,
-//! paired with a background encode/VAD worker thread.
+//! paired with a background phase-continuous resample + VAD + ADPCM encode worker thread.
 
 use crate::audio::SharedAudioState;
-use crate::audio::codec::{AdpcmEncoder, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE, resample_linear};
+use crate::audio::codec::{
+    AdpcmEncoder, StreamingResampler, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE,
+};
 use crate::audio::device::pick_input_device;
 use crate::audio::vad::VadDetector;
 use cescord_proto::VoicePayloadKind;
@@ -32,7 +34,10 @@ pub fn open_capture_pipeline(
     let config: cpal::StreamConfig = supported.into();
 
     let cb_shared = Arc::clone(&shared);
-    let err_fn = |_| {};
+    let err_flag = Arc::clone(&shared);
+    let err_fn = move |_err| {
+        err_flag.capture_error.store(true, Ordering::Release);
+    };
     let stream = match fmt {
         SampleFormat::F32 => {
             let sh = Arc::clone(&cb_shared);
@@ -76,6 +81,20 @@ pub fn open_capture_pipeline(
                 None,
             )
         }
+        SampleFormat::I32 => {
+            let sh = Arc::clone(&cb_shared);
+            device.build_input_stream(
+                config,
+                move |data: &[i32], _| {
+                    for frame in data.chunks(channels) {
+                        let sum: f32 = frame.iter().map(|&s| s as f32 / 2_147_483_648.0).sum();
+                        let _ = sh.mic_raw_ring.push_one(sum / frame.len() as f32);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         other => {
             return Err(format!("Format sampel mic {other:?} belum didukung"));
         }
@@ -99,7 +118,11 @@ fn capture_worker(
     outgoing_tx: mpsc::Sender<VoicePayloadKind>,
 ) {
     let mut raw_chunk = vec![0.0f32; ((in_rate as usize / 50).max(128)) * 4];
+    let mut resampled_buf = Vec::<f32>::with_capacity(VOICE_FRAME_SAMPLES * 2);
+    let mut lb_buf = Vec::<f32>::with_capacity((out_rate as usize / 50).max(256) * 2);
     let mut pending_24k = Vec::<f32>::with_capacity(VOICE_FRAME_SAMPLES * 2);
+    let mut in_resampler = StreamingResampler::default();
+    let mut lb_resampler = StreamingResampler::default();
     let mut adpcm = AdpcmEncoder::default();
     let mut vad = VadDetector::default();
     let mut pcm_i16 = vec![0i16; VOICE_FRAME_SAMPLES];
@@ -120,13 +143,20 @@ fn capture_worker(
                 .local_level_bits
                 .store(0.0f32.to_bits(), Ordering::Relaxed);
             pending_24k.clear();
+            in_resampler.reset();
+            lb_resampler.reset();
             vad.reset();
             continue;
         }
 
         let gain = f32::from_bits(shared.mic_gain_bits.load(Ordering::Relaxed));
-        let resampled = resample_linear(&raw_chunk[..n], in_rate, VOICE_SAMPLE_RATE);
-        for s in resampled {
+        in_resampler.process_into(
+            &raw_chunk[..n],
+            in_rate,
+            VOICE_SAMPLE_RATE,
+            &mut resampled_buf,
+        );
+        for &s in &resampled_buf {
             pending_24k.push((s * gain).clamp(-1.0, 1.0));
         }
 
@@ -143,12 +173,13 @@ fn capture_worker(
             shared.local_speaking.store(speaking, Ordering::Relaxed);
 
             if testing {
-                let lb = resample_linear(
+                lb_resampler.process_into(
                     &pending_24k[..VOICE_FRAME_SAMPLES],
                     VOICE_SAMPLE_RATE,
                     out_rate,
+                    &mut lb_buf,
                 );
-                shared.loopback_ring.push_slice(&lb);
+                shared.loopback_ring.push_slice(&lb_buf);
             } else if speaking {
                 for (dst, &src) in pcm_i16
                     .iter_mut()

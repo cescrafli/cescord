@@ -5,8 +5,8 @@ use cescord_crypto::e2ee_text::{
 use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash};
 use cescord_crypto::identity::HybridUserIdentity;
 use cescord_proto::{
-    AttachmentMeta, ChannelInfo, ChannelKind, EncryptedChatMessage, GuildInfo, MessageBody,
-    PlainChatContent, ReactionCount, SignedGroupEpoch,
+    AttachmentMeta, ChannelInfo, ChannelKind, EncryptedChatMessage, GuildInfo,
+    MAX_SERVER_FRAME_LEN, MessageBody, PlainChatContent, ReactionCount, SignedGroupEpoch,
 };
 use cescord_server::storage::ServerStorage;
 use cescord_server::storage::repo::epochs::EpochCasOutcome;
@@ -133,7 +133,7 @@ fn seed_legacy_db(path: &std::path::Path, version: Option<u32>, with_legacy_epoc
                 timestamp_unix_ms: 2000,
                 edited_at_ms: None,
                 pinned: false,
-                body: "plaintext message that must be purged on v4".into(),
+                body: "plaintext message that must be purged on v5".into(),
                 reply_to: None,
                 attachment: None,
                 reactions: vec![],
@@ -159,14 +159,15 @@ fn seed_legacy_db(path: &std::path::Path, version: Option<u32>, with_legacy_epoc
 }
 
 #[test]
-fn v2_and_v3_databases_migrate_to_v4_cleanly() {
+fn v2_and_v3_databases_migrate_to_v5_atomically() {
     let dir_v2 = TempDir::new("mig_v2");
     let v2_path = dir_v2.0.join("cescord_server_v2.redb");
     seed_legacy_db(&v2_path, None, false);
 
     let (storage_v2, _) = ServerStorage::open(&dir_v2.0, "MigratedV2".into(), 60_000)
-        .expect("v2 -> v4 migration must succeed");
-    assert!(dir_v2.0.join("cescord_server_v4.redb").exists());
+        .expect("v2 -> v5 migration must succeed");
+    assert!(dir_v2.0.join("cescord_server_v5.redb").exists());
+    assert!(!dir_v2.0.join("cescord_server_v5.redb.migrating").exists());
 
     let msgs = storage_v2.messages().load_messages(2, None, 50).unwrap();
     assert_eq!(
@@ -185,17 +186,17 @@ fn v2_and_v3_databases_migrate_to_v4_cleanly() {
     seed_legacy_db(&v3_path, Some(3), true);
 
     let (storage_v3, _) = ServerStorage::open(&dir_v3.0, "MigratedV3".into(), 60_000)
-        .expect("v3 -> v4 migration must succeed");
-    assert!(dir_v3.0.join("cescord_server_v4.redb").exists());
+        .expect("v3 -> v5 migration must succeed");
+    assert!(dir_v3.0.join("cescord_server_v5.redb").exists());
     let epochs = storage_v3.epochs().load_channel_epochs(2, 0).unwrap();
     assert!(
         epochs.is_empty(),
-        "v3 unchained epochs must reset cleanly for v4 hash-chain"
+        "v3 unchained epochs must reset cleanly for v5 hash-chain"
     );
 
     drop(storage_v2);
     drop(storage_v3);
-    let check_db = Database::open(dir_v3.0.join("cescord_server_v4.redb")).unwrap();
+    let check_db = Database::open(dir_v3.0.join("cescord_server_v5.redb")).unwrap();
     let r = check_db.begin_read().unwrap();
     let meta = r.open_table(META_TABLE).unwrap();
     let ver_bytes = meta.get("schema_version").unwrap().unwrap();
@@ -205,7 +206,7 @@ fn v2_and_v3_databases_migrate_to_v4_cleanly() {
 }
 
 #[test]
-fn orphan_blob_gc_and_message_delete_cleanup_on_disk() {
+fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
     let dir = TempDir::new("blob_gc");
     let (storage, _) = ServerStorage::open(&dir.0, "BlobGC".into(), 3_600_000).unwrap();
     let alice = HybridUserIdentity::generate().unwrap();
@@ -224,21 +225,29 @@ fn orphan_blob_gc_and_message_delete_cleanup_on_disk() {
         )
         .unwrap();
 
-    // Setup Epoch 1 in channel 2 so Alice can send a valid E2EE message referencing blob A.
-    let (epoch_key, proposal) = create_epoch_proposal(
-        &alice,
-        alice_prof.id,
-        2,
-        0,
-        [0u8; 32],
-        1,
-        &[(alice_prof.id, alice.public_keys())],
-    )
-    .unwrap();
-    match storage.epochs().propose_epoch_cas(proposal).unwrap() {
-        EpochCasOutcome::Confirmed(_) => {}
-        other => panic!("unexpected epoch outcome: {other:?}"),
+    // Rotate 20 epochs in channel 2 to verify snapshot pagination caps initial epochs to <= 8.
+    let mut prev_hash = [0u8; 32];
+    let mut latest_key = None;
+    for ep in 1..=20u64 {
+        let (ek, prop) = create_epoch_proposal(
+            &alice,
+            alice_prof.id,
+            2,
+            ep - 1,
+            prev_hash,
+            ep,
+            &[(alice_prof.id, alice.public_keys())],
+        )
+        .unwrap();
+        match storage.epochs().propose_epoch_cas(prop).unwrap() {
+            EpochCasOutcome::Confirmed(signed) => {
+                prev_hash = group_proposal_hash(&signed.proposal);
+                latest_key = Some(ek);
+            }
+            other => panic!("unexpected epoch outcome: {other:?}"),
+        }
     }
+    let epoch_key = latest_key.unwrap();
 
     // Store Blob A (referenced) and Blob B (orphan).
     let (ct_a, fk_a, fn_a) =
@@ -256,7 +265,6 @@ fn orphan_blob_gc_and_message_delete_cleanup_on_disk() {
         )
         .unwrap();
 
-    // Channel/sender binding verification succeeds for matching channel & sender and rejects mismatch.
     assert_eq!(
         decrypt_attachment_bytes(&ct_a, &fk_a, &fn_a, 2, alice_prof.id).unwrap(),
         b"referenced payload"
@@ -282,12 +290,31 @@ fn orphan_blob_gc_and_message_delete_cleanup_on_disk() {
         reply_to: None,
         attachment: None,
     };
-    let env = seal_chat_payload(&epoch_key, alice_prof.id, 1, &plain).unwrap();
+    let env = seal_chat_payload(&epoch_key, alice_prof.id, 0xABCD, 1, &plain).unwrap();
 
     let (_, msg) = storage
         .messages()
         .add_encrypted_message(2, &alice_prof, env, vec![hash_a])
         .unwrap();
+
+    // Snapshot pagination: channel 2 has 20 epochs in DB, but snapshot carries only active/referenced <= 8.
+    let snap = storage
+        .build_snapshot_for_user(alice_prof.id, vec![alice_prof.clone()])
+        .unwrap();
+    let ch2_snap_epochs: Vec<_> = snap
+        .channel_epochs
+        .iter()
+        .filter(|e| e.proposal.channel_id == 2)
+        .collect();
+    assert!(
+        ch2_snap_epochs.len() <= 8,
+        "snapshot must paginate channel epochs (got {})",
+        ch2_snap_epochs.len()
+    );
+    assert!(
+        postcard::to_allocvec(&snap).unwrap().len() < MAX_SERVER_FRAME_LEN,
+        "snapshot must fit comfortably inside MAX_SERVER_FRAME_LEN"
+    );
 
     // Run orphan GC with 0ms max age -> Blob B removed, Blob A preserved!
     let removed = storage.blobs().gc_orphan_blobs(0).unwrap();
@@ -295,7 +322,6 @@ fn orphan_blob_gc_and_message_delete_cleanup_on_disk() {
     assert!(storage.blobs().load_blob(&hash_a).is_ok());
     assert!(storage.blobs().load_blob(&hash_b).is_err());
 
-    // Verify disk file for Blob A exists, then delete message and unreferenced blob.
     let hex_a: String = hash_a.iter().map(|b| format!("{b:02x}")).collect();
     let disk_a = dir.0.join("attachments").join(format!("{hex_a}.bin"));
     assert!(disk_a.exists());
@@ -315,6 +341,15 @@ fn orphan_blob_gc_and_message_delete_cleanup_on_disk() {
     );
     assert!(storage.blobs().load_blob(&hash_a).is_err());
 
+    // Cascade channel delete removes channel epochs & messages.
+    let _ = storage.topology().delete_channel(2).unwrap();
+    assert!(
+        storage
+            .epochs()
+            .load_channel_epochs(2, 0)
+            .unwrap()
+            .is_empty()
+    );
+
     let _check_types: Option<(EncryptedChatMessage, SignedGroupEpoch)> = None;
-    let _ = group_proposal_hash;
 }

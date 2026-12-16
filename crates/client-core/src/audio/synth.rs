@@ -8,6 +8,7 @@ pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
         SoundEffect::Kwek => {
             let len = (0.36 * sr) as usize;
             let mut out = Vec::with_capacity(len);
+            let mut phase = 0.0f32;
             for i in 0..len {
                 let t = i as f32 / sr;
                 let burst1 = envelope(t, 0.0, 0.02, 0.07, 0.04);
@@ -18,9 +19,9 @@ pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
                 } else {
                     360.0 - 110.0 * ((t - 0.15) / 0.21)
                 };
-                let fundamental = (2.0 * PI * f * t).sin();
-                let nasal = 0.6 * (2.0 * PI * (f * 2.5) * t).sin()
-                    + 0.35 * (2.0 * PI * (f * 3.8) * t).sin();
+                phase += 2.0 * PI * f / sr;
+                let fundamental = phase.sin();
+                let nasal = 0.6 * (phase * 2.5).sin() + 0.35 * (phase * 3.8).sin();
                 out.push(((fundamental + nasal) * 0.22 * env).clamp(-0.8, 0.8));
             }
             out
@@ -33,6 +34,7 @@ pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
                 (246.94, 0.45),
             ];
             let mut out = Vec::new();
+            let mut phase = 0.0f32;
             for (idx, (freq, dur)) in notes.iter().enumerate() {
                 let n = (*dur * sr) as usize;
                 for i in 0..n {
@@ -42,8 +44,9 @@ pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
                     } else {
                         1.0
                     };
+                    phase = (phase + (freq * vibrato) / sr).fract();
                     let env = envelope(t, 0.0, 0.015, dur - 0.05, 0.035);
-                    let saw = ((freq * vibrato * t).fract() * 2.0) - 1.0;
+                    let saw = (phase * 2.0) - 1.0;
                     out.push((saw * 0.22 * env).clamp(-0.8, 0.8));
                 }
             }

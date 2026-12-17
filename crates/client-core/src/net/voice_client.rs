@@ -123,6 +123,18 @@ impl SharedVoiceCrypto {
         self.active_epoch.store(0, Ordering::Relaxed);
     }
 
+    pub fn purge_cached_keys_except_active(&self) {
+        let ch = self.active_channel.load(Ordering::Relaxed);
+        let ep = self.active_epoch.load(Ordering::Relaxed);
+        if let Ok(mut guard) = self.keys.write() {
+            if ch != 0 && ep != 0 {
+                guard.retain(|&(k_ch, k_ep), _| k_ch == ch && k_ep == ep);
+            } else {
+                guard.clear();
+            }
+        }
+    }
+
     fn is_epoch_allowed_live(&self, channel_id: ChannelId, epoch: EpochId) -> bool {
         self.min_live_epoch
             .read()

@@ -2,11 +2,13 @@ use crate::storage::schema::{
     ATTACHMENTS_TABLE, BANNED_USERS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE,
     CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE,
     MESSAGES_TABLE, META_TABLE, MSG_BLOBS_TABLE, SCHEMA_VERSION_CURRENT, SESSIONS_TABLE,
-    USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, encode_row, now_unix_ms,
+    USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, encode_row, generate_invite_code,
+    now_unix_ms,
 };
 use cescord_proto::{
-    AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EpochId, GuildInfo,
-    MessageBody, MessageId, ReactionCount, ReactionKind, UserId,
+    AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EpochId,
+    GroupEpochProposal, GuildInfo, MessageBody, MessageId, PublicIdentityKeys, ReactionCount,
+    ReactionKind, SignedGroupEpoch, UserId, UserPublicBundle, WrappedMemberKey,
 };
 use redb::{Database, ReadableTable, ReadableTableMetadata, WriteTransaction};
 use serde::Deserialize;
@@ -88,7 +90,76 @@ struct LegacyV5Message {
     reactions: Vec<ReactionCount>,
 }
 
-/// Runs transactional `redb` schema setup and automatic `v2..=v6 -> v7` migrations, then seeds defaults.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct LegacyV7ChatPayload {
+    epoch: EpochId,
+    sender_instance_id: u64,
+    sender_seq: u64,
+    ciphertext: Vec<u8>,
+    ed25519_sig: Vec<u8>,
+    mldsa65_sig: Vec<u8>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+enum LegacyV7MessageBody {
+    E2ee(LegacyV7ChatPayload),
+    SystemNotice(String),
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct LegacyV7Message {
+    id: MessageId,
+    channel_id: ChannelId,
+    sender_id: UserId,
+    sender_name: String,
+    sender_color: [u8; 3],
+    timestamp_unix_ms: u64,
+    edited_at_ms: Option<u64>,
+    pinned: bool,
+    payload: LegacyV7MessageBody,
+    reactions: Vec<ReactionCount>,
+}
+
+#[derive(Deserialize)]
+struct LegacyV7UserBundle {
+    user_id: UserId,
+    key_version: u64,
+    keys: PublicIdentityKeys,
+}
+
+#[derive(Deserialize)]
+struct LegacyV7WrappedMemberKey {
+    recipient_id: UserId,
+    recipient_fp: [u8; 32],
+    sender_x25519_epk: [u8; 32],
+    mlkem768_ct: Vec<u8>,
+    wrapped_epoch_secret: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct LegacyV7GroupEpochProposal {
+    channel_id: ChannelId,
+    expected_prev_epoch: EpochId,
+    prev_epoch_hash: [u8; 32],
+    new_epoch: EpochId,
+    proposer_id: UserId,
+    proposer_fp: [u8; 32],
+    roster_hash: [u8; 32],
+    envelopes: Vec<LegacyV7WrappedMemberKey>,
+    ed25519_sig: Vec<u8>,
+    mldsa65_sig: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct LegacyV7SignedGroupEpoch {
+    proposal: LegacyV7GroupEpochProposal,
+    confirmed_at_ms: u64,
+}
+
+/// Runs transactional `redb` schema setup and automatic `v2..=v7 -> v8` migrations, then seeds defaults.
 pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(), String> {
     let write_txn = db.begin_write().map_err(|e| e.to_string())?;
     let mut needs_seed = false;
@@ -169,6 +240,9 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
                     .map_err(|e| e.to_string())?;
                 meta.insert("next_message_id", 3u64.to_le_bytes().as_slice())
                     .map_err(|e| e.to_string())?;
+                let code = generate_invite_code()?;
+                meta.insert("invite_code", code.as_bytes())
+                    .map_err(|e| e.to_string())?;
                 meta.insert(
                     "schema_version",
                     SCHEMA_VERSION_CURRENT.to_le_bytes().as_slice(),
@@ -176,13 +250,23 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
                 .map_err(|e| e.to_string())?;
                 needs_seed = true;
             }
-            None | Some(2) | Some(3) | Some(4) | Some(5) | Some(6) => {
+            None | Some(2) | Some(3) | Some(4) | Some(5) | Some(6) | Some(7) => {
                 let from_ver = stored_version.unwrap_or(2);
                 drop(meta);
-                migrate_to_v7(&write_txn, from_ver)?;
+                migrate_to_v8(&write_txn, from_ver)?;
                 let mut meta2 = write_txn
                     .open_table(META_TABLE)
                     .map_err(|e| e.to_string())?;
+                if meta2
+                    .get("invite_code")
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    let code = generate_invite_code()?;
+                    meta2
+                        .insert("invite_code", code.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
                 meta2
                     .insert(
                         "schema_version",
@@ -190,7 +274,17 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
                     )
                     .map_err(|e| e.to_string())?;
             }
-            Some(v) if v == SCHEMA_VERSION_CURRENT => {}
+            Some(v) if v == SCHEMA_VERSION_CURRENT => {
+                if meta
+                    .get("invite_code")
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    let code = generate_invite_code()?;
+                    meta.insert("invite_code", code.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             Some(v) => {
                 return Err(format!(
                     "Versi skema database server (v{v}) lebih baru daripada biner ini (v{SCHEMA_VERSION_CURRENT})."
@@ -230,9 +324,10 @@ where
     Ok(())
 }
 
-fn migrate_to_v7(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), String> {
-    // Preserve accounts, roles, bans, sessions, guilds, channels, and SystemNotice rows across v2..=v6 -> v7.
-    // Preserve hash-chained group epochs when upgrading from v6; reset pre-v6 epochs & all legacy E2EE ciphertexts.
+fn migrate_to_v8(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), String> {
+    // Preserve accounts, roles, bans, sessions, guilds, channels, and SystemNotice rows across v2..=v7 -> v8.
+    // Upgrade v6/v7 `UserPublicBundle` and hash-chained `SignedGroupEpoch` (tagged with recipient_prekey_id = 0)
+    // while clearing incompatible pre-v8 E2EE message formats cleanly.
     let mut msgs = write_txn
         .open_table(MESSAGES_TABLE)
         .map_err(|e| e.to_string())?;
@@ -298,10 +393,10 @@ fn migrate_to_v7(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
                     LegacyV5MessageBody::E2ee(_) => None,
                 })
         } else {
-            postcard::from_bytes::<EncryptedChatMessage>(&raw)
+            postcard::from_bytes::<LegacyV7Message>(&raw)
                 .ok()
                 .and_then(|m| match m.payload {
-                    MessageBody::SystemNotice(txt) => Some((
+                    LegacyV7MessageBody::SystemNotice(txt) => Some((
                         m.id,
                         m.channel_id,
                         m.sender_id,
@@ -313,7 +408,7 @@ fn migrate_to_v7(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
                         txt,
                         m.reactions,
                     )),
-                    MessageBody::E2ee(_) => None,
+                    LegacyV7MessageBody::E2ee(_) => None,
                 })
         };
 
@@ -351,6 +446,31 @@ fn migrate_to_v7(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
     }
     drop(msgs);
 
+    // Upgrade legacy USER_BUNDLES_TABLE rows (which omitted Option<SignedPrekeyBundle>) into v8 layout.
+    if from_ver <= 7 {
+        let mut bundles = write_txn
+            .open_table(USER_BUNDLES_TABLE)
+            .map_err(|e| e.to_string())?;
+        let brows: Vec<(u64, Vec<u8>)> = bundles
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok().map(|(k, v)| (k.value(), v.value().to_vec())))
+            .collect();
+        for (uid, raw) in brows {
+            if let Ok(old) = postcard::from_bytes::<LegacyV7UserBundle>(&raw) {
+                let upgraded = UserPublicBundle {
+                    user_id: old.user_id,
+                    key_version: old.key_version,
+                    keys: old.keys,
+                    signed_prekey: None,
+                };
+                bundles
+                    .insert(uid, encode_row(&upgraded)?.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
     if from_ver <= 5 {
         clear_table(write_txn, CHANNEL_EPOCHS_TABLE)?;
         let mut active_tbl = write_txn
@@ -363,6 +483,49 @@ fn migrate_to_v7(write_txn: &WriteTransaction, from_ver: u32) -> Result<(), Stri
             .collect();
         for k in a_keys {
             active_tbl.remove(k).map_err(|e| e.to_string())?;
+        }
+    } else if from_ver <= 7 {
+        let mut epochs_tbl = write_txn
+            .open_table(CHANNEL_EPOCHS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let erows: Vec<((u64, u64), Vec<u8>)> = epochs_tbl
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok().map(|(k, v)| (k.value(), v.value().to_vec())))
+            .collect();
+        for (k, raw) in erows {
+            if let Ok(old) = postcard::from_bytes::<LegacyV7SignedGroupEpoch>(&raw) {
+                let upgraded = SignedGroupEpoch {
+                    confirmed_at_ms: old.confirmed_at_ms,
+                    proposal: GroupEpochProposal {
+                        channel_id: old.proposal.channel_id,
+                        expected_prev_epoch: old.proposal.expected_prev_epoch,
+                        prev_epoch_hash: old.proposal.prev_epoch_hash,
+                        new_epoch: old.proposal.new_epoch,
+                        proposer_id: old.proposal.proposer_id,
+                        proposer_fp: old.proposal.proposer_fp,
+                        roster_hash: old.proposal.roster_hash,
+                        envelopes: old
+                            .proposal
+                            .envelopes
+                            .into_iter()
+                            .map(|e| WrappedMemberKey {
+                                recipient_id: e.recipient_id,
+                                recipient_fp: e.recipient_fp,
+                                recipient_prekey_id: 0,
+                                sender_x25519_epk: e.sender_x25519_epk,
+                                mlkem768_ct: e.mlkem768_ct,
+                                wrapped_epoch_secret: e.wrapped_epoch_secret,
+                            })
+                            .collect(),
+                        ed25519_sig: old.proposal.ed25519_sig,
+                        mldsa65_sig: old.proposal.mldsa65_sig,
+                    },
+                };
+                epochs_tbl
+                    .insert(k, encode_row(&upgraded)?.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     clear_table(write_txn, MSG_BLOBS_TABLE)?;
@@ -474,7 +637,7 @@ fn seed_default_workspace(write_txn: &WriteTransaction) -> Result<(), String> {
         edited_at_ms: None,
         pinned: true,
         payload: MessageBody::SystemNotice(
-            "**Selamat datang di CesCord (True E2EE v7)!** Setiap pesan, ringkasan balasan, file terikat channel, dan suara dienkripsi **end-to-end** sekaligus ditandatangani per pengirim dengan pemisahan konteks New/Edit di atas `ChannelEpochKey` berantai hash anti-equivocation (`X25519 + ML-KEM-768` & `Ed25519 + ML-DSA-65`)."
+            "**Selamat datang di CesCord (True E2EE v8)!** Setiap pesan, ringkasan balasan, file terikat channel, dan suara dienkripsi **end-to-end** sekaligus ditandatangani per pengirim dengan pemisahan konteks New/Edit/Revisi, SignedPrekey rotasi (`X25519 + ML-KEM-768`), & symmetric sender ratchet di atas `ChannelEpochKey` berantai hash (`Ed25519 + ML-DSA-65`)."
                 .into(),
         ),
         reactions: vec![ReactionCount {
@@ -528,8 +691,8 @@ mod tests {
     use redb::ReadableDatabase;
 
     #[test]
-    fn migrates_legacy_v2_and_v4_redb_atomically_to_v7() {
-        let dir = std::env::temp_dir().join(format!("cescord_mig_v7_{}", now_unix_ms()));
+    fn migrates_legacy_v2_and_v4_redb_atomically_to_v8() {
+        let dir = std::env::temp_dir().join(format!("cescord_mig_v8_{}", now_unix_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test_v2.redb");

@@ -209,12 +209,37 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
+
+    // Wait for Owner Alice to finish registration & request the server invite code.
+    let alice_ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut requested_invite = false;
+    let invite_code = loop {
+        render_frames(&mut alice_app, &ctx, 1);
+        if let SessionMode::Connected(ref mut sa) = alice_app.controller_mut().session {
+            if !requested_invite {
+                sa.conn.send(ControlClientFrame::GetInviteCode);
+                requested_invite = true;
+            }
+            if let Some(ref code) = sa.invite_code {
+                break code.clone();
+            }
+        }
+        if Instant::now() >= alice_ready_deadline {
+            panic!(
+                "alice failed to connect or fetch invite code: {:?}",
+                alice_app.controller().banner_message
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
     bob.server_addr_input = srv_addr;
     bob.begin_connect(
         AuthRequest::Register {
             username: "bob".into(),
             display_name: "Bob Bebek".into(),
             password: "bob_aman_123".into(),
+            invite_code,
             duck_color: [100, 180, 250],
         },
         false,

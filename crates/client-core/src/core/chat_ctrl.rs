@@ -3,12 +3,16 @@ use crate::core::history_ctrl::ingest_history_batch;
 use crate::core::state::{
     ActiveSession, BgOpResult, DecryptedChatMessage, PendingEditRetry, QueuedE2eeWrite, ViewMode,
 };
-use cescord_crypto::e2ee_text::{ChatOpContext, open_chat_payload_stateless, seal_chat_payload};
+use crate::unix_now_ms;
+use cescord_crypto::e2ee_text::{
+    ChatOpContext, open_chat_payload_ratcheted_live, seal_chat_payload_with_key,
+};
 use cescord_proto::{
     ChannelId, ControlClientFrame, EncryptedAttachmentRef, EncryptedChatMessage,
     EncryptedChatPayload, MAX_REPLY_PREVIEW_LEN, MessageBody, MessageId, PlainChatContent,
     PublicIdentityKeys, ReactionCount, UserId,
 };
+use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const MAX_CHANNEL_MESSAGES: usize = 600;
@@ -161,9 +165,21 @@ fn encrypt_and_send_now(
         sess.pending_outgoing.entry(ch_id).or_default().push(item);
         return Ok(());
     }
-    let seq = sess.keyring.next_text_seq(ch_id, epoch_key.epoch)?;
-    let inst_id = sess.keyring.sender_instance_id();
     let my_id = sess.me.id;
+    let Ok((seq, msg_key)) = sess
+        .keyring
+        .next_text_message_key(ch_id, epoch_key.epoch, my_id)
+    else {
+        // Symmetric ratchet hit MAX_RATCHET_STEPS_PER_EPOCH: queue item and force epoch rotation.
+        sess.pending_outgoing.entry(ch_id).or_default().push(item);
+        let _ = ensure_channel_epoch(sess, ch_id, true);
+        return Ok(());
+    };
+    let proactive_rotate = sess
+        .keyring
+        .needs_proactive_text_rotation(ch_id, epoch_key.epoch);
+    let inst_id = sess.keyring.sender_instance_id();
+    let signed_at_ms = unix_now_ms().max(1);
     match item {
         QueuedE2eeWrite::New { content } => {
             let blob_hashes = content
@@ -171,40 +187,67 @@ fn encrypt_and_send_now(
                 .as_ref()
                 .map(|att| vec![att.meta.hash])
                 .unwrap_or_default();
-            let envelope = seal_chat_payload(
-                &epoch_key,
+            let envelope = seal_chat_payload_with_key(
+                ch_id,
+                epoch_key.epoch,
+                &msg_key,
                 &sess.user_identity,
                 my_id,
                 inst_id,
                 seq,
+                signed_at_ms,
                 ChatOpContext::New,
                 &content,
             )?;
-            sess.conn.send(ControlClientFrame::SendMessage {
-                channel_id: ch_id,
-                envelope,
-                blob_hashes,
-            });
+            sess.conn
+                .try_send_checked(ControlClientFrame::SendMessage {
+                    channel_id: ch_id,
+                    envelope,
+                    blob_hashes,
+                })?;
         }
         QueuedE2eeWrite::Edit {
             message_id,
             content,
         } => {
-            let envelope = seal_chat_payload(
-                &epoch_key,
+            let cur_rev = sess
+                .messages
+                .get(&ch_id)
+                .and_then(|list| list.iter().find(|m| m.id == message_id))
+                .map(|m| m.edit_revision)
+                .unwrap_or(0)
+                .max(
+                    sess.edit_revisions
+                        .get(&(ch_id, message_id))
+                        .map(|r| r.0)
+                        .unwrap_or(0),
+                );
+            let edit_revision = cur_rev.saturating_add(1).max(1);
+            let envelope = seal_chat_payload_with_key(
+                ch_id,
+                epoch_key.epoch,
+                &msg_key,
                 &sess.user_identity,
                 my_id,
                 inst_id,
                 seq,
-                ChatOpContext::Edit { message_id },
+                signed_at_ms,
+                ChatOpContext::Edit {
+                    message_id,
+                    edit_revision,
+                },
                 &content,
             )?;
-            sess.conn.send(ControlClientFrame::EditMessage {
-                channel_id: ch_id,
-                message_id,
-                envelope,
-            });
+            sess.conn
+                .try_send_checked(ControlClientFrame::EditMessage {
+                    channel_id: ch_id,
+                    message_id,
+                    envelope,
+                })?;
         }
+    }
+    if proactive_rotate {
+        let _ = ensure_channel_epoch(sess, ch_id, true);
     }
     Ok(())
 }
@@ -243,10 +286,13 @@ pub(crate) fn merge_message_slot(
     existing: &mut DecryptedChatMessage,
     incoming: DecryptedChatMessage,
 ) {
-    let superseded_by_newer_edit = match (existing.edited_at_ms, incoming.edited_at_ms) {
-        (Some(prev), Some(inc)) => inc < prev,
-        (Some(_), None) => existing.locked_notice.is_none(),
-        _ => false,
+    let superseded_by_newer_edit = match (existing.edit_revision, incoming.edit_revision) {
+        (prev_r, inc_r) if inc_r != prev_r => inc_r < prev_r,
+        _ => match (existing.edited_at_ms, incoming.edited_at_ms) {
+            (Some(prev), Some(inc)) => inc < prev,
+            (Some(_), None) => existing.locked_notice.is_none(),
+            _ => false,
+        },
     };
     if superseded_by_newer_edit {
         return;
@@ -303,15 +349,49 @@ pub fn decrypt_edit_into_message(
     edited_at_ms: u64,
     envelope: EncryptedChatPayload,
 ) {
-    let Some((sender_id, prev_edited_at_ms)) = sess.messages.get(&channel_id).and_then(|list| {
-        list.iter()
-            .find(|m| m.id == message_id)
-            .map(|m| (m.sender_id, m.edited_at_ms))
-    }) else {
+    let Some((sender_id, prev_edited_at_ms, prev_edit_rev, prev_locked)) =
+        sess.messages.get(&channel_id).and_then(|list| {
+            list.iter().find(|m| m.id == message_id).map(|m| {
+                (
+                    m.sender_id,
+                    m.edited_at_ms,
+                    m.edit_revision,
+                    m.locked_notice.is_some(),
+                )
+            })
+        })
+    else {
         queue_edit_retry(sess, channel_id, message_id, edited_at_ms, envelope);
         return;
     };
-    if prev_edited_at_ms.is_some_and(|prev| edited_at_ms < prev) {
+    let incoming_rev = envelope.edit_revision;
+    if prev_edit_rev == 0 && (incoming_rev == 0 || envelope.signed_at_unix_ms == 0) {
+        if let Some(list) = sess.messages.get_mut(&channel_id)
+            && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+        {
+            msg.locked_notice =
+                Some("DITOLAK: Edit membawa revisi atau timestamp tidak valid.".into());
+        }
+        return;
+    }
+    let ledger_entry = sess.edit_revisions.get(&(channel_id, message_id)).copied();
+    if prev_edited_at_ms.is_some_and(|prev| edited_at_ms < prev)
+        || (incoming_rev < prev_edit_rev)
+        || (incoming_rev == prev_edit_rev && !prev_locked)
+        || ledger_entry.is_some_and(|(rec_rev, rec_ts)| {
+            incoming_rev < rec_rev
+                || (incoming_rev == rec_rev && envelope.signed_at_unix_ms != rec_ts)
+        })
+    {
+        return;
+    }
+    if incoming_rev == 0 || envelope.signed_at_unix_ms == 0 {
+        if let Some(list) = sess.messages.get_mut(&channel_id)
+            && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+        {
+            msg.locked_notice =
+                Some("DITOLAK: Edit membawa revisi atau timestamp tidak valid.".into());
+        }
         return;
     }
 
@@ -328,38 +408,37 @@ pub fn decrypt_edit_into_message(
         return;
     }
 
-    let op_ctx = ChatOpContext::Edit { message_id };
-    let decrypted = if let Some(key) = sess.keyring.get_key(channel_id, envelope.epoch).cloned() {
-        if let Some(sender_keys) = verified_sender_keys(sess, sender_id) {
-            if !sess.keyring.check_text_replay(
+    let op_ctx = ChatOpContext::Edit {
+        message_id,
+        edit_revision: incoming_rev,
+    };
+    let sender_keys_opt = verified_sender_keys(sess, sender_id);
+    let decrypted = if let Some(sender_keys) = sender_keys_opt {
+        if sess.keyring.get_key(channel_id, envelope.epoch).is_some() {
+            match sess.keyring.live_text_chain_mut(
                 channel_id,
                 envelope.epoch,
                 sender_id,
                 envelope.sender_instance_id,
-                envelope.sender_seq,
             ) {
-                Err("DITOLAK: Replay/duplikat sequence edit pesan E2EE.".to_string())
-            } else {
-                match open_chat_payload_stateless(&key, &sender_keys, sender_id, op_ctx, &envelope)
-                {
-                    Ok(plain) => {
-                        sess.keyring.commit_text_replay(
-                            channel_id,
-                            envelope.epoch,
-                            sender_id,
-                            envelope.sender_instance_id,
-                            envelope.sender_seq,
-                        );
-                        Ok(Some(plain))
-                    }
+                Ok((ep_key, rx_chain)) => match open_chat_payload_ratcheted_live(
+                    ep_key,
+                    &sender_keys,
+                    sender_id,
+                    op_ctx,
+                    &envelope,
+                    rx_chain,
+                ) {
+                    Ok(plain) => Ok(Some(plain)),
                     Err(e) => Err(e),
-                }
+                },
+                Err(e) => Err(e),
             }
-        } else if sess.peer_trust.has_conflict(sender_id) {
-            Err("DITOLAK: Konflik kunci identitas TOFU pengirim edit.".to_string())
         } else {
             Ok(None)
         }
+    } else if sess.peer_trust.has_conflict(sender_id) {
+        Err("DITOLAK: Konflik kunci identitas TOFU pengirim edit.".to_string())
     } else {
         Ok(None)
     };
@@ -370,22 +449,37 @@ pub fn decrypt_edit_into_message(
             if let Some(ref att) = valid_att {
                 sess.attachment_keys.insert(att.meta.hash, att.clone());
             }
+            let auth_ts = envelope.signed_at_unix_ms;
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
-                && msg.edited_at_ms.is_none_or(|prev| edited_at_ms >= prev)
+                && (incoming_rev > msg.edit_revision
+                    || (incoming_rev == msg.edit_revision && msg.locked_notice.is_some()))
             {
-                msg.edited_at_ms = Some(edited_at_ms);
+                msg.edited_at_ms = Some(auth_ts);
+                msg.edit_revision = incoming_rev;
                 msg.body = plain.body;
                 msg.reply_preview = plain.reply_preview;
                 msg.attachment = valid_att;
                 msg.locked_notice = None;
+                sess.edit_revisions
+                    .insert((channel_id, message_id), (incoming_rev, auth_ts));
+                if let Some(ref st) = sess.trust_store {
+                    let store = Arc::clone(st);
+                    let scope = sess.server_scope.clone();
+                    sess.rt_handle.spawn_blocking(move || {
+                        let _ = store.record_edit_revisions_batch(
+                            &scope,
+                            &[(channel_id, message_id, incoming_rev, auth_ts)],
+                        );
+                    });
+                }
             }
         }
         Ok(None) => {
             queue_edit_retry(sess, channel_id, message_id, edited_at_ms, envelope);
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
-                && msg.edited_at_ms.is_none_or(|prev| edited_at_ms >= prev)
+                && incoming_rev >= msg.edit_revision
             {
                 msg.edited_at_ms = Some(edited_at_ms);
                 msg.locked_notice = Some("Menunggu kunci epoch untuk dekripsi editan.".into());
@@ -394,7 +488,7 @@ pub fn decrypt_edit_into_message(
         Err(e) => {
             if let Some(list) = sess.messages.get_mut(&channel_id)
                 && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
-                && msg.edited_at_ms.is_none_or(|prev| edited_at_ms >= prev)
+                && incoming_rev >= msg.edit_revision
             {
                 msg.edited_at_ms = Some(edited_at_ms);
                 msg.locked_notice = Some(e);
@@ -413,6 +507,7 @@ pub(crate) fn validated_attachment(
 
 pub(crate) fn build_decrypted_msg(
     raw: &EncryptedChatMessage,
+    edit_revision: u32,
     body: String,
     reply_to: Option<MessageId>,
     reply_preview: Option<String>,
@@ -427,6 +522,7 @@ pub(crate) fn build_decrypted_msg(
         sender_color: raw.sender_color,
         timestamp_unix_ms: raw.timestamp_unix_ms,
         edited_at_ms: raw.edited_at_ms,
+        edit_revision,
         pinned: raw.pinned,
         body,
         reply_to,
@@ -451,17 +547,33 @@ pub(crate) fn decrypt_live_msg(
                     Some("DITOLAK: Pesan user tanpa enkripsi E2EE!".into()),
                 )
             };
-            Ok(build_decrypted_msg(raw, body, None, None, None, locked))
+            Ok(build_decrypted_msg(raw, 0, body, None, None, None, locked))
         }
         MessageBody::E2ee(env) => {
-            if raw.edited_at_ms.is_some() {
+            if raw.edited_at_ms.is_some() || env.edit_revision != 0 {
                 return Ok(build_decrypted_msg(
                     raw,
+                    0,
                     String::new(),
                     None,
                     None,
                     None,
                     Some("DITOLAK: Pesan baru membawa penanda edit tidak sah.".into()),
+                ));
+            }
+            if let Some(&(ledger_rev, _)) = sess.edit_revisions.get(&(raw.channel_id, raw.id))
+                && ledger_rev > 0
+            {
+                return Ok(build_decrypted_msg(
+                    raw,
+                    0,
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                    Some(format!(
+                        "DITOLAK: Server mencoba rollback pesan dari revisi edit #{ledger_rev}."
+                    )),
                 ));
             }
             if !sess
@@ -470,6 +582,7 @@ pub(crate) fn decrypt_live_msg(
             {
                 return Ok(build_decrypted_msg(
                     raw,
+                    0,
                     String::new(),
                     None,
                     None,
@@ -480,13 +593,14 @@ pub(crate) fn decrypt_live_msg(
                     )),
                 ));
             }
-            let Some(key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() else {
+            if sess.keyring.get_key(raw.channel_id, env.epoch).is_none() {
                 return Err(Box::new(raw.clone()));
-            };
+            }
             let Some(sender_keys) = verified_sender_keys(sess, raw.sender_id) else {
                 if sess.peer_trust.has_conflict(raw.sender_id) {
                     return Ok(build_decrypted_msg(
                         raw,
+                        0,
                         String::new(),
                         None,
                         None,
@@ -496,29 +610,25 @@ pub(crate) fn decrypt_live_msg(
                 }
                 return Err(Box::new(raw.clone()));
             };
-            if !sess.keyring.check_text_replay(
-                raw.channel_id,
-                env.epoch,
-                raw.sender_id,
-                env.sender_instance_id,
-                env.sender_seq,
-            ) {
-                return Ok(build_decrypted_msg(
-                    raw,
-                    String::new(),
-                    None,
-                    None,
-                    None,
-                    Some("DITOLAK: Replay / sequence pesan duplikat.".into()),
-                ));
-            }
-            match open_chat_payload_stateless(
-                &key,
-                &sender_keys,
-                raw.sender_id,
-                ChatOpContext::New,
-                env,
-            ) {
+            let res = {
+                match sess.keyring.live_text_chain_mut(
+                    raw.channel_id,
+                    env.epoch,
+                    raw.sender_id,
+                    env.sender_instance_id,
+                ) {
+                    Ok((ep_key, rx_chain)) => open_chat_payload_ratcheted_live(
+                        ep_key,
+                        &sender_keys,
+                        raw.sender_id,
+                        ChatOpContext::New,
+                        env,
+                        rx_chain,
+                    ),
+                    Err(e) => Err(e),
+                }
+            };
+            match res {
                 Ok(plain) => {
                     if let Err(err) = sess.verify_and_record_history_seq(
                         raw.channel_id,
@@ -530,6 +640,7 @@ pub(crate) fn decrypt_live_msg(
                     ) {
                         return Ok(build_decrypted_msg(
                             raw,
+                            0,
                             String::new(),
                             None,
                             None,
@@ -537,13 +648,6 @@ pub(crate) fn decrypt_live_msg(
                             Some(err),
                         ));
                     }
-                    sess.keyring.commit_text_replay(
-                        raw.channel_id,
-                        env.epoch,
-                        raw.sender_id,
-                        env.sender_instance_id,
-                        env.sender_seq,
-                    );
                     let valid_att =
                         validated_attachment(plain.attachment, raw.channel_id, raw.sender_id);
                     if let Some(ref att) = valid_att {
@@ -551,6 +655,7 @@ pub(crate) fn decrypt_live_msg(
                     }
                     Ok(build_decrypted_msg(
                         raw,
+                        0,
                         plain.body,
                         plain.reply_to,
                         plain.reply_preview,
@@ -560,6 +665,7 @@ pub(crate) fn decrypt_live_msg(
                 }
                 Err(e) => Ok(build_decrypted_msg(
                     raw,
+                    0,
                     String::new(),
                     None,
                     None,

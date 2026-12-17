@@ -12,6 +12,7 @@ pub struct ServerLimits {
     pub preauth_timeout_secs: u64,
     pub idle_timeout_secs: u64,
     pub max_handshake_concurrent: usize,
+    pub max_global_upload_inflight_bytes: usize,
 }
 
 impl Default for ServerLimits {
@@ -26,6 +27,7 @@ impl Default for ServerLimits {
             preauth_timeout_secs: 8,
             idle_timeout_secs: 90,
             max_handshake_concurrent: 16,
+            max_global_upload_inflight_bytes: 128 * 1024 * 1024,
         };
         limits.apply_env_overrides();
         limits
@@ -61,6 +63,9 @@ impl ServerLimits {
         if let Some(v) = read_env_parsed::<usize>("CESCORD_MAX_HANDSHAKES") {
             self.max_handshake_concurrent = v.max(1);
         }
+        if let Some(v) = read_env_parsed::<usize>("CESCORD_MAX_GLOBAL_UPLOAD_BYTES") {
+            self.max_global_upload_inflight_bytes = v.max(8 * 1024 * 1024);
+        }
     }
 }
 
@@ -75,6 +80,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub server_name: String,
     pub limits: ServerLimits,
+    pub initial_invite_code: Option<String>,
+    pub allow_open_registration: bool,
+    pub dpapi_local_machine: bool,
 }
 
 impl ServerConfig {
@@ -90,6 +98,9 @@ impl ServerConfig {
             data_dir,
             server_name,
             limits: ServerLimits::default(),
+            initial_invite_code: None,
+            allow_open_registration: false,
+            dpapi_local_machine: false,
         }
     }
 }

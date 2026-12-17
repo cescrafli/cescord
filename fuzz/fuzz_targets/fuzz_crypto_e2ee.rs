@@ -1,11 +1,13 @@
 #![cfg_attr(not(windows), no_main)]
 
 use cescord_crypto::e2ee_text::{
-    ChatOpContext, decrypt_attachment_bytes, open_chat_payload_live, open_chat_payload_stateless,
+    ChatOpContext, decrypt_attachment_bytes, open_chat_payload_ratcheted_live,
+    open_chat_payload_stateless,
 };
 use cescord_crypto::e2ee_voice::open_voice_e2ee;
 use cescord_crypto::group_keys::{
-    ReplayWindow, open_epoch_proposal, verify_epoch_proposal_signature,
+    ReceiverChainState, ReplayWindow, unwrap_verified_epoch_proposal,
+    verify_epoch_proposal_signature,
 };
 use cescord_fuzz::{fuzz_epoch_fixture, fuzz_target};
 use cescord_proto::codec::decode_bounded;
@@ -15,11 +17,13 @@ use cescord_proto::{
 };
 
 fuzz_target!(|data: &[u8]| {
-    let (id, pk, epoch_key, _) = fuzz_epoch_fixture();
+    let (id, pk, spk_sec, epoch_key, _) = fuzz_epoch_fixture();
+    let fp = id.fingerprint();
 
-    if let Ok(proposal) = decode_bounded::<GroupEpochProposal>(data, MAX_SERVER_FRAME_LEN) {
-        let _ = verify_epoch_proposal_signature(&proposal, pk);
-        let _ = open_epoch_proposal(id, 1, &proposal, pk);
+    if let Ok(proposal) = decode_bounded::<GroupEpochProposal>(data, MAX_SERVER_FRAME_LEN)
+        && let Ok(verified) = verify_epoch_proposal_signature(&proposal, pk, false)
+    {
+        let _ = unwrap_verified_epoch_proposal(verified, 1, &fp, &[spk_sec], None);
     }
 
     if let Ok(payload) = decode_bounded::<EncryptedChatPayload>(data, MAX_SERVER_FRAME_LEN) {
@@ -28,11 +32,22 @@ fuzz_target!(|data: &[u8]| {
             epoch_key,
             pk,
             1,
-            ChatOpContext::Edit { message_id: 10 },
+            ChatOpContext::Edit {
+                message_id: 10,
+                edit_revision: payload.edit_revision.max(1),
+            },
             &payload,
         );
-        let mut replay = ReplayWindow::default();
-        let _ = open_chat_payload_live(epoch_key, pk, 1, ChatOpContext::New, &payload, &mut replay);
+        let init_ck = epoch_key.init_text_chain_key(1, payload.sender_instance_id);
+        let mut chain = ReceiverChainState::new(init_ck);
+        let _ = open_chat_payload_ratcheted_live(
+            epoch_key,
+            pk,
+            1,
+            ChatOpContext::New,
+            &payload,
+            &mut chain,
+        );
     }
 
     if let Ok(voice_pkt) = decode_bounded::<VoiceE2eePacket>(data, MAX_UDP_PACKET_LEN) {

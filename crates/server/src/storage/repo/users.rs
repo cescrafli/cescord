@@ -1,17 +1,19 @@
 use crate::storage::schema::{
-    BANNED_USERS_TABLE, SESSIONS_TABLE, StoredBanRecord, StoredSession, StoredUser,
-    USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, alloc_id, encode_row, now_unix_ms,
+    BANNED_USERS_TABLE, META_TABLE, SESSIONS_TABLE, StoredBanRecord, StoredSession, StoredUser,
+    USER_BUNDLES_TABLE, USERNAMES_TABLE, USERS_TABLE, alloc_id, encode_row, generate_invite_code,
+    now_unix_ms,
 };
 use cescord_crypto::auth::{
     hash_password, random_bytes, token_digest, verify_auth_proof, verify_password,
 };
-use cescord_crypto::identity::validate_public_identity_keys;
+use cescord_crypto::identity::{validate_public_identity_keys, verify_signed_prekey};
 use cescord_proto::{
-    AuthProof, MAX_DISPLAY_NAME_LEN, MAX_PASSWORD_LEN, MAX_REASON_LEN, MAX_STATUS_LINE_LEN,
-    MAX_USERNAME_LEN, PresenceStatus, PublicIdentityKeys, Role, UserId, UserProfile,
+    AuthProof, BannedUserInfo, MAX_DISPLAY_NAME_LEN, MAX_INVITE_CODE_LEN, MAX_MEMBERS_PER_EPOCH,
+    MAX_PASSWORD_LEN, MAX_REASON_LEN, MAX_STATUS_LINE_LEN, MAX_USERNAME_LEN, PresenceStatus,
+    PublicIdentityKeys, Role, SecretToken, SignedPrekeyBundle, UserId, UserProfile,
     UserPublicBundle,
 };
-use redb::{Database, ReadableDatabase, ReadableTable};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use std::sync::OnceLock;
 
 static DUMMY_ARGON2_PHC: OnceLock<String> = OnceLock::new();
@@ -27,6 +29,19 @@ pub struct UsersRepo<'a> {
     pub(crate) db: &'a Database,
 }
 
+fn invite_code_matches(provided: &str, stored_bytes: &[u8]) -> bool {
+    let trimmed_in = provided.trim();
+    if trimmed_in.is_empty() {
+        return false;
+    }
+    let Ok(stored_str) = std::str::from_utf8(stored_bytes) else {
+        return false;
+    };
+    let trimmed_stored = stored_str.trim();
+    !trimmed_stored.is_empty()
+        && blake3::hash(trimmed_in.as_bytes()) == blake3::hash(trimmed_stored.as_bytes())
+}
+
 impl<'a> UsersRepo<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn register_user(
@@ -34,11 +49,14 @@ impl<'a> UsersRepo<'a> {
         username: &str,
         display_name: &str,
         password: &str,
+        invite_code: &str,
+        allow_open_registration: bool,
         duck_color: [u8; 3],
         public_keys: &PublicIdentityKeys,
+        signed_prekey: &SignedPrekeyBundle,
         transcript_hash: &[u8; 32],
         auth_proof: &AuthProof,
-    ) -> Result<(UserProfile, [u8; 32], UserPublicBundle), String> {
+    ) -> Result<(UserProfile, SecretToken, UserPublicBundle), String> {
         let clean_user = username.trim();
         if clean_user.len() < 2
             || clean_user.len() > MAX_USERNAME_LEN
@@ -53,11 +71,54 @@ impl<'a> UsersRepo<'a> {
         if password.chars().count() < 6 || password.len() > MAX_PASSWORD_LEN {
             return Err(format!("Password harus 6-{MAX_PASSWORD_LEN} karakter."));
         }
-        validate_public_identity_keys(public_keys)?;
-        let context = format!("register:{}", clean_user.to_ascii_lowercase());
-        verify_auth_proof(public_keys, transcript_hash, &context, auth_proof)?;
+        if invite_code.len() > MAX_INVITE_CODE_LEN {
+            return Err("Panjang kode undangan melebihi batas.".into());
+        }
 
         let lower = clean_user.to_ascii_lowercase();
+        // Fast read-txn pre-checks BEFORE spending PQC / Argon2id CPU.
+        {
+            let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+            let users_tbl = read_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let banned_tbl = read_txn
+                .open_table(BANNED_USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let total_users = users_tbl.len().map_err(|e| e.to_string())?;
+            let banned_count = banned_tbl.len().map_err(|e| e.to_string())?;
+            if total_users.saturating_sub(banned_count) >= MAX_MEMBERS_PER_EPOCH as u64 {
+                return Err(format!(
+                    "Server telah mencapai kapasitas maksimal {MAX_MEMBERS_PER_EPOCH} anggota aktif."
+                ));
+            }
+            if total_users > 0 && !allow_open_registration {
+                let meta = read_txn.open_table(META_TABLE).map_err(|e| e.to_string())?;
+                let stored = meta
+                    .get("invite_code")
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Kode undangan server belum dikonfigurasi.".to_string())?;
+                if !invite_code_matches(invite_code, stored.value()) {
+                    return Err("Kode undangan server tidak valid atau kosong.".into());
+                }
+            }
+            let usernames = read_txn
+                .open_table(USERNAMES_TABLE)
+                .map_err(|e| e.to_string())?;
+            if usernames
+                .get(lower.as_str())
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("Username sudah dipakai pengguna lain.".into());
+            }
+        }
+
+        validate_public_identity_keys(public_keys)?;
+        verify_signed_prekey(public_keys, signed_prekey)?;
+        let context = format!("register:{lower}");
+        verify_auth_proof(public_keys, transcript_hash, &context, auth_proof)?;
+
         let trimmed_disp: String = display_name
             .trim()
             .chars()
@@ -70,12 +131,40 @@ impl<'a> UsersRepo<'a> {
             trimmed_disp
         };
         let password_phc = hash_password(password)?;
-        let token = random_bytes::<32>()?;
-        let t_digest = token_digest(&token);
+        let token = SecretToken::new(random_bytes::<32>()?);
+        let t_digest = token_digest(token.as_bytes());
         let expires = now_unix_ms().saturating_add(30 * 24 * 3600 * 1000);
 
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let user_id = {
+            let users_ro = write_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let banned_ro = write_txn
+                .open_table(BANNED_USERS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let total_users = users_ro.len().map_err(|e| e.to_string())?;
+            let banned_count = banned_ro.len().map_err(|e| e.to_string())?;
+            drop(users_ro);
+            drop(banned_ro);
+
+            if total_users.saturating_sub(banned_count) >= MAX_MEMBERS_PER_EPOCH as u64 {
+                return Err(format!(
+                    "Server telah mencapai kapasitas maksimal {MAX_MEMBERS_PER_EPOCH} anggota aktif."
+                ));
+            }
+            if total_users > 0 && !allow_open_registration {
+                let meta_ro = write_txn
+                    .open_table(META_TABLE)
+                    .map_err(|e| e.to_string())?;
+                let stored = meta_ro
+                    .get("invite_code")
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Kode undangan server belum dikonfigurasi.".to_string())?;
+                if !invite_code_matches(invite_code, stored.value()) {
+                    return Err("Kode undangan server tidak valid.".into());
+                }
+            }
             let usernames = write_txn
                 .open_table(USERNAMES_TABLE)
                 .map_err(|e| e.to_string())?;
@@ -107,6 +196,7 @@ impl<'a> UsersRepo<'a> {
             user_id,
             key_version: 1,
             keys: public_keys.clone(),
+            signed_prekey: Some(signed_prekey.clone()),
         };
 
         {
@@ -149,7 +239,7 @@ impl<'a> UsersRepo<'a> {
         password: &str,
         transcript_hash: &[u8; 32],
         auth_proof: &AuthProof,
-    ) -> Result<(UserProfile, [u8; 32]), String> {
+    ) -> Result<(UserProfile, SecretToken), String> {
         if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
             return Err("Username atau password salah.".into());
         }
@@ -210,14 +300,29 @@ impl<'a> UsersRepo<'a> {
         }
 
         let now = now_unix_ms();
-        let token = random_bytes::<32>()?;
-        let t_digest = token_digest(&token);
+        let token = SecretToken::new(random_bytes::<32>()?);
+        let t_digest = token_digest(token.as_bytes());
         let sess = StoredSession {
             user_id,
             expires_unix_ms: now.saturating_add(30 * 24 * 3600 * 1000),
         };
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
+            let mut sessions = write_txn
+                .open_table(SESSIONS_TABLE)
+                .map_err(|e| e.to_string())?;
+            sessions
+                .insert(&t_digest, encode_row(&sess)?.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok((stored.to_profile(true), token))
+    }
+
+    pub fn gc_expired_sessions(&self) -> Result<usize, String> {
+        let now = now_unix_ms();
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let removed_count = {
             let mut sessions = write_txn
                 .open_table(SESSIONS_TABLE)
                 .map_err(|e| e.to_string())?;
@@ -230,15 +335,14 @@ impl<'a> UsersRepo<'a> {
                     (s.expires_unix_ms < now).then_some(*k.value())
                 })
                 .collect();
+            let cnt = expired_keys.len();
             for ek in expired_keys {
                 let _ = sessions.remove(&ek);
             }
-            sessions
-                .insert(&t_digest, encode_row(&sess)?.as_slice())
-                .map_err(|e| e.to_string())?;
-        }
+            cnt
+        };
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok((stored.to_profile(true), token))
+        Ok(removed_count)
     }
 
     pub fn login_token_signed(
@@ -347,19 +451,143 @@ impl<'a> UsersRepo<'a> {
     pub fn unban_user(&self, target_user_id: UserId) -> Result<(), String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let existed = {
+            let users_ro = write_txn
+                .open_table(USERS_TABLE)
+                .map_err(|e| e.to_string())?;
             let mut banned = write_txn
                 .open_table(BANNED_USERS_TABLE)
                 .map_err(|e| e.to_string())?;
-            banned
-                .remove(target_user_id)
+            if banned
+                .get(target_user_id)
                 .map_err(|e| e.to_string())?
-                .is_some()
+                .is_none()
+            {
+                false
+            } else {
+                let total_users = users_ro.len().map_err(|e| e.to_string())?;
+                let banned_count = banned.len().map_err(|e| e.to_string())?;
+                if total_users.saturating_sub(banned_count) >= MAX_MEMBERS_PER_EPOCH as u64 {
+                    return Err(format!(
+                        "Tidak dapat membuka blokir karena anggota aktif sudah mencapai batas maksimal {MAX_MEMBERS_PER_EPOCH}."
+                    ));
+                }
+                banned
+                    .remove(target_user_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            }
         };
         if !existed {
             return Err("Pengguna tersebut tidak sedang dalam daftar blokir.".into());
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn list_banned_users(&self) -> Result<Vec<BannedUserInfo>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let banned = read_txn
+            .open_table(BANNED_USERS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let users = read_txn
+            .open_table(USERS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for entry in banned.iter().map_err(|e| e.to_string())? {
+            let (uid_g, val) = entry.map_err(|e| e.to_string())?;
+            let rec: StoredBanRecord =
+                postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
+            let (username, display_name) = if let Some(raw_u) =
+                users.get(uid_g.value()).map_err(|e| e.to_string())?
+                && let Ok(u) = postcard::from_bytes::<StoredUser>(raw_u.value())
+            {
+                (u.username, u.display_name)
+            } else {
+                (
+                    format!("user_{}", rec.user_id),
+                    format!("User #{}", rec.user_id),
+                )
+            };
+            out.push(BannedUserInfo {
+                user_id: rec.user_id,
+                username,
+                display_name,
+                reason: rec.reason,
+                banned_by: rec.banned_by,
+                banned_at_ms: rec.banned_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_invite_code(&self) -> Result<String, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let meta = read_txn.open_table(META_TABLE).map_err(|e| e.to_string())?;
+        let g = meta
+            .get("invite_code")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Kode undangan belum disetel.".to_string())?;
+        std::str::from_utf8(g.value())
+            .map(|s| s.to_string())
+            .map_err(|_| "Format kode undangan korup.".to_string())
+    }
+
+    pub fn set_invite_code(&self, code: &str) -> Result<(), String> {
+        let clean = code.trim();
+        if clean.is_empty() || clean.len() > MAX_INVITE_CODE_LEN {
+            return Err("Panjang invite code tidak valid (1..=64).".into());
+        }
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut meta = write_txn
+                .open_table(META_TABLE)
+                .map_err(|e| e.to_string())?;
+            meta.insert("invite_code", clean.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn rotate_invite_code(&self) -> Result<String, String> {
+        let new_code = generate_invite_code()?;
+        self.set_invite_code(&new_code)?;
+        Ok(new_code)
+    }
+
+    pub fn update_signed_prekey(
+        &self,
+        user_id: UserId,
+        spk: SignedPrekeyBundle,
+    ) -> Result<UserPublicBundle, String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let updated = {
+            let mut bundles = write_txn
+                .open_table(USER_BUNDLES_TABLE)
+                .map_err(|e| e.to_string())?;
+            let raw = bundles
+                .get(user_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Bundle identitas user tidak ditemukan.".to_string())?;
+            let mut bundle: UserPublicBundle =
+                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            drop(raw);
+
+            verify_signed_prekey(&bundle.keys, &spk)?;
+            if let Some(ref prev) = bundle.signed_prekey
+                && spk.prekey_id <= prev.prekey_id
+            {
+                return Err("SignedPrekey baru wajib memiliki prekey_id lebih tinggi.".into());
+            }
+            bundle.signed_prekey = Some(spk);
+            bundle.key_version = bundle.key_version.saturating_add(1);
+            bundles
+                .insert(user_id, encode_row(&bundle)?.as_slice())
+                .map_err(|e| e.to_string())?;
+            bundle
+        };
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
 
     pub fn is_banned(&self, user_id: UserId) -> Result<bool, String> {

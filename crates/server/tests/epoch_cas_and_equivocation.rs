@@ -1,7 +1,7 @@
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash};
-use cescord_crypto::identity::HybridUserIdentity;
-use cescord_proto::ChannelKind;
+use cescord_crypto::identity::{HybridUserIdentity, generate_signed_prekey};
+use cescord_proto::{ChannelKind, SignedPrekeyBundle};
 use cescord_server::storage::ServerStorage;
 use cescord_server::storage::repo::epochs::EpochCasOutcome;
 use std::fs;
@@ -35,7 +35,9 @@ fn reg_test_user(
     storage: &ServerStorage,
     username: &str,
     id: &HybridUserIdentity,
-) -> cescord_proto::UserProfile {
+    invite: &str,
+) -> (cescord_proto::UserProfile, SignedPrekeyBundle) {
+    let (_, spk) = generate_signed_prekey(id, 1, 1_700_000_000_000).unwrap();
     let t_hash = [9u8; 32];
     let ctx = format!("register:{username}");
     let proof = sign_auth_proof(id, &t_hash, &ctx);
@@ -45,32 +47,36 @@ fn reg_test_user(
             username,
             username,
             "PasswordKuat!1",
+            invite,
+            false,
             [240, 200, 40],
             &id.public_keys(),
+            &spk,
             &t_hash,
             &proof,
         )
         .unwrap();
-    prof
+    (prof, spk)
 }
 
 #[test]
 fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     let dir = TempDir::new("epoch_cas");
     let (storage, _) = ServerStorage::open(&dir.0, "EpochTest".into(), 60_000).unwrap();
+    let invite = storage.users().get_invite_code().unwrap();
 
     let alice = HybridUserIdentity::generate().unwrap();
     let bob = HybridUserIdentity::generate().unwrap();
     let carol = HybridUserIdentity::generate().unwrap();
 
-    let alice_p = reg_test_user(&storage, "alice", &alice);
-    let bob_p = reg_test_user(&storage, "bob", &bob);
-    let carol_p = reg_test_user(&storage, "carol", &carol);
+    let (alice_p, alice_spk) = reg_test_user(&storage, "alice", &alice, "");
+    let (bob_p, bob_spk) = reg_test_user(&storage, "bob", &bob, &invite);
+    let (carol_p, carol_spk) = reg_test_user(&storage, "carol", &carol, &invite);
 
     let recipients = vec![
-        (alice_p.id, alice.public_keys()),
-        (bob_p.id, bob.public_keys()),
-        (carol_p.id, carol.public_keys()),
+        (alice_p.id, alice.public_keys(), alice_spk.clone()),
+        (bob_p.id, bob.public_keys(), bob_spk.clone()),
+        (carol_p.id, carol.public_keys(), carol_spk.clone()),
     ];
 
     // Unprivileged Warga (Bob) cannot rush Genesis Epoch 1 with only `[Bob]` to lock out Owner Alice!
@@ -81,7 +87,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         0,
         [0u8; 32],
         1,
-        &[(bob_p.id, bob.public_keys())],
+        &[(bob_p.id, bob.public_keys(), bob_spk.clone())],
     )
     .unwrap();
     assert!(
@@ -131,7 +137,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         1,
         hash1,
         2,
-        &[(bob_p.id, bob.public_keys())],
+        &[(bob_p.id, bob.public_keys(), bob_spk.clone())],
     )
     .unwrap();
     assert!(
@@ -171,8 +177,8 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         hash2,
         3,
         &[
-            (alice_p.id, alice.public_keys()),
-            (bob_p.id, bob.public_keys()),
+            (alice_p.id, alice.public_keys(), alice_spk.clone()),
+            (bob_p.id, bob.public_keys(), bob_spk.clone()),
         ],
     )
     .unwrap();
@@ -206,8 +212,8 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         [0u8; 32],
         1,
         &[
-            (alice_p.id, alice.public_keys()),
-            (bob_p.id, bob.public_keys()),
+            (alice_p.id, alice.public_keys(), alice_spk.clone()),
+            (bob_p.id, bob.public_keys(), bob_spk.clone()),
         ],
     )
     .unwrap();
@@ -216,7 +222,6 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         "non-DM user cannot propose DM epoch"
     );
 
-    // Non-member Carol cannot propose DM epoch.
     let (_, alice_leaks_to_carol) = create_epoch_proposal(
         &alice,
         alice_p.id,
@@ -225,8 +230,8 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         [0u8; 32],
         1,
         &[
-            (alice_p.id, alice.public_keys()),
-            (carol_p.id, carol.public_keys()),
+            (alice_p.id, alice.public_keys(), alice_spk),
+            (carol_p.id, carol.public_keys(), carol_spk),
         ],
     )
     .unwrap();
@@ -241,8 +246,9 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     // Hansip cannot exclude KetuaTongkrongan when rushing Genesis Epoch 1 on a guild channel.
     let mut mod_storage_setup = TempDir::new("hansip_genesis");
     let (s2, _) = ServerStorage::open(&mod_storage_setup.0, "GenesisGuard".into(), 60_000).unwrap();
-    let _owner = reg_test_user(&s2, "owner", &alice);
-    let hansip = reg_test_user(&s2, "hansip", &bob);
+    let inv2 = s2.users().get_invite_code().unwrap();
+    let (_owner, _) = reg_test_user(&s2, "owner", &alice, "");
+    let (hansip, hansip_spk) = reg_test_user(&s2, "hansip", &bob, &inv2);
     s2.users()
         .set_user_role(hansip.id, cescord_proto::Role::Hansip)
         .unwrap();
@@ -253,7 +259,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         0,
         [0u8; 32],
         1,
-        &[(hansip.id, bob.public_keys())],
+        &[(hansip.id, bob.public_keys(), hansip_spk)],
     )
     .unwrap();
     assert!(

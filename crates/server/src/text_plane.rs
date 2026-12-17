@@ -3,11 +3,12 @@ use crate::rate_limit::TokenBucket;
 use crate::rooms::{OutboundTx, SharedState};
 use crate::storage::repo::epochs::EpochCasOutcome;
 use cescord_proto::{
-    ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ChannelId, ControlClientFrame,
-    ControlServerFrame, MAX_ATTACHMENT_BYTES, UserProfile,
+    ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ActionErrorScope, ChannelId,
+    ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES, UserProfile,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
@@ -80,6 +81,46 @@ fn load_bounded_history_with_epochs(
     Ok((epochs, messages))
 }
 
+/// RAII byte reservation ensuring abandoned, timed-out, or dropped uploads always free global heap quota.
+pub struct UploadMemoryLease {
+    counter: Arc<AtomicUsize>,
+    reserved: usize,
+}
+
+impl UploadMemoryLease {
+    pub fn try_acquire(
+        counter: &Arc<AtomicUsize>,
+        global_cap: usize,
+        bytes: usize,
+    ) -> Result<Self, String> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > global_cap {
+                return Err(
+                    "Batas memori unggahan aktif global server penuh; coba lagi beberapa detik."
+                        .into(),
+                );
+            }
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Ok(Self {
+                        counter: Arc::clone(counter),
+                        reserved: bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for UploadMemoryLease {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.reserved, Ordering::AcqRel);
+    }
+}
+
 pub struct PendingUpload {
     pub channel_id: ChannelId,
     pub transfer_id: u64,
@@ -89,6 +130,7 @@ pub struct PendingUpload {
     pub expected_blake3: [u8; 32],
     pub buf: Vec<u8>,
     pub started_at: Instant,
+    pub _mem_lease: UploadMemoryLease,
 }
 
 async fn check_cost_with_error<F>(
@@ -159,7 +201,7 @@ pub async fn handle_text_plane_frame(
     download_tasks: &mut JoinSet<()>,
     download_semaphore: &Arc<Semaphore>,
 ) -> Result<(), Box<ControlClientFrame>> {
-    pending_uploads.retain(|_, u| u.started_at.elapsed() <= Duration::from_secs(120));
+    pending_uploads.retain(|_, u| u.started_at.elapsed() <= Duration::from_secs(60));
 
     match frame {
         ControlClientFrame::SendMessage {
@@ -374,7 +416,20 @@ pub async fn handle_text_plane_frame(
             Ok(())
         }
         ControlClientFrame::OpenDm { peer_user_id } => {
-            if !check_cost(bucket, 2.0, state, user_profile.id, "buka DM", out_tx).await {
+            if !check_cost_with_error(
+                bucket,
+                2.0,
+                state,
+                user_profile.id,
+                "buka DM",
+                out_tx,
+                |message| ControlServerFrame::ScopedActionError {
+                    scope: ActionErrorScope::OpenDm,
+                    message,
+                },
+            )
+            .await
+            {
                 return Ok(());
             }
             let st = Arc::clone(state);
@@ -410,18 +465,36 @@ pub async fn handle_text_plane_frame(
                             .await;
                     }
                 }
-                Ok(Err(e)) | Err(e) => {
-                    let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                Ok(Err(message)) | Err(message) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::OpenDm,
+                            message,
+                        })
+                        .await;
                 }
             }
             Ok(())
         }
         ControlClientFrame::ProposeGroupEpoch(mut prop) => {
-            if !check_cost(bucket, 3.0, state, user_profile.id, "rotasi epoch", out_tx).await {
+            let channel_id = prop.channel_id;
+            if !check_cost_with_error(
+                bucket,
+                3.0,
+                state,
+                user_profile.id,
+                "rotasi epoch",
+                out_tx,
+                |message| ControlServerFrame::ScopedActionError {
+                    scope: ActionErrorScope::EpochProposal(channel_id),
+                    message,
+                },
+            )
+            .await
+            {
                 return Ok(());
             }
             prop.proposer_id = user_profile.id;
-            let channel_id = prop.channel_id;
             let st = Arc::clone(state);
             let res = tokio::task::spawn_blocking(move || {
                 let outcome = st.storage.epochs().propose_epoch_cas(prop)?;
@@ -461,10 +534,20 @@ pub async fn handle_text_plane_frame(
                             user_profile.id
                         ),
                     );
-                    let _ = out_tx.send(ControlServerFrame::ActionError(msg)).await;
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::EpochProposal(channel_id),
+                            message: msg,
+                        })
+                        .await;
                 }
-                Ok(Err(e)) | Err(e) => {
-                    let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                Ok(Err(message)) | Err(message) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::EpochProposal(channel_id),
+                            message,
+                        })
+                        .await;
                 }
             }
             Ok(())
@@ -565,6 +648,20 @@ pub async fn handle_text_plane_frame(
                 return Ok(());
             }
 
+            // Release any prior entry for the same `transfer_id` before reacquiring global memory quota.
+            pending_uploads.remove(&transfer_id);
+            let mem_lease = match UploadMemoryLease::try_acquire(
+                &state.global_upload_bytes_inflight,
+                state.limits.max_global_upload_inflight_bytes,
+                total_bytes as usize,
+            ) {
+                Ok(lease) => lease,
+                Err(reason) => {
+                    send_upload_failed(out_tx, transfer_id, reason).await;
+                    return Ok(());
+                }
+            };
+
             let initial_cap = (total_bytes as usize).min(ATTACHMENT_CHUNK_SIZE);
             pending_uploads.insert(
                 transfer_id,
@@ -577,6 +674,7 @@ pub async fn handle_text_plane_frame(
                     expected_blake3,
                     buf: Vec::with_capacity(initial_cap),
                     started_at: Instant::now(),
+                    _mem_lease: mem_lease,
                 },
             );
             let _ = out_tx
@@ -618,6 +716,7 @@ pub async fn handle_text_plane_frame(
                 let st = Arc::clone(state);
                 let uid = user_profile.id;
                 let res = tokio::task::spawn_blocking(move || {
+                    let _lease = up._mem_lease;
                     st.storage.blobs().store_blob(
                         up.channel_id,
                         uid,
@@ -671,15 +770,15 @@ pub async fn handle_text_plane_frame(
                 return Ok(());
             };
 
-            // Offload disk verification and 64 KiB chunked streaming onto a bounded per-connection task
-            // so the TCP reader continues processing heartbeats (`Ping`) and live chat without stalls.
+            // Offload single-pass BLAKE3 verification and 64 KiB chunked streaming onto a bounded per-connection task,
+            // holding the concurrency permit until `AttachmentDownloadEnd` completes and never evicting on slow-queue backpressure.
             let st = Arc::clone(state);
             let uid = user_profile.id;
             let tx = out_tx.clone();
             download_tasks.spawn(async move {
-                let mut permit_opt = Some(dl_permit);
+                let _permit = dl_permit;
                 let res = tokio::task::spawn_blocking(move || {
-                    st.storage.blobs().open_verified_blob_for_user(&hash, uid)
+                    st.storage.blobs().open_blob_for_streaming_user(&hash, uid)
                 })
                 .await
                 .map_err(|e| format!("Blob load worker error: {e}"));
@@ -694,7 +793,7 @@ pub async fn handle_text_plane_frame(
                             .await
                         {
                             let _ = tx
-                                .send(ControlServerFrame::AttachmentDownloadFailed {
+                                .send_non_evicting(ControlServerFrame::AttachmentDownloadFailed {
                                     hash,
                                     reason: err,
                                 })
@@ -703,11 +802,13 @@ pub async fn handle_text_plane_frame(
                         }
                         let mut file = tokio::fs::File::from_std(std_file);
                         let mut chunk_buf = vec![0u8; ATTACHMENT_DOWNLOAD_CHUNK_SIZE];
+                        let mut hasher = blake3::Hasher::new();
                         let mut stream_ok = true;
                         loop {
                             match file.read(&mut chunk_buf).await {
                                 Ok(0) => break,
                                 Ok(n) => {
+                                    hasher.update(&chunk_buf[..n]);
                                     if let Err(err) = tx
                                         .send_bulk(ControlServerFrame::AttachmentDownloadChunk {
                                             hash,
@@ -716,10 +817,12 @@ pub async fn handle_text_plane_frame(
                                         .await
                                     {
                                         let _ = tx
-                                            .send(ControlServerFrame::AttachmentDownloadFailed {
-                                                hash,
-                                                reason: err,
-                                            })
+                                            .send_non_evicting(
+                                                ControlServerFrame::AttachmentDownloadFailed {
+                                                    hash,
+                                                    reason: err,
+                                                },
+                                            )
                                             .await;
                                         stream_ok = false;
                                         break;
@@ -727,33 +830,52 @@ pub async fn handle_text_plane_frame(
                                 }
                                 Err(e) => {
                                     let _ = tx
-                                        .send(ControlServerFrame::AttachmentDownloadFailed {
-                                            hash,
-                                            reason: format!("Gagal membaca chunk lampiran: {e}"),
-                                        })
+                                        .send_non_evicting(
+                                            ControlServerFrame::AttachmentDownloadFailed {
+                                                hash,
+                                                reason: format!(
+                                                    "Gagal membaca chunk lampiran: {e}"
+                                                ),
+                                            },
+                                        )
                                         .await;
                                     stream_ok = false;
                                     break;
                                 }
                             }
                         }
-                        drop(permit_opt.take());
-                        if stream_ok
-                            && let Err(err) = tx
+                        if stream_ok {
+                            if *hasher.finalize().as_bytes() != hash {
+                                let _ = tx
+                                    .send_non_evicting(
+                                        ControlServerFrame::AttachmentDownloadFailed {
+                                            hash,
+                                            reason: "Integritas blob lampiran di disk rusak."
+                                                .into(),
+                                        },
+                                    )
+                                    .await;
+                            } else if let Err(err) = tx
                                 .send_bulk(ControlServerFrame::AttachmentDownloadEnd { hash })
                                 .await
-                        {
-                            let _ = tx
-                                .send(ControlServerFrame::AttachmentDownloadFailed {
-                                    hash,
-                                    reason: err,
-                                })
-                                .await;
+                            {
+                                let _ = tx
+                                    .send_non_evicting(
+                                        ControlServerFrame::AttachmentDownloadFailed {
+                                            hash,
+                                            reason: err,
+                                        },
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     Ok(Err(e)) | Err(e) => {
                         let _ = tx
-                            .send(ControlServerFrame::AttachmentDownloadFailed { hash, reason: e })
+                            .send_non_evicting(ControlServerFrame::AttachmentDownloadFailed {
+                                hash,
+                                reason: e,
+                            })
                             .await;
                     }
                 }
@@ -765,7 +887,20 @@ pub async fn handle_text_plane_frame(
             before_message_id,
             limit,
         } => {
-            if !check_cost(bucket, 1.5, state, user_profile.id, "riwayat pesan", out_tx).await {
+            if !check_cost_with_error(
+                bucket,
+                1.5,
+                state,
+                user_profile.id,
+                "riwayat pesan",
+                out_tx,
+                |message| ControlServerFrame::ScopedActionError {
+                    scope: ActionErrorScope::HistoryLoad(channel_id),
+                    message,
+                },
+            )
+            .await
+            {
                 return Ok(());
             }
             let st = Arc::clone(state);

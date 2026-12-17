@@ -1,5 +1,5 @@
 use blake3::Hasher;
-use cescord_proto::PublicIdentityKeys;
+use cescord_proto::{PublicIdentityKeys, SignedPrekeyBundle};
 use ed25519_dalek::{
     Signature as EdSignature, Signer as _, SigningKey as EdSigningKey,
     VerifyingKey as EdVerifyingKey,
@@ -14,6 +14,7 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const DOMAIN_SERVER_FP: &str = "CesCord-v5-ServerCompositeIdentity";
 const DOMAIN_USER_FP: &str = "CesCord-v3-UserCompositeIdentity";
+const DOMAIN_SIGNED_PREKEY: &str = "CesCord-v8-SignedPrekey";
 
 /// Generates `N` bytes from the OS cryptographic RNG.
 pub fn csprng_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -363,4 +364,188 @@ pub fn verify_user_hybrid_signature(
     pq_vk
         .verify(message, &pq_sig)
         .map_err(|_| "Verifikasi tanda tangan Post-Quantum ML-DSA-65 GAGAL.".to_string())
+}
+
+fn signed_prekey_digest(
+    owner_fp: &[u8; 32],
+    prekey_id: u64,
+    created_at_ms: u64,
+    x25519_pk: &[u8; 32],
+    mlkem768_ek: &[u8],
+) -> [u8; 32] {
+    let mut h = Hasher::new_derive_key(DOMAIN_SIGNED_PREKEY);
+    h.update(owner_fp);
+    h.update(&prekey_id.to_le_bytes());
+    h.update(&created_at_ms.to_le_bytes());
+    h.update(x25519_pk);
+    h.update(&(mlkem768_ek.len() as u32).to_le_bytes());
+    h.update(mlkem768_ek);
+    *h.finalize().as_bytes()
+}
+
+/// Ephemeral rotating Hybrid Prekey secret (`X25519 + ML-KEM-768`) zeroized on drop/purge
+/// so compromised long-term user identity seeds cannot retroactively unwrap historical epochs.
+#[derive(ZeroizeOnDrop)]
+pub struct HybridSignedPrekeySecret {
+    pub prekey_id: u64,
+    pub created_at_ms: u64,
+    x25519_seed: [u8; 32],
+    mlkem_seed: [u8; 64],
+    #[zeroize(skip)]
+    cached_x25519_pk: [u8; 32],
+    #[zeroize(skip)]
+    cached_mlkem_ek: Vec<u8>,
+    #[zeroize(skip)]
+    cached_mlkem_dk: Box<DecapsulationKey<MlKem768>>,
+}
+
+impl Clone for HybridSignedPrekeySecret {
+    fn clone(&self) -> Self {
+        Self::from_parts(
+            self.prekey_id,
+            self.created_at_ms,
+            self.x25519_seed,
+            self.mlkem_seed,
+        )
+    }
+}
+
+impl std::fmt::Debug for HybridSignedPrekeySecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridSignedPrekeySecret")
+            .field("prekey_id", &self.prekey_id)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HybridSignedPrekeySecret {
+    fn from_parts(
+        prekey_id: u64,
+        created_at_ms: u64,
+        x25519_seed: [u8; 32],
+        mlkem_seed: [u8; 64],
+    ) -> Self {
+        let cached_x25519_pk =
+            X25519PublicKey::from(&X25519StaticSecret::from(x25519_seed)).to_bytes();
+        let mlkem_s = MlKemSeed::try_from(mlkem_seed.as_slice()).expect("64-byte seed fits");
+        let cached_mlkem_dk = DecapsulationKey::<MlKem768>::from_seed(mlkem_s);
+        let cached_mlkem_ek = cached_mlkem_dk
+            .encapsulation_key()
+            .to_bytes()
+            .as_slice()
+            .to_vec();
+        Self {
+            prekey_id,
+            created_at_ms,
+            x25519_seed,
+            mlkem_seed,
+            cached_x25519_pk,
+            cached_mlkem_ek,
+            cached_mlkem_dk: Box::new(cached_mlkem_dk),
+        }
+    }
+
+    pub fn to_secret_bytes(&self) -> Zeroizing<[u8; 112]> {
+        let mut out = Zeroizing::new([0u8; 112]);
+        out[..8].copy_from_slice(&self.prekey_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.created_at_ms.to_le_bytes());
+        out[16..48].copy_from_slice(&self.x25519_seed);
+        out[48..112].copy_from_slice(&self.mlkem_seed);
+        out
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let arr: &[u8; 112] = bytes
+            .try_into()
+            .map_err(|_| "Ukuran vault prekey tidak valid (harus 112 byte).".to_string())?;
+        let prekey_id = u64::from_le_bytes(arr[..8].try_into().unwrap());
+        if prekey_id == 0 {
+            return Err("prekey_id 0 tidak valid.".into());
+        }
+        let created_at_ms = u64::from_le_bytes(arr[8..16].try_into().unwrap());
+        let mut x25519_seed = [0u8; 32];
+        let mut mlkem_seed = [0u8; 64];
+        x25519_seed.copy_from_slice(&arr[16..48]);
+        mlkem_seed.copy_from_slice(&arr[48..112]);
+        Ok(Self::from_parts(
+            prekey_id,
+            created_at_ms,
+            x25519_seed,
+            mlkem_seed,
+        ))
+    }
+
+    pub fn x25519_secret(&self) -> X25519StaticSecret {
+        X25519StaticSecret::from(self.x25519_seed)
+    }
+
+    pub fn mlkem_decapsulation_key(&self) -> &DecapsulationKey<MlKem768> {
+        &self.cached_mlkem_dk
+    }
+
+    pub fn sign_bundle(&self, owner: &HybridUserIdentity) -> SignedPrekeyBundle {
+        let digest = signed_prekey_digest(
+            &owner.fingerprint(),
+            self.prekey_id,
+            self.created_at_ms,
+            &self.cached_x25519_pk,
+            &self.cached_mlkem_ek,
+        );
+        let (ed25519_sig, mldsa65_sig) = owner.sign_hybrid(&digest);
+        SignedPrekeyBundle {
+            prekey_id: self.prekey_id,
+            created_at_ms: self.created_at_ms,
+            x25519_pk: self.cached_x25519_pk,
+            mlkem768_ek: self.cached_mlkem_ek.clone(),
+            ed25519_sig,
+            mldsa65_sig,
+        }
+    }
+}
+
+/// Generates a fresh rotating Hybrid Signed Prekey (`X25519 + ML-KEM-768`) dual-signed by `identity`.
+pub fn generate_signed_prekey(
+    identity: &HybridUserIdentity,
+    prekey_id: u64,
+    created_at_ms: u64,
+) -> Result<(HybridSignedPrekeySecret, SignedPrekeyBundle), String> {
+    if prekey_id == 0 {
+        return Err("prekey_id wajib >= 1.".into());
+    }
+    let secret = HybridSignedPrekeySecret::from_parts(
+        prekey_id,
+        created_at_ms,
+        csprng_bytes::<32>()?,
+        csprng_bytes::<64>()?,
+    );
+    let bundle = secret.sign_bundle(identity);
+    Ok((secret, bundle))
+}
+
+/// Verifies `SignedPrekeyBundle` key validity (FIPS 203) and hybrid owner dual signature.
+pub fn verify_signed_prekey(
+    owner_keys: &PublicIdentityKeys,
+    spk: &SignedPrekeyBundle,
+) -> Result<(), String> {
+    if spk.prekey_id == 0 {
+        return Err("SignedPrekey memiliki prekey_id 0.".into());
+    }
+    if spk.x25519_pk.iter().fold(0u8, |acc, &b| acc | b) == 0 {
+        return Err("Kunci X25519 SignedPrekey nol ditolak.".into());
+    }
+    let ek_arr =
+        ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(spk.mlkem768_ek.as_slice())
+            .map_err(|_| "Panjang ML-KEM-768 ek SignedPrekey tidak valid.".to_string())?;
+    EncapsulationKey::<MlKem768>::new(&ek_arr)
+        .map_err(|_| "Kunci ML-KEM-768 SignedPrekey ditolak FIPS 203.".to_string())?;
+    let owner_fp = user_bundle_fingerprint(owner_keys);
+    let digest = signed_prekey_digest(
+        &owner_fp,
+        spk.prekey_id,
+        spk.created_at_ms,
+        &spk.x25519_pk,
+        &spk.mlkem768_ek,
+    );
+    verify_user_hybrid_signature(owner_keys, &digest, &spk.ed25519_sig, &spk.mldsa65_sig)
 }

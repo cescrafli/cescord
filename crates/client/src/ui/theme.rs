@@ -76,9 +76,13 @@ pub fn apply_cescord_theme(ctx: &egui::Context) {
 }
 
 fn install_bold_font(ctx: &egui::Context) {
+    let windir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
     let candidates = [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
+        fonts_dir.join("segoeuib.ttf"),
+        fonts_dir.join("arialbd.ttf"),
     ];
 
     let mut fonts = FontDefinitions::default();

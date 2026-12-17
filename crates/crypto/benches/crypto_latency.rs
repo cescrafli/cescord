@@ -1,7 +1,7 @@
 use cescord_crypto::e2ee_text::{open_chat_payload_stateless, seal_chat_payload};
 use cescord_crypto::e2ee_voice::{open_voice_e2ee_stateless, seal_voice_e2ee};
 use cescord_crypto::group_keys::create_epoch_proposal;
-use cescord_crypto::identity::{HybridServerIdentity, HybridUserIdentity};
+use cescord_crypto::identity::{HybridServerIdentity, HybridUserIdentity, generate_signed_prekey};
 use cescord_crypto::transport::{
     client_begin_handshake, client_finish_handshake, server_respond_handshake,
 };
@@ -26,10 +26,11 @@ fn main() {
     let srv_id = HybridServerIdentity::from_seed_bytes(&[0x42u8; 64]).expect("server id");
     let user_id = HybridUserIdentity::from_seed_bytes(&[0x24u8; 160]);
     let pk = user_id.public_keys();
+    let (_spk_sec, spk_pub) = generate_signed_prekey(&user_id, 1, 1_700_000_000_000).unwrap();
     let fp = srv_id.fingerprint();
 
     let (epoch_key, _prop) =
-        create_epoch_proposal(&user_id, 1, 2, 0, [0u8; 32], 1, &[(1, pk.clone())])
+        create_epoch_proposal(&user_id, 1, 2, 0, [0u8; 32], 1, &[(1, pk.clone(), spk_pub)])
             .expect("epoch key");
 
     measure_us("hybrid_handshake (X25519+ML-KEM-768+DSA65)", 30, || {
@@ -40,7 +41,7 @@ fn main() {
     });
 
     let plain = PlainChatContent {
-        body: "Uji latensi enkripsi pesan teks E2EE v7".into(),
+        body: "Uji latensi enkripsi pesan teks E2EE v8".into(),
         reply_to: None,
         reply_preview: None,
         attachment: None,
@@ -54,6 +55,7 @@ fn main() {
             1,
             9,
             seq,
+            1_700_000_000_000 + seq,
             cescord_crypto::e2ee_text::ChatOpContext::New,
             &plain,
         )

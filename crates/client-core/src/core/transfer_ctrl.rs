@@ -136,7 +136,8 @@ pub fn handle_attachment_uploaded(
         };
         sess.attachment_keys
             .insert(att_ref.meta.hash, att_ref.clone());
-        sess.pending_attachment = Some((ticket.channel_id, ticket.original_filename, att_ref));
+        sess.pending_attachment =
+            Some((ticket.channel_id, ticket.original_filename.clone(), att_ref));
     }
 }
 
@@ -367,7 +368,7 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
                 };
                 let _ = tx.send(BgOpResult::AttachmentDecrypted {
                     hash,
-                    filename: att_ref.meta.filename,
+                    filename: att_ref.meta.filename.clone(),
                     plain_bytes,
                     decoded_image,
                     open_save_dialog: want_save,
@@ -420,8 +421,11 @@ pub fn handle_bg_op_result(
         } => {
             let tid = ticket.transfer_id;
             let conn = sess.conn.clone();
-            conn.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3);
-            sess.pending_uploads.insert(tid, ticket);
+            if let Err(err) = conn.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3) {
+                bg_errors.push(err);
+            } else {
+                sess.pending_uploads.insert(tid, ticket);
+            }
         }
         BgOpResult::HistoryBatchDecrypted {
             channel_id,
@@ -475,6 +479,60 @@ pub fn handle_bg_op_result(
             sess.audio_outputs_cache = outputs;
             sess.audio_devices_loading = false;
             sess.audio_devices_probed = true;
+        }
+        BgOpResult::EpochProposalReady {
+            channel_id,
+            proposal,
+            epoch_key,
+        } => {
+            let ph = cescord_crypto::group_keys::group_proposal_hash(&proposal);
+            if sess.proposed_epoch_keys.len() >= 64
+                && let Some(old_k) = sess.proposed_epoch_keys.keys().next().copied()
+            {
+                sess.proposed_epoch_keys.remove(&old_k);
+            }
+            sess.proposed_epoch_keys
+                .insert((channel_id, proposal.new_epoch, ph), epoch_key);
+            if let Err(err) =
+                sess.conn
+                    .try_send_checked(cescord_proto::ControlClientFrame::ProposeGroupEpoch(
+                        *proposal,
+                    ))
+            {
+                sess.epoch_proposal_inflight.remove(&channel_id);
+                bg_errors.push(err);
+            }
+        }
+        BgOpResult::EpochProposalFailed { channel_id, reason } => {
+            sess.epoch_proposal_inflight.remove(&channel_id);
+            bg_errors.push(reason);
+        }
+        BgOpResult::PrekeyRotated {
+            secrets,
+            active_bundle,
+            grace_count,
+        } => {
+            sess.prekey_secrets = secrets;
+            sess.active_prekey = Some(active_bundle.clone());
+            sess.prekey_grace_count = grace_count;
+            if let Err(err) =
+                sess.conn
+                    .try_send_checked(cescord_proto::ControlClientFrame::PublishSignedPrekey(
+                        active_bundle,
+                    ))
+            {
+                bg_errors.push(err);
+            } else {
+                sess.pending_banner_notice = Some(
+                    "Signed prekey dirotasi dan dipublikasikan ke server (1 grace key aktif 24 jam)."
+                        .into(),
+                );
+            }
+        }
+        BgOpResult::EpochCachePurged { removed } => {
+            sess.pending_banner_notice = Some(format!(
+                "Cache kunci epoch lokal dibersihkan ({removed} entri DPAPI dihapus)."
+            ));
         }
         BgOpResult::Error(err) => bg_errors.push(err),
     }

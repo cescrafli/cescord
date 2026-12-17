@@ -1,7 +1,7 @@
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
 use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
-use cescord_crypto::identity::HybridUserIdentity;
+use cescord_crypto::identity::{HybridUserIdentity, generate_signed_prekey};
 use cescord_crypto::transport::{
     EncryptedTcpReader, EncryptedTcpWriter, client_begin_handshake, client_finish_handshake,
     read_server_hello, write_preauth_frame,
@@ -43,9 +43,10 @@ impl Drop for TempDir {
     }
 }
 
-async fn connect_and_register(
+async fn connect_and_register_with_invite(
     addr: SocketAddr,
     username: &str,
+    invite_code: &str,
 ) -> (
     HybridUserIdentity,
     EncryptedTcpWriter<tokio::net::tcp::OwnedWriteHalf>,
@@ -57,6 +58,7 @@ async fn connect_and_register(
     cescord_proto::UserProfile,
 ) {
     let id = HybridUserIdentity::generate().unwrap();
+    let (_, spk) = generate_signed_prekey(&id, 1, 1_700_000_000_000).unwrap();
     let stream = TcpStream::connect(addr).await.unwrap();
     let (mut r, mut w) = stream.into_split();
     let (hs_state, hello): (_, ClientHello) = client_begin_handshake().unwrap();
@@ -85,8 +87,10 @@ async fn connect_and_register(
         username: username.into(),
         display_name: username.into(),
         password: "PasswordKuat!9".into(),
+        invite_code: invite_code.into(),
         duck_color: [240, 200, 40],
         public_keys: id.public_keys(),
+        signed_prekey: spk,
         auth_proof: proof,
     })
     .await
@@ -151,17 +155,17 @@ async fn try_password_login(
     rx.recv::<ControlServerFrame>().await.unwrap()
 }
 
-#[tokio::test]
-async fn rate_limiter_bounds_ip_table_and_blocks_flood() {
+#[test]
+fn rate_limiter_bounds_ip_table_and_blocks_flood() {
     let limiter = HandshakeRateLimiter::new(64);
     for i in 0..300u32 {
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xFF) as u8));
-        assert!(limiter.check(ip).await);
+        assert!(limiter.check(ip));
     }
     let flood_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 50));
     let mut allowed = 0usize;
     for _ in 0..40 {
-        if limiter.check(flood_ip).await {
+        if limiter.check(flood_ip) {
             allowed += 1;
         }
     }
@@ -182,15 +186,16 @@ async fn max_connections_acl_isolation_and_udp_directional_relay() {
     );
     cfg.limits.max_connections = 3;
     let mut handle = start_server(cfg).await.unwrap();
+    let invite = handle.invite_code().unwrap();
     let tcp_addr = handle.tcp_addr;
 
-    // 1. Connect Alice, Bob, and Carol (reaches max_connections = 3 via pre-auth Semaphore).
+    // 1. User #1 registers without invite code; Users #2 and #3 use valid invite code.
     let (_id_a, mut tx_a, mut rx_a, udp_sess_a, udp_port, mut udp_tx_a, mut udp_rx_a, _alice) =
-        connect_and_register(tcp_addr, "alice_net").await;
+        connect_and_register_with_invite(tcp_addr, "alice_net", "").await;
     let (_id_b, mut tx_b, mut rx_b, udp_sess_b, _, mut udp_tx_b, mut udp_rx_b, bob) =
-        connect_and_register(tcp_addr, "bob_net").await;
+        connect_and_register_with_invite(tcp_addr, "bob_net", &invite).await;
     let (_id_c, mut tx_c, mut rx_c, _, _, _, _, _) =
-        connect_and_register(tcp_addr, "carol_net").await;
+        connect_and_register_with_invite(tcp_addr, "carol_net", &invite).await;
 
     // 4th connection exceeds max_connections = 3 -> rejected immediately at pre-auth & audited.
     let fourth = TcpStream::connect(tcp_addr).await.unwrap();
@@ -506,13 +511,14 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
         }
     };
     let addr = handle.tcp_addr;
+    let invite = handle.invite_code().unwrap();
 
     let (_id_owner, mut tx_owner, mut rx_owner, _, _, _, _, owner) =
-        connect_and_register(addr, "owner_duck").await;
+        connect_and_register_with_invite(addr, "owner_duck", "").await;
     let (_id_mod, mut tx_mod, mut rx_mod, _, _, _, _, mod_user) =
-        connect_and_register(addr, "hansip_duck").await;
+        connect_and_register_with_invite(addr, "hansip_duck", &invite).await;
     let (id_bad, _tx_bad, mut rx_bad, _, _, _, _, bad_user) =
-        connect_and_register(addr, "bandel_duck").await;
+        connect_and_register_with_invite(addr, "bandel_duck", &invite).await;
 
     // Owner promotes `hansip_duck` to Role::Hansip.
     tx_owner
@@ -619,7 +625,9 @@ async fn older_messages_caps_epochs_under_wire_budget() {
     let storage = ServerStorage::open(&dir.0, "CapTest".into(), 60_000)
         .unwrap()
         .0;
+    let invite = storage.users().get_invite_code().unwrap();
     let alice = HybridUserIdentity::generate().unwrap();
+    let (_, alice_spk) = generate_signed_prekey(&alice, 1, 1_700_000_000_000).unwrap();
     let proof = sign_auth_proof(&alice, &[3u8; 32], "register:cap_alice");
     let (alice_p, _, _) = storage
         .users()
@@ -627,8 +635,11 @@ async fn older_messages_caps_epochs_under_wire_budget() {
             "cap_alice",
             "CapAlice",
             "pass1234",
+            "",
+            false,
             [1, 2, 3],
             &alice.public_keys(),
+            &alice_spk,
             &[3u8; 32],
             &proof,
         )
@@ -636,9 +647,10 @@ async fn older_messages_caps_epochs_under_wire_budget() {
 
     // Create 25 distinct chained epochs across 8 registered members (~10 KiB per epoch -> ~250 KiB total).
     let mut extras = Vec::with_capacity(8);
-    extras.push((alice_p.id, alice.public_keys()));
+    extras.push((alice_p.id, alice.public_keys(), alice_spk.clone()));
     for idx in 1..8usize {
         let u = HybridUserIdentity::generate().unwrap();
+        let (_, spk) = generate_signed_prekey(&u, 1, 1_700_000_000_000).unwrap();
         let uname = format!("cap_u_{idx}");
         let p = sign_auth_proof(&u, &[3u8; 32], &format!("register:{uname}"));
         let (prof, _, _) = storage
@@ -647,13 +659,16 @@ async fn older_messages_caps_epochs_under_wire_budget() {
                 &uname,
                 &uname,
                 "pass1234",
+                &invite,
+                false,
                 [1, 2, 3],
                 &u.public_keys(),
+                &spk,
                 &[3u8; 32],
                 &p,
             )
             .unwrap();
-        extras.push((prof.id, u.public_keys()));
+        extras.push((prof.id, u.public_keys(), spk));
     }
 
     let mut prev_ep = 0u64;
@@ -675,6 +690,7 @@ async fn older_messages_caps_epochs_under_wire_budget() {
             alice_p.id,
             1,
             ep,
+            1_700_000_000_000 + ep,
             ChatOpContext::New,
             &PlainChatContent {
                 body: format!("pesan di epoch #{ep}"),
@@ -717,7 +733,7 @@ async fn concurrent_two_slot_uploads_on_single_connection_do_not_clobber() {
     );
     let mut handle = start_server(cfg).await.unwrap();
     let (_, mut tx, mut rx, _, _, _, _, _) =
-        connect_and_register(handle.tcp_addr, "uploader").await;
+        connect_and_register_with_invite(handle.tcp_addr, "uploader", "").await;
 
     let blob1 = vec![0x11u8; 4096];
     let blob2 = vec![0x22u8; 4096];
@@ -836,6 +852,255 @@ async fn concurrent_two_slot_uploads_on_single_connection_do_not_clobber() {
     assert!(
         rejected_third,
         "3rd simultaneous UploadAttachmentStart must be rejected with AttachmentUploadFailed(203)"
+    );
+
+    handle.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn invite_code_128_cap_rekey_under_rate_limit_and_global_upload_heap_cap() {
+    use cescord_proto::MAX_MEMBERS_PER_EPOCH;
+    use cescord_server::storage::ServerStorage;
+
+    // 1. Invite code enforcement + 128 active user cap (including unban_user at cap).
+    let dir = TempDir::new("cap_128");
+    let (storage, _) = ServerStorage::open(&dir.0, "Cap128".into(), 60_000).unwrap();
+    let invite = storage.users().get_invite_code().unwrap();
+
+    let id1 = HybridUserIdentity::generate().unwrap();
+    let (_, spk1) = generate_signed_prekey(&id1, 1, 1_700_000_000_000).unwrap();
+    let p1 = sign_auth_proof(&id1, &[1u8; 32], "register:u_1");
+    storage
+        .users()
+        .register_user(
+            "u_1",
+            "User 1",
+            "Password!1",
+            "",
+            false,
+            [1, 2, 3],
+            &id1.public_keys(),
+            &spk1,
+            &[1u8; 32],
+            &p1,
+        )
+        .unwrap();
+
+    // User #2 without/wrong invite code MUST fail BEFORE Argon2id.
+    let id2 = HybridUserIdentity::generate().unwrap();
+    let (_, spk2) = generate_signed_prekey(&id2, 1, 1_700_000_000_000).unwrap();
+    let p2 = sign_auth_proof(&id2, &[1u8; 32], "register:u_2");
+    assert!(
+        storage
+            .users()
+            .register_user(
+                "u_2",
+                "User 2",
+                "Password!1",
+                "WRONG-CODE",
+                false,
+                [1, 2, 3],
+                &id2.public_keys(),
+                &spk2,
+                &[1u8; 32],
+                &p2,
+            )
+            .is_err()
+    );
+
+    // Fill remaining active slots up to 128 directly with valid invite code.
+    // Re-use id2 keypair/proof structure with distinct usernames to test 128 cap quickly.
+    for idx in 2..=MAX_MEMBERS_PER_EPOCH {
+        let idn = HybridUserIdentity::generate().unwrap();
+        let (_, spkn) = generate_signed_prekey(&idn, 1, 1_700_000_000_000).unwrap();
+        let uname = format!("u_{idx}");
+        let pn = sign_auth_proof(&idn, &[1u8; 32], &format!("register:{uname}"));
+        storage
+            .users()
+            .register_user(
+                &uname,
+                &uname,
+                "Password!1",
+                &invite,
+                false,
+                [1, 2, 3],
+                &idn.public_keys(),
+                &spkn,
+                &[1u8; 32],
+                &pn,
+            )
+            .unwrap();
+    }
+
+    // 129th active user registration MUST be rejected cleanly!
+    let id129 = HybridUserIdentity::generate().unwrap();
+    let (_, spk129) = generate_signed_prekey(&id129, 1, 1_700_000_000_000).unwrap();
+    let p129 = sign_auth_proof(&id129, &[1u8; 32], "register:u_129");
+    let err_129 = storage
+        .users()
+        .register_user(
+            "u_129",
+            "User 129",
+            "Password!1",
+            &invite,
+            false,
+            [1, 2, 3],
+            &id129.public_keys(),
+            &spk129,
+            &[1u8; 32],
+            &p129,
+        )
+        .unwrap_err();
+    assert!(err_129.contains("128"));
+
+    // Ban user #2 -> frees 1 active slot -> register user #130 succeeds (back at 128 active) -> unban #2 MUST be blocked!
+    storage.users().ban_user(2, "u_1", "test").unwrap();
+    let id130 = HybridUserIdentity::generate().unwrap();
+    let (_, spk130) = generate_signed_prekey(&id130, 1, 1_700_000_000_000).unwrap();
+    let p130 = sign_auth_proof(&id130, &[1u8; 32], "register:u_130");
+    storage
+        .users()
+        .register_user(
+            "u_130",
+            "User 130",
+            "Password!1",
+            &invite,
+            false,
+            [1, 2, 3],
+            &id130.public_keys(),
+            &spk130,
+            &[1u8; 32],
+            &p130,
+        )
+        .unwrap();
+    assert!(
+        storage.users().unban_user(2).is_err(),
+        "unban_user must not exceed MAX_MEMBERS_PER_EPOCH (128)"
+    );
+    drop(storage);
+
+    // 2. RekeyNotice MUST synchronize rx ratchet even when user's TokenBucket is 0.0,
+    //    AND global upload RAM cap rejects excess concurrent starts cleanly.
+    let srv_dir = TempDir::new("rekey_upload_cap");
+    let mut cfg = ServerConfig::local_default(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        srv_dir.0.clone(),
+        "RekeyUploadCap".into(),
+    );
+    cfg.limits.max_global_upload_inflight_bytes = 256 * 1024;
+    let mut handle = start_server(cfg).await.unwrap();
+    let inv_srv = handle.invite_code().unwrap();
+
+    let (_id_a, mut tx_a, mut rx_a, _, _, _, _, _) =
+        connect_and_register_with_invite(handle.tcp_addr, "rekey_alice", "").await;
+    let (_id_b, mut tx_b, mut rx_b, _, _, _, _, _) =
+        connect_and_register_with_invite(handle.tcp_addr, "rekey_bob", &inv_srv).await;
+
+    // Drain Alice's 40.0-token bucket by firing 20 OpenDm(cost=2.0 -> 40 tokens spent).
+    for _ in 0..22 {
+        tx_a.send(&ControlClientFrame::OpenDm { peer_user_id: 2 })
+            .await
+            .unwrap();
+    }
+    // Send RekeyNotice IMMEDIATELY while Alice's bucket is drained, then ratchet tx_a and send Ping!
+    tx_a.send(&ControlClientFrame::RekeyNotice).await.unwrap();
+    tx_a.ratchet();
+    tx_a.send(&ControlClientFrame::Ping(0xCAFE_1234))
+        .await
+        .unwrap();
+
+    let mut got_rekey_pong = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), rx_a.recv::<ControlServerFrame>()).await
+        {
+            Ok(Ok(ControlServerFrame::RekeyAck)) => {
+                rx_a.ratchet();
+            }
+            Ok(Ok(ControlServerFrame::Pong(0xCAFE_1234))) => {
+                got_rekey_pong = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(e)) => panic!("RekeyNotice desync broke connection: {e}"),
+            Err(_) => panic!("Timed out waiting for RekeyAck/Pong after RekeyNotice"),
+        }
+    }
+    assert!(
+        got_rekey_pong,
+        "RekeyNotice under empty TokenBucket must stay synchronized"
+    );
+
+    // Exhaust 256 KiB global upload lease via Bob, then verify fresh user Carol's 100 KiB start is rejected by global cap.
+    let (_id_c, mut tx_c, mut rx_c, _, _, _, _, _) =
+        connect_and_register_with_invite(handle.tcp_addr, "rekey_carol", &inv_srv).await;
+    let big_hash = [0x99u8; 32];
+    tx_b.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 901,
+        filename: "fill.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 200 * 1024,
+        expected_blake3: big_hash,
+    })
+    .await
+    .unwrap();
+    let deadline_ready = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut got_ready = false;
+    while tokio::time::Instant::now() < deadline_ready {
+        match tokio::time::timeout(Duration::from_secs(5), rx_b.recv::<ControlServerFrame>()).await
+        {
+            Ok(Ok(ControlServerFrame::AttachmentUploadReady { transfer_id: 901 })) => {
+                got_ready = true;
+                break;
+            }
+            Ok(Ok(ControlServerFrame::AttachmentUploadFailed {
+                transfer_id: 901,
+                reason,
+            })) => panic!("Unexpected AttachmentUploadFailed(901): {reason}"),
+            Ok(Ok(_)) => continue,
+            other => panic!("Failed waiting for AttachmentUploadReady(901): {other:?}"),
+        }
+    }
+    assert!(
+        got_ready,
+        "Timed out waiting for AttachmentUploadReady(901)"
+    );
+
+    tx_c.send(&ControlClientFrame::UploadAttachmentStart {
+        channel_id: 2,
+        transfer_id: 902,
+        filename: "blocked.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 100 * 1024,
+        expected_blake3: big_hash,
+    })
+    .await
+    .unwrap();
+    let mut blocked_global = false;
+    let deadline_up = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline_up {
+        match tokio::time::timeout(Duration::from_secs(5), rx_c.recv::<ControlServerFrame>()).await
+        {
+            Ok(Ok(ControlServerFrame::AttachmentUploadFailed {
+                transfer_id: 902,
+                reason,
+            })) => {
+                assert!(
+                    reason.contains("global"),
+                    "Expected global upload cap failure, got: {reason}"
+                );
+                blocked_global = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            other => panic!("Failed waiting for global upload cap rejection: {other:?}"),
+        }
+    }
+    assert!(
+        blocked_global,
+        "Global inflight upload RAM cap must block exceeding total reservations"
     );
 
     handle.shutdown_graceful().await;

@@ -279,13 +279,16 @@ pub fn derive_hybrid_session_keys(
     combiner.update(transcript_hash);
 
     let mut master_arr = *combiner.finalize().as_bytes();
+    combiner.reset();
     let master = Zeroizing::new(master_arr);
     master_arr.zeroize();
 
     let expand = |label: &[u8]| -> Zeroizing<[u8; 32]> {
         let mut kh = Hasher::new_keyed(&master);
         kh.update(label);
-        Zeroizing::new(*kh.finalize().as_bytes())
+        let out = Zeroizing::new(*kh.finalize().as_bytes());
+        kh.reset();
+        out
     };
 
     let k_c2s_tcp = expand(b"c2s_tcp_aead_256");

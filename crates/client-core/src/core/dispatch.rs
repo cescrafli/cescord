@@ -19,7 +19,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use zeroize::Zeroizing;
 
 impl AppController {
     pub fn process_events(&mut self) -> (Vec<DecodedImageReady>, Vec<(String, Vec<u8>)>) {
@@ -31,27 +30,32 @@ impl AppController {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 ClientEvent::LocalServerStarted(proc) => {
-                    if let Some(fp) = proc.expected_fingerprint
-                        && let Some(ref store) = self.trust_store
-                    {
-                        let _ = store.pin(&proc.tcp_addr, &fp);
-                    }
                     self.server_addr_input = proc.tcp_addr.clone();
                     self.local_server = Some(*proc);
                 }
                 ClientEvent::SessionContext {
                     identity,
+                    prekey_secrets,
+                    active_prekey,
+                    prekey_grace_count,
                     pinned_peers,
                     verified_safety_peers,
                     persisted_epoch_hashes,
                     persisted_epoch_prev_hashes,
+                    persisted_epoch_secrets,
+                    persisted_edit_revisions,
                     ..
                 } => {
                     self.pending_identity = Some(*identity);
+                    self.pending_prekey_secrets = prekey_secrets;
+                    self.pending_active_prekey = active_prekey;
+                    self.pending_prekey_grace_count = prekey_grace_count;
                     self.pending_pinned_peers = pinned_peers;
                     self.pending_verified_safety = verified_safety_peers;
                     self.pending_epoch_hashes = persisted_epoch_hashes;
                     self.pending_epoch_prev_hashes = persisted_epoch_prev_hashes;
+                    self.pending_epoch_secrets = persisted_epoch_secrets;
+                    self.pending_edit_revisions = persisted_edit_revisions;
                 }
                 ClientEvent::Connected(conn) => {
                     if let SessionMode::Connected(ref mut sess) = self.session {
@@ -143,6 +147,8 @@ impl AppController {
             }
             if let Some(first_err) = bg_errors.into_iter().next() {
                 self.banner_message = Some((first_err, true));
+            } else if let Some(notice) = sess.pending_banner_notice.take() {
+                self.banner_message = Some((notice, false));
             }
         }
 
@@ -165,8 +171,7 @@ impl AppController {
         self.saved_session = self
             .trust_store
             .as_ref()
-            .and_then(|s| s.load_last_session().ok().flatten())
-            .map(|(sess, tok)| (sess, Zeroizing::new(tok)));
+            .and_then(|s| s.load_last_session().ok().flatten());
 
         let server_scope = crate::store::fp_scope_key(&conn.server_fingerprint);
         let mut peer_trust = PeerTrustDirectory::default();
@@ -177,12 +182,18 @@ impl AppController {
             std::mem::take(&mut self.pending_epoch_hashes);
         let persisted_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]> =
             std::mem::take(&mut self.pending_epoch_prev_hashes);
+        let prekey_secrets = std::mem::take(&mut self.pending_prekey_secrets);
+        let active_prekey = self.pending_active_prekey.take();
+        let prekey_grace_count = std::mem::take(&mut self.pending_prekey_grace_count);
+        let persisted_epoch_secrets = std::mem::take(&mut self.pending_epoch_secrets);
+        let persisted_edit_revisions = std::mem::take(&mut self.pending_edit_revisions);
         ingest_bundles_into_directory(
             &snapshot.peer_bundles,
             &mut peer_trust,
             &mut verified_safety_peers,
             &server_scope,
-            self.trust_store.as_deref(),
+            self.trust_store.as_ref(),
+            Some(self.rt.handle()),
             Some(&conn.voice_crypto),
         );
 
@@ -228,6 +239,11 @@ impl AppController {
             server_name: snapshot.server_name,
             me: user,
             user_identity,
+            invite_code: None,
+            banned_users: snapshot.banned_users,
+            prekey_secrets,
+            active_prekey,
+            prekey_grace_count,
             keyring,
             peer_trust,
             verified_safety_peers,
@@ -235,6 +251,10 @@ impl AppController {
             epoch_prev_hashes: persisted_prev_hashes,
             epoch_rosters: HashMap::new(),
             known_server_epochs,
+            persisted_epoch_secrets,
+            proposed_epoch_keys: HashMap::new(),
+            edit_revisions: persisted_edit_revisions,
+            pending_banner_notice: None,
             loaded_history_channels: HashSet::new(),
             history_exhausted_channels: HashSet::new(),
             history_load_inflight: HashMap::new(),
@@ -250,6 +270,7 @@ impl AppController {
             queued_kick_rotations: VecDeque::new(),
             last_paced_rotation_at: now - Duration::from_secs(1),
             epoch_proposal_inflight: HashMap::new(),
+            pending_epoch_rechecks: HashMap::new(),
             pending_outgoing: HashMap::new(),
             pending_decrypt_raw: Vec::new(),
             pending_history_raw: HashMap::new(),

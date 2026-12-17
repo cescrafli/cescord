@@ -195,9 +195,8 @@ pub(crate) fn render_profile_popover(
                                 });
                                 sess.ui.selected_profile_popover = None;
                             }
-                            if sess.me.role.can_moderate_messages()
-                                && user.online
-                                && ui.add(Button::new("Kick").fill(STATUS_DND)).clicked()
+                            if sess.me.role.can_moderate_target(user.role)
+                                && ui.add(Button::new("Kick & Ban").fill(STATUS_DND)).clicked()
                             {
                                 sess.conn.send(ControlClientFrame::KickUser {
                                     user_id: user.id,
@@ -206,6 +205,28 @@ pub(crate) fn render_profile_popover(
                                 sess.ui.selected_profile_popover = None;
                             }
                         });
+                        if sess.me.role == Role::KetuaTongkrongan {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if user.role == Role::Warga
+                                    && ui.small_button("Promote Moderator").clicked()
+                                {
+                                    sess.conn.send(ControlClientFrame::SetUserRole {
+                                        user_id: user.id,
+                                        role: Role::Hansip,
+                                    });
+                                    sess.ui.selected_profile_popover = None;
+                                } else if user.role == Role::Hansip
+                                    && ui.small_button("Demote to Member").clicked()
+                                {
+                                    sess.conn.send(ControlClientFrame::SetUserRole {
+                                        user_id: user.id,
+                                        role: Role::Warga,
+                                    });
+                                    sess.ui.selected_profile_popover = None;
+                                }
+                            });
+                        }
                     }
                 });
         });

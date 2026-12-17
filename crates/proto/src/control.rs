@@ -1,5 +1,6 @@
 use crate::e2ee::{
-    AuthProof, GroupEpochProposal, PublicIdentityKeys, SignedGroupEpoch, UserPublicBundle,
+    AuthProof, GroupEpochProposal, PublicIdentityKeys, SignedGroupEpoch, SignedPrekeyBundle,
+    UserPublicBundle,
 };
 use crate::text::{EncryptedChatMessage, EncryptedChatPayload};
 use crate::types::{
@@ -47,6 +48,63 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
+/// Zeroizing 256-bit session token wrapper preserving transparent `postcard` wire representation.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct SecretToken([u8; 32]);
+
+impl SecretToken {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Deref for SecretToken {
+    type Target = [u8; 32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for SecretToken {
+    fn from(value: [u8; 32]) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"[REDACTED_TOKEN]\"")
+    }
+}
+
+/// Banned user entry exposed to moderators/owners for LAN unban management.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BannedUserInfo {
+    pub user_id: UserId,
+    pub username: String,
+    pub display_name: String,
+    pub reason: String,
+    pub banned_by: String,
+    pub banned_at_ms: u64,
+}
+
+/// Correlation scope for non-fatal server action rejections so errors never wipe unrelated client queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionErrorScope {
+    General,
+    EpochProposal(ChannelId),
+    HistoryLoad(ChannelId),
+    CreateGuild,
+    CreateChannel,
+    OpenDm,
+}
+
 /// First unencrypted handshake frame sent by client with ephemeral X25519 + ML-KEM-768 keys.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -77,6 +135,7 @@ pub struct ServerSnapshot {
     pub users: Vec<UserProfile>,
     pub peer_bundles: Vec<UserPublicBundle>,
     pub active_channel_epochs: Vec<(ChannelId, EpochId)>,
+    pub banned_users: Vec<BannedUserInfo>,
 }
 
 /// Authenticated TCP Control + Text Plane requests.
@@ -86,8 +145,10 @@ pub enum ControlClientFrame {
         username: String,
         display_name: String,
         password: SecretString,
+        invite_code: SecretString,
         duck_color: [u8; 3],
         public_keys: PublicIdentityKeys,
+        signed_prekey: SignedPrekeyBundle,
         auth_proof: AuthProof,
     },
     Login {
@@ -96,9 +157,12 @@ pub enum ControlClientFrame {
         auth_proof: AuthProof,
     },
     LoginWithToken {
-        token: [u8; 32],
+        token: SecretToken,
         auth_proof: AuthProof,
     },
+    PublishSignedPrekey(SignedPrekeyBundle),
+    GetInviteCode,
+    RotateInviteCode,
     SendMessage {
         channel_id: ChannelId,
         envelope: EncryptedChatPayload,
@@ -201,13 +265,21 @@ pub enum ControlClientFrame {
 pub enum ControlServerFrame {
     AuthOk {
         user: UserProfile,
-        token: [u8; 32],
+        token: SecretToken,
         snapshot: ServerSnapshot,
         udp_session_id: u64,
         udp_port: u16,
     },
     AuthError(String),
     ActionError(String),
+    ScopedActionError {
+        scope: ActionErrorScope,
+        message: String,
+    },
+    InviteCodeInfo {
+        invite_code: SecretString,
+    },
+    BannedUsersUpdated(Vec<BannedUserInfo>),
     PeerBundleUpdated(UserPublicBundle),
     PresenceDelta {
         user: UserProfile,

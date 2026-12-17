@@ -3,7 +3,7 @@ use redb::{
     WriteTransaction,
 };
 
-pub const CLIENT_SCHEMA_VERSION: u32 = 6;
+pub const CLIENT_SCHEMA_VERSION: u32 = 7;
 
 pub const CLIENT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("client_meta");
 pub const TRUSTED_SERVERS_TABLE: TableDefinition<&str, &[u8; 32]> =
@@ -20,6 +20,15 @@ pub const EPOCH_HASHES_TABLE: TableDefinition<(&str, u64, u64), &[u8; 32]> =
     TableDefinition::new("epoch_hashes");
 pub const EPOCH_CHAIN_V6_TABLE: TableDefinition<(&str, u64, u64), &[u8; 64]> =
     TableDefinition::new("epoch_chain_v6");
+/// Per-identity DPAPI-sealed signed prekey ring (`(server_scope_or_addr, lower_username)` -> sealed ring).
+pub const PREKEY_RING_DPAPI_TABLE: TableDefinition<(&str, &str), &[u8]> =
+    TableDefinition::new("prekey_ring_dpapi_v7");
+/// Local DPAPI-sealed cache of channel epoch secrets (`(server_scope, channel_id, epoch_id)` -> sealed `[u8; 32]`).
+pub const EPOCH_SECRETS_DPAPI_TABLE: TableDefinition<(&str, u64, u64), &[u8]> =
+    TableDefinition::new("epoch_secrets_dpapi_v7");
+/// Persisted monotonic edit ledger (`(server_scope, channel_id, message_id)` -> `(max_edit_rev, max_signed_at_ms)`).
+pub const MESSAGE_EDIT_LEDGER_TABLE: TableDefinition<(&str, u64, u64), (u32, u64)> =
+    TableDefinition::new("msg_edit_ledger_v7");
 
 pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
     if let Ok(rtx) = db.begin_read()
@@ -60,6 +69,15 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
         let _ = wtx
             .open_table(EPOCH_CHAIN_V6_TABLE)
             .map_err(|e| e.to_string())?;
+        let _ = wtx
+            .open_table(PREKEY_RING_DPAPI_TABLE)
+            .map_err(|e| e.to_string())?;
+        let _ = wtx
+            .open_table(EPOCH_SECRETS_DPAPI_TABLE)
+            .map_err(|e| e.to_string())?;
+        let _ = wtx
+            .open_table(MESSAGE_EDIT_LEDGER_TABLE)
+            .map_err(|e| e.to_string())?;
 
         let ver = meta
             .get("schema_version")
@@ -92,6 +110,13 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
                     .open_table(CLIENT_META_TABLE)
                     .map_err(|e| e.to_string())?;
                 m2.insert(
+                    "schema_version",
+                    CLIENT_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Some(6) => {
+                meta.insert(
                     "schema_version",
                     CLIENT_SCHEMA_VERSION.to_le_bytes().as_slice(),
                 )

@@ -29,6 +29,13 @@ impl Role {
     pub fn can_moderate_messages(self) -> bool {
         matches!(self, Self::KetuaTongkrongan | Self::Hansip)
     }
+
+    pub fn can_moderate_target(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::KetuaTongkrongan, Self::Hansip | Self::Warga) | (Self::Hansip, Self::Warga)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,6 +11,8 @@ pub enum VoicePayloadKind {
         data: Vec<u8>,
     },
     Soundboard(SoundEffect),
+    /// Explicitly terminates an active talkspurt so jitter/PLC drains cleanly without buzz.
+    EndOfSpeech,
 }
 
 /// End-to-end encrypted audio frame relayed blindly by the UDP server and Ed25519-signed by the sender.

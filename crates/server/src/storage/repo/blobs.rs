@@ -174,9 +174,8 @@ impl<'a> BlobsRepo<'a> {
         Ok(rec)
     }
 
-    /// Checks multi-channel ACLs, verifies BLAKE3 digest in 64 KiB streaming reads,
-    /// and returns an open rewound file handle without buffering 8 MiB in heap.
-    pub fn open_verified_blob_for_user(
+    /// Checks multi-channel ACLs and opens the blob file handle for single-pass verified chunk streaming.
+    pub fn open_blob_for_streaming_user(
         &self,
         hash: &[u8; 32],
         user_id: UserId,
@@ -185,8 +184,24 @@ impl<'a> BlobsRepo<'a> {
         let disk_path = self
             .attachments_dir
             .join(format!("{}.bin", hex_blake3(hash)));
-        let mut f =
-            fs::File::open(&disk_path).map_err(|e| format!("Gagal buka blob lampiran: {e}"))?;
+        let f = fs::File::open(&disk_path).map_err(|e| format!("Gagal buka blob lampiran: {e}"))?;
+        let md = f
+            .metadata()
+            .map_err(|e| format!("Gagal cek ukuran blob lampiran: {e}"))?;
+        if md.len() != rec.meta.size_bytes {
+            return Err("Ukuran file lampiran di disk tidak cocok dengan metadata.".into());
+        }
+        Ok((rec.meta, f))
+    }
+
+    /// Checks multi-channel ACLs, verifies BLAKE3 digest in 64 KiB streaming reads,
+    /// and returns an open rewound file handle without buffering 8 MiB in heap.
+    pub fn open_verified_blob_for_user(
+        &self,
+        hash: &[u8; 32],
+        user_id: UserId,
+    ) -> Result<(AttachmentMeta, fs::File), String> {
+        let (meta, mut f) = self.open_blob_for_streaming_user(hash, user_id)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
         loop {
@@ -203,7 +218,7 @@ impl<'a> BlobsRepo<'a> {
         }
         f.seek(SeekFrom::Start(0))
             .map_err(|e| format!("Gagal rewind blob lampiran: {e}"))?;
-        Ok((rec.meta, f))
+        Ok((meta, f))
     }
 
     /// Checks multi-channel ACLs BEFORE reading up to 8 MiB from disk.

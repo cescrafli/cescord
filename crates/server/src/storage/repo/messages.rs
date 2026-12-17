@@ -22,9 +22,13 @@ impl<'a> MessagesRepo<'a> {
         envelope: EncryptedChatPayload,
         blob_hashes: Vec<[u8; 32]>,
     ) -> Result<(ChannelInfo, EncryptedChatMessage), String> {
+        let msg_check = "Pesan E2EE wajib memakai Channel Epoch Key >= 1.";
         validate_chat_payload(&envelope)?;
+        if envelope.edit_revision != 0 {
+            return Err("Pesan baru wajib memiliki edit_revision == 0.".into());
+        }
         if envelope.epoch == 0 {
-            return Err("Pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
+            return Err(msg_check.into());
         }
         if blob_hashes.len() > MAX_BLOBS_PER_MESSAGE {
             return Err("Jumlah lampiran per pesan melebihi batas.".into());
@@ -120,6 +124,9 @@ impl<'a> MessagesRepo<'a> {
         envelope: EncryptedChatPayload,
     ) -> Result<(ChannelInfo, u64), String> {
         validate_chat_payload(&envelope)?;
+        if envelope.edit_revision == 0 {
+            return Err("Edit pesan wajib memiliki edit_revision >= 1.".into());
+        }
         if envelope.epoch == 0 {
             return Err("Edit pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
         }
@@ -163,6 +170,17 @@ impl<'a> MessagesRepo<'a> {
             drop(raw);
             if msg.sender_id != actor.id || msg.sender_id == 0 {
                 return Err("Hanya pengirim asli yang dapat mengedit pesan.".into());
+            }
+            let prev_rev = match &msg.payload {
+                MessageBody::E2ee(prev) => prev.edit_revision,
+                MessageBody::SystemNotice(_) => {
+                    return Err("Pesan sistem tidak dapat diedit.".into());
+                }
+            };
+            if envelope.edit_revision <= prev_rev {
+                return Err(
+                    "Revisi edit pesan harus lebih tinggi daripada versi sebelumnya.".into(),
+                );
             }
             msg.payload = MessageBody::E2ee(envelope);
             msg.edited_at_ms = Some(edited_at);

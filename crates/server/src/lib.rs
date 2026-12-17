@@ -21,6 +21,7 @@ use crate::voice_relay::run_udp_relay;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{RwLock, Semaphore, watch};
@@ -40,6 +41,10 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn recent_audit_events(&self) -> Vec<SecurityAuditEvent> {
         self.state.audit.snapshot()
+    }
+
+    pub fn invite_code(&self) -> Result<String, String> {
+        self.state.storage.users().get_invite_code()
     }
 
     pub fn shutdown(&mut self) {
@@ -72,8 +77,16 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
     let data_dir_for_open = config.data_dir.clone();
     let server_name = config.server_name.clone();
     let orphan_ttl = config.limits.orphan_blob_ttl_ms;
+    let initial_invite = config.initial_invite_code.clone();
+    let dpapi_machine = config.dpapi_local_machine;
     let (storage, identity) = tokio::task::spawn_blocking(move || {
-        ServerStorage::open(&data_dir_for_open, server_name, orphan_ttl)
+        ServerStorage::open_with_options(
+            &data_dir_for_open,
+            server_name,
+            orphan_ttl,
+            initial_invite,
+            dpapi_machine,
+        )
     })
     .await
     .map_err(|e| format!("Gagal join storage init worker: {e}"))??;
@@ -101,6 +114,8 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         identity,
         udp_port,
         limits: config.limits,
+        allow_open_registration: config.allow_open_registration,
+        global_upload_bytes_inflight: Arc::new(AtomicUsize::new(0)),
         connection_semaphore: Arc::new(Semaphore::new(max_conns)),
         argon2_semaphore: Arc::new(Semaphore::new(max_argon2)),
         handshake_semaphore: Arc::new(Semaphore::new(max_handshakes)),
@@ -138,6 +153,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
                     let st = Arc::clone(&gc_state);
                     let ttl = st.limits.orphan_blob_ttl_ms;
                     let _ = tokio::task::spawn_blocking(move || {
+                        let _ = st.storage.users().gc_expired_sessions();
                         st.storage.blobs().gc_orphan_blobs(ttl)
                     }).await;
                 }

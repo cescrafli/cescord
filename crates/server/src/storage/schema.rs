@@ -3,7 +3,7 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION_CURRENT: u32 = 7;
+pub const SCHEMA_VERSION_CURRENT: u32 = 8;
 
 pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("users");
@@ -92,6 +92,22 @@ pub fn now_unix_ms() -> u64 {
 
 pub fn hex_blake3(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Generates a 128-bit CSPRNG invite code formatted as `XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`.
+pub fn generate_invite_code() -> Result<String, String> {
+    let raw = cescord_crypto::auth::random_bytes::<16>()?;
+    let mut out = String::with_capacity(35);
+    for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+        if idx > 0 {
+            out.push('-');
+        }
+        for b in chunk {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02X}");
+        }
+    }
+    Ok(out)
 }
 
 pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, String> {

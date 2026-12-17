@@ -144,12 +144,12 @@ impl CesCordApp {
                     }
 
                     if sess.ui.show_voice_stage {
-                        voice_stage::render_voice_stage(sess, ui);
+                        voice_stage::render_voice_stage(sess, ui, &mut banner);
                     } else {
                         chat::render_chat_stage(sess, &mut self.caches, ui, &mut banner);
-                        if banner.is_none() {
-                            self.controller.banner_message = None;
-                        }
+                    }
+                    if banner.is_none() {
+                        self.controller.banner_message = None;
                     }
 
                     modals::render_workspace_modals(sess, &ctx, &data_root);

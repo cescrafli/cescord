@@ -13,8 +13,8 @@ use cescord_crypto::transport::{
 };
 use cescord_proto::codec::decode_client_frame;
 use cescord_proto::{
-    ChannelKind, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
-    Role,
+    ActionErrorScope, ChannelKind, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN,
+    MAX_SERVER_FRAME_LEN, Role,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub async fn run_tcp_accept_loop(
                     );
                     continue;
                 };
-                if !limiter.check(peer_addr.ip()).await {
+                if !limiter.check(peer_addr.ip()) {
                     state.audit.record(
                         SecurityEventKind::HandshakeRateLimited,
                         format!("Rate limited {}", peer_addr.ip()),
@@ -213,8 +213,10 @@ async fn handle_tcp_client(
             username,
             display_name,
             password,
+            invite_code,
             duck_color,
             public_keys,
+            signed_prekey,
             auth_proof,
         } => {
             let _permit = state
@@ -228,8 +230,11 @@ async fn handle_tcp_client(
                     &username,
                     &display_name,
                     &password,
+                    &invite_code,
+                    st_clone.allow_open_registration,
                     duck_color,
                     &public_keys,
+                    &signed_prekey,
                     &transcript_hash,
                     &auth_proof,
                 )
@@ -283,7 +288,7 @@ async fn handle_tcp_client(
         }
         ControlClientFrame::LoginWithToken { token, auth_proof } => {
             let st_clone = Arc::clone(&state);
-            let tok_copy = zeroize::Zeroizing::new(token);
+            let tok_copy = zeroize::Zeroizing::new(*token.as_bytes());
             let res = tokio::task::spawn_blocking(move || {
                 st_clone.storage.users().login_token_signed(
                     &tok_copy,
@@ -373,10 +378,13 @@ async fn handle_tcp_client(
     state.broadcast_presence_delta(user_profile.id).await;
 
     let mut bucket = TokenBucket::new(40.0);
+    let mut rekey_bucket = TokenBucket::new(8.0);
     let mut pending_uploads: HashMap<u64, PendingUpload> = HashMap::new();
     let mut download_tasks: JoinSet<()> = JoinSet::new();
     let download_semaphore = Arc::new(Semaphore::new(2));
     let idle_dur = Duration::from_secs(state.limits.idle_timeout_secs);
+    let mut upload_gc_ticker = tokio::time::interval(Duration::from_secs(30));
+    upload_gc_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let raw = tokio::select! {
@@ -387,6 +395,10 @@ async fn handle_tcp_client(
                 continue;
             }
             _ = evict.notified() => break,
+            _ = upload_gc_ticker.tick() => {
+                pending_uploads.retain(|_, u| u.started_at.elapsed() <= Duration::from_secs(60));
+                continue;
+            }
             Some(_) = download_tasks.join_next(), if !download_tasks.is_empty() => continue,
             res = tokio::time::timeout(idle_dur, tcp_rx.recv_raw()) => match res {
                 Ok(Ok(r)) => r,
@@ -423,6 +435,21 @@ async fn handle_tcp_client(
             Err(ctrl) => *ctrl,
         };
 
+        // Never drop `RekeyNotice` under `bucket`: sender already ratcheted `tcp_tx`, so `tcp_rx`
+        // must always stay synchronized; excessive rekey floods close the session via `rekey_bucket`.
+        if let ControlClientFrame::RekeyNotice = control_frame {
+            tcp_rx.ratchet();
+            let _ = out_tx.send(ControlServerFrame::RekeyAck).await;
+            if !rekey_bucket.allow(8.0, 0.5) {
+                state.audit.record(
+                    SecurityEventKind::ActionRateLimited,
+                    format!("Rekey flood disconnect UID {}", user_profile.id),
+                );
+                break;
+            }
+            continue;
+        }
+
         if !matches!(control_frame, ControlClientFrame::Ping(_)) && !bucket.allow(40.0, 15.0) {
             state.audit.record(
                 SecurityEventKind::ActionRateLimited,
@@ -440,16 +467,85 @@ async fn handle_tcp_client(
             ControlClientFrame::Ping(ts) => {
                 let _ = out_tx.send(ControlServerFrame::Pong(ts)).await;
             }
-            ControlClientFrame::RekeyNotice => {
-                tcp_rx.ratchet();
-                let _ = out_tx.send(ControlServerFrame::RekeyAck).await;
+            ControlClientFrame::PublishSignedPrekey(spk) => {
+                let st = Arc::clone(&state);
+                let uid = user_profile.id;
+                let res = tokio::task::spawn_blocking(move || {
+                    st.storage.users().update_signed_prekey(uid, spk)
+                })
+                .await
+                .map_err(|e| e.to_string());
+                match res {
+                    Ok(Ok(bundle)) => {
+                        state
+                            .broadcast(ControlServerFrame::PeerBundleUpdated(bundle))
+                            .await;
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    }
+                }
+            }
+            ControlClientFrame::GetInviteCode => {
+                if user_profile.role != Role::KetuaTongkrongan {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(
+                            "Hanya Ketua Tongkrongan yang dapat melihat kode undangan.".into(),
+                        ))
+                        .await;
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || st.storage.users().get_invite_code())
+                    .await
+                    .map_err(|e| e.to_string());
+                match res {
+                    Ok(Ok(code)) => {
+                        let _ = out_tx
+                            .send(ControlServerFrame::InviteCodeInfo {
+                                invite_code: code.into(),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    }
+                }
+            }
+            ControlClientFrame::RotateInviteCode => {
+                if user_profile.role != Role::KetuaTongkrongan {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(
+                            "Hanya Ketua Tongkrongan yang dapat merotasi kode undangan.".into(),
+                        ))
+                        .await;
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let res =
+                    tokio::task::spawn_blocking(move || st.storage.users().rotate_invite_code())
+                        .await
+                        .map_err(|e| e.to_string());
+                match res {
+                    Ok(Ok(code)) => {
+                        let _ = out_tx
+                            .send(ControlServerFrame::InviteCodeInfo {
+                                invite_code: code.into(),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    }
+                }
             }
             ControlClientFrame::CreateGuild { name, motto } => {
                 if !user_profile.role.can_manage_channels() {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(
-                            "Hanya Owner/Moderator yang boleh membuat server baru.".into(),
-                        ))
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::CreateGuild,
+                            message: "Hanya Owner/Moderator yang boleh membuat server baru.".into(),
+                        })
                         .await;
                     continue;
                 }
@@ -462,8 +558,13 @@ async fn handle_tcp_client(
 
                 match res {
                     Ok(Ok(g)) => state.broadcast(ControlServerFrame::GuildCreated(g)).await,
-                    Ok(Err(e)) | Err(e) => {
-                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    Ok(Err(message)) | Err(message) => {
+                        let _ = out_tx
+                            .send(ControlServerFrame::ScopedActionError {
+                                scope: ActionErrorScope::CreateGuild,
+                                message,
+                            })
+                            .await;
                     }
                 }
             }
@@ -476,9 +577,10 @@ async fn handle_tcp_client(
             } => {
                 if !user_profile.role.can_manage_channels() {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(
-                            "Hanya Owner/Moderator yang boleh buat channel.".into(),
-                        ))
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::CreateChannel,
+                            message: "Hanya Owner/Moderator yang boleh buat channel.".into(),
+                        })
                         .await;
                     continue;
                 }
@@ -497,8 +599,13 @@ async fn handle_tcp_client(
                             .broadcast(ControlServerFrame::ChannelCreated(ch))
                             .await;
                     }
-                    Ok(Err(e)) | Err(e) => {
-                        let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
+                    Ok(Err(message)) | Err(message) => {
+                        let _ = out_tx
+                            .send(ControlServerFrame::ScopedActionError {
+                                scope: ActionErrorScope::CreateChannel,
+                                message,
+                            })
+                            .await;
                     }
                 }
             }
@@ -575,6 +682,15 @@ async fn handle_tcp_client(
                 state
                     .kick_and_ban_user(user_id, &user_profile.display_name, &reason)
                     .await;
+                let st_b = Arc::clone(&state);
+                if let Ok(Ok(banned)) =
+                    tokio::task::spawn_blocking(move || st_b.storage.users().list_banned_users())
+                        .await
+                {
+                    state
+                        .broadcast_to_moderators(ControlServerFrame::BannedUsersUpdated(banned))
+                        .await;
+                }
             }
             ControlClientFrame::UnbanUser { user_id } => {
                 if user_profile.role != Role::KetuaTongkrongan {
@@ -597,6 +713,18 @@ async fn handle_tcp_client(
                             format!("UID {user_id} unbanned by {}", user_profile.display_name),
                         );
                         state.broadcast_presence_delta(user_id).await;
+                        let st_b = Arc::clone(&state);
+                        if let Ok(Ok(banned)) = tokio::task::spawn_blocking(move || {
+                            st_b.storage.users().list_banned_users()
+                        })
+                        .await
+                        {
+                            state
+                                .broadcast_to_moderators(ControlServerFrame::BannedUsersUpdated(
+                                    banned,
+                                ))
+                                .await;
+                        }
                     }
                     Ok(Err(e)) | Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;

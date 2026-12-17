@@ -6,9 +6,12 @@ use crate::ui::theme::{
     STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
 use cescord_client_core::core::state::{ActiveSession, SettingsTab};
-use cescord_client_core::core::{apply_voice_devices, ensure_channel_epoch, set_mic_test_enabled};
+use cescord_client_core::core::{
+    apply_voice_devices, ensure_channel_epoch, purge_local_epoch_cache_now,
+    rotate_my_signed_prekey_now, set_mic_test_enabled,
+};
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
-use cescord_proto::ControlClientFrame;
+use cescord_proto::{ControlClientFrame, Role};
 use egui::{
     Align, Button, Color32, Frame, Layout, Panel, Rect, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
@@ -188,6 +191,66 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     });
                 }
             });
+
+            if sess.me.role == Role::KetuaTongkrongan {
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("SERVER INVITE CODE (128-BIT)")
+                        .size(11.0)
+                        .strong()
+                        .color(ACCENT_QUANTUM),
+                );
+                ui.horizontal(|ui| {
+                    if let Some(ref code) = sess.invite_code {
+                        ui.label(RichText::new(code).monospace().strong().color(TEXT_PRIMARY));
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(code.clone());
+                        }
+                    } else if ui
+                        .add(Button::new("Load Invite Code").fill(ACCENT_BLURPLE))
+                        .clicked()
+                    {
+                        sess.conn.send(ControlClientFrame::GetInviteCode);
+                    }
+                    if ui.small_button("Rotate Invite Code").clicked() {
+                        sess.conn.send(ControlClientFrame::RotateInviteCode);
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("BANNED USERS MANAGEMENT")
+                        .size(11.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                if sess.banned_users.is_empty() {
+                    ui.label(
+                        RichText::new("Belum ada akun yang diblokir.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    let mut unban_uid = None;
+                    for b in &sess.banned_users {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "@{} ({}) - {}",
+                                b.username, b.display_name, b.reason
+                            ));
+                            if ui.small_button("Unban").clicked() {
+                                unban_uid = Some(b.user_id);
+                            }
+                        });
+                    }
+                    if let Some(uid) = unban_uid {
+                        sess.conn
+                            .send(ControlClientFrame::UnbanUser { user_id: uid });
+                    }
+                }
+            }
         });
 }
 
@@ -393,22 +456,31 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
             );
             ui.add_space(8.0);
             ui.label(
-                "Key Exchange (KEM)   : X25519 + NIST FIPS 203 ML-KEM-768 (Transport & Group Wrap)",
+                "Key Exchange (KEM)   : X25519 + NIST FIPS 203 ML-KEM-768 via Rotating SignedPrekey",
             );
             ui.label(
-                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Handshake, Epoch & v7 New/Edit Chat)",
+                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth, Epoch & EditRev Bind v8)",
             );
             ui.label(
-                "E2EE Text & Voice     : Epoch KEM + 128B Padded Text + Ed25519 Voice (ChaCha20-Poly1305)",
+                "E2EE Text & Voice     : Bounded BLAKE3 Ratchet + 128B Padding (ChaCha20-Poly1305)",
             );
             ui.label(
-                "Dual-Level TOFU       : Server Pinning + Per-User Bundle Pinning + Sealed Key Vault",
+                "Dual-Level TOFU       : Server & Peer Bundles + DPAPI Prekey Ring & Cache Vault",
             );
             ui.add_space(10.0);
             ui.label(RichText::new(format!("My User TOFU FP      : {my_fp}")).strong());
             ui.label(RichText::new(format!("Server TOFU FP       : {short_fp}")).strong());
             ui.label(RichText::new(hex_fp).monospace().size(11.0).color(TEXT_MUTED));
             ui.add_space(10.0);
+            let active_pk_id = sess
+                .active_prekey
+                .as_ref()
+                .map(|p| format!("#{}", p.prekey_id))
+                .unwrap_or_else(|| "-".into());
+            ui.label(format!(
+                "Signed Prekey Status    : {active_pk_id} ({} grace key aktif)",
+                sess.prekey_grace_count
+            ));
             ui.label(format!("Transport Ratchet Epoch : #{}", sess.rekey_epoch));
             ui.label(format!("Channel Group Epoch     : #{group_epoch}"));
             ui.horizontal(|ui| {
@@ -423,6 +495,18 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
                     .clicked()
                 {
                     ensure_channel_epoch(sess, sess.selected_channel, true);
+                }
+                if ui
+                    .add(Button::new("Rotate Signed Prekey").fill(ACCENT_BLURPLE))
+                    .clicked()
+                {
+                    rotate_my_signed_prekey_now(sess);
+                }
+                if ui
+                    .add(Button::new("Purge Local Epoch Cache").fill(STATUS_DND))
+                    .clicked()
+                {
+                    purge_local_epoch_cache_now(sess);
                 }
             });
 

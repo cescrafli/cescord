@@ -3,6 +3,7 @@ use crate::storage::schema::{
     StoredUser, USER_BUNDLES_TABLE, USERS_TABLE, encode_row, now_unix_ms,
 };
 use cescord_crypto::group_keys::{group_proposal_hash, verify_epoch_proposal_signature};
+use cescord_proto::codec::validate_v8_epoch_proposal;
 use cescord_proto::{
     ChannelId, ChannelInfo, ChannelKind, EpochId, GroupEpochProposal, MAX_MEMBERS_PER_EPOCH, Role,
     SignedGroupEpoch, UserPublicBundle,
@@ -28,12 +29,7 @@ impl<'a> EpochsRepo<'a> {
         &self,
         proposal: GroupEpochProposal,
     ) -> Result<EpochCasOutcome, String> {
-        if proposal.expected_prev_epoch.checked_add(1) != Some(proposal.new_epoch) {
-            return Err("Nomor epoch harus meningkat tepat +1 tanpa overflow.".into());
-        }
-        if proposal.envelopes.is_empty() || proposal.envelopes.len() > MAX_MEMBERS_PER_EPOCH {
-            return Err("Jumlah penerima epoch di luar batas.".into());
-        }
+        validate_v8_epoch_proposal(&proposal)?;
 
         // Phase 1 (read-only): validate membership, bans, and CPU-heavy ML-DSA-65 signature
         // OUTSIDE the global `redb` write transaction lock.
@@ -114,7 +110,7 @@ impl<'a> EpochsRepo<'a> {
                     .ok_or_else(|| "Bundle kunci publik pengusul tidak terdaftar.".to_string())?;
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
             };
-            verify_epoch_proposal_signature(&proposal, &proposer_bundle.keys)?;
+            verify_epoch_proposal_signature(&proposal, &proposer_bundle.keys, false)?;
             (ch, proposer_user, proposed_members)
         };
 

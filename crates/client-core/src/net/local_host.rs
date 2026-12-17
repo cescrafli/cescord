@@ -89,15 +89,33 @@ fn bind_kill_on_close_job(child: &Child) -> isize {
 fn find_server_binary() -> Result<PathBuf, String> {
     let bin_name = "cescord-server.exe";
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(6) {
-            let candidate = ancestor.join(bin_name);
-            if candidate.is_file() {
-                return Ok(candidate);
+        #[cfg(not(debug_assertions))]
+        {
+            if let Some(dir) = exe.parent() {
+                let candidate = dir.join(bin_name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            for ancestor in exe.ancestors().skip(1).take(6) {
+                if !ancestor
+                    .components()
+                    .any(|c| c.as_os_str() == std::ffi::OsStr::new("target"))
+                {
+                    break;
+                }
+                let candidate = ancestor.join(bin_name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
             }
         }
     }
     Err(format!(
-        "Binary '{bin_name}' tidak ditemukan di folder aplikasi atau target build. Bangun dengan `cargo build --workspace` terlebih dahulu."
+        "Binary '{bin_name}' tidak ditemukan di folder aplikasi. Pastikan '{bin_name}' berada tepat di sebelah executable client."
     ))
 }
 

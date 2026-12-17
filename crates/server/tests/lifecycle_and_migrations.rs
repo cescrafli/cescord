@@ -3,10 +3,11 @@ use cescord_crypto::e2ee_text::{
     ChatOpContext, decrypt_attachment_bytes, encrypt_attachment_bytes, seal_chat_payload,
 };
 use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash};
-use cescord_crypto::identity::HybridUserIdentity;
+use cescord_crypto::identity::{HybridUserIdentity, generate_signed_prekey};
 use cescord_proto::{
     AttachmentMeta, ChannelInfo, ChannelKind, EncryptedChatMessage, GuildInfo,
-    MAX_SERVER_FRAME_LEN, MessageBody, PlainChatContent, ReactionCount, SignedGroupEpoch,
+    MAX_SERVER_FRAME_LEN, MessageBody, PlainChatContent, PublicIdentityKeys, ReactionCount,
+    SignedGroupEpoch,
 };
 use cescord_server::storage::ServerStorage;
 use cescord_server::storage::repo::epochs::EpochCasOutcome;
@@ -186,16 +187,52 @@ struct LegacyV5MessageSer {
     reactions: Vec<ReactionCount>,
 }
 
+#[derive(Serialize)]
+struct LegacyV7UserBundleSer {
+    user_id: u64,
+    key_version: u64,
+    keys: PublicIdentityKeys,
+}
+
+#[derive(Serialize)]
+struct LegacyV7WrappedMemberKeySer {
+    recipient_id: u64,
+    recipient_fp: [u8; 32],
+    sender_x25519_epk: [u8; 32],
+    mlkem768_ct: Vec<u8>,
+    wrapped_epoch_secret: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct LegacyV7GroupEpochProposalSer {
+    channel_id: u64,
+    expected_prev_epoch: u64,
+    prev_epoch_hash: [u8; 32],
+    new_epoch: u64,
+    proposer_id: u64,
+    proposer_fp: [u8; 32],
+    roster_hash: [u8; 32],
+    envelopes: Vec<LegacyV7WrappedMemberKeySer>,
+    ed25519_sig: Vec<u8>,
+    mldsa65_sig: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct LegacyV7SignedGroupEpochSer {
+    proposal: LegacyV7GroupEpochProposalSer,
+    confirmed_at_ms: u64,
+}
+
 #[test]
-fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
+fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
     let dir_v2 = TempDir::new("mig_v2");
     let v2_path = dir_v2.0.join("cescord_server_v2.redb");
     seed_legacy_db(&v2_path, None, false);
 
     let (storage_v2, _) = ServerStorage::open(&dir_v2.0, "MigratedV2".into(), 60_000)
-        .expect("v2 -> v7 migration must succeed");
-    assert!(dir_v2.0.join("cescord_server_v7.redb").exists());
-    assert!(!dir_v2.0.join("cescord_server_v7.redb.migrating").exists());
+        .expect("v2 -> v8 migration must succeed");
+    assert!(dir_v2.0.join("cescord_server_v8.redb").exists());
+    assert!(!dir_v2.0.join("cescord_server_v8.redb.migrating").exists());
 
     let msgs = storage_v2.messages().load_messages(2, None, 50).unwrap();
     assert_eq!(
@@ -214,16 +251,16 @@ fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
     seed_legacy_db(&v3_path, Some(3), true);
 
     let (storage_v3, _) = ServerStorage::open(&dir_v3.0, "MigratedV3".into(), 60_000)
-        .expect("v3 -> v7 migration must succeed");
-    assert!(dir_v3.0.join("cescord_server_v7.redb").exists());
+        .expect("v3 -> v8 migration must succeed");
+    assert!(dir_v3.0.join("cescord_server_v8.redb").exists());
     let epochs = storage_v3.epochs().load_channel_epochs(2, 0).unwrap();
     assert!(
         epochs.is_empty(),
-        "v3 unchained epochs must reset cleanly for v7 hash-chain"
+        "v3 unchained epochs must reset cleanly for v8 hash-chain"
     );
 
-    // Verify v5 -> v7 migration preserves SystemNotice, clears legacy v5 unsigned E2EE messages,
-    // and auto-upgrades legacy 64-byte plaintext `server_identity.key` into DPAPI `CCSRVDP6`.
+    // Verify v5 -> v8 migration preserves SystemNotice, clears legacy v5 unsigned E2EE messages,
+    // and auto-upgrades legacy 64-byte plaintext `server_identity.key` into DPAPI `CCSRVDP8U`.
     let dir_v5 = TempDir::new("mig_v5");
     let legacy_id = cescord_crypto::identity::HybridServerIdentity::generate().unwrap();
     let expected_fp = legacy_id.fingerprint();
@@ -280,25 +317,26 @@ fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
         w.commit().unwrap();
     }
 
-    let (storage_v7, upgraded_id) =
-        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v7 migration");
+    let (storage_v8, upgraded_id) =
+        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v8 migration");
     assert_eq!(upgraded_id.fingerprint(), expected_fp);
     let key_bytes = fs::read(dir_v5.0.join("server_identity.key")).unwrap();
     assert!(
-        key_bytes.starts_with(b"CCSRVDP6"),
-        "legacy 64B server_identity.key must upgrade atomically to DPAPI CCSRVDP6 format"
+        key_bytes.starts_with(b"CCSRVDP8U"),
+        "legacy 64B server_identity.key must upgrade atomically to DPAPI CCSRVDP8U format"
     );
-    let v7_msgs = storage_v7.messages().load_messages(2, None, 50).unwrap();
-    assert_eq!(v7_msgs.len(), 1);
+    assert!(!storage_v8.users().get_invite_code().unwrap().is_empty());
+    let v8_msgs = storage_v8.messages().load_messages(2, None, 50).unwrap();
+    assert_eq!(v8_msgs.len(), 1);
     assert!(matches!(
-        &v7_msgs[0].payload,
+        &v8_msgs[0].payload,
         MessageBody::SystemNotice(txt) if txt == "Keep v5 notice"
     ));
 
     drop(storage_v2);
     drop(storage_v3);
-    drop(storage_v7);
-    let check_db = Database::open(dir_v5.0.join("cescord_server_v7.redb")).unwrap();
+    drop(storage_v8);
+    let check_db = Database::open(dir_v5.0.join("cescord_server_v8.redb")).unwrap();
     let r = check_db.begin_read().unwrap();
     let meta = r.open_table(META_TABLE).unwrap();
     let ver_bytes = meta.get("schema_version").unwrap().unwrap();
@@ -308,21 +346,63 @@ fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
     drop(r);
     drop(check_db);
 
-    // Explicit v6 -> v7 upgrade preserves hash-chained epochs AND SystemNotice rows while purging v6 E2EE messages.
-    let dir_v6 = TempDir::new("mig_v6");
-    let v6_path = dir_v6.0.join("cescord_server_v6.redb");
-    seed_legacy_db(&v6_path, Some(6), false);
+    // Explicit v7 -> v8 upgrade converts legacy v7 UserPublicBundle & SignedGroupEpoch preserving epoch chain!
+    let dir_v7 = TempDir::new("mig_v7");
+    let v7_path = dir_v7.0.join("cescord_server_v7.redb");
+    seed_legacy_db(&v7_path, Some(7), false);
     let signer = HybridUserIdentity::generate().unwrap();
-    let (_, prop1) =
-        create_epoch_proposal(&signer, 1, 2, 0, [0u8; 32], 1, &[(1, signer.public_keys())])
-            .unwrap();
+    let (_, spk_v8) = generate_signed_prekey(&signer, 1, 1_700_000_000_000).unwrap();
+    let (_, prop1) = create_epoch_proposal(
+        &signer,
+        1,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[(1, signer.public_keys(), spk_v8)],
+    )
+    .unwrap();
     {
-        let db6 = Database::open(&v6_path).unwrap();
-        let w = db6.begin_write().unwrap();
+        let db7 = Database::open(&v7_path).unwrap();
+        let w = db7.begin_write().unwrap();
+        {
+            let mut ub_tbl = w
+                .open_table(cescord_server::storage::schema::USER_BUNDLES_TABLE)
+                .unwrap();
+            let old_b = LegacyV7UserBundleSer {
+                user_id: 1,
+                key_version: 1,
+                keys: signer.public_keys(),
+            };
+            ub_tbl
+                .insert(1, postcard::to_allocvec(&old_b).unwrap().as_slice())
+                .unwrap();
+        }
         {
             let mut ep_tbl = w.open_table(CHANNEL_EPOCHS_TABLE).unwrap();
-            let signed1 = SignedGroupEpoch {
-                proposal: prop1,
+            let signed1 = LegacyV7SignedGroupEpochSer {
+                proposal: LegacyV7GroupEpochProposalSer {
+                    channel_id: prop1.channel_id,
+                    expected_prev_epoch: prop1.expected_prev_epoch,
+                    prev_epoch_hash: prop1.prev_epoch_hash,
+                    new_epoch: prop1.new_epoch,
+                    proposer_id: prop1.proposer_id,
+                    proposer_fp: prop1.proposer_fp,
+                    roster_hash: prop1.roster_hash,
+                    envelopes: prop1
+                        .envelopes
+                        .into_iter()
+                        .map(|e| LegacyV7WrappedMemberKeySer {
+                            recipient_id: e.recipient_id,
+                            recipient_fp: e.recipient_fp,
+                            sender_x25519_epk: e.sender_x25519_epk,
+                            mlkem768_ct: e.mlkem768_ct,
+                            wrapped_epoch_secret: e.wrapped_epoch_secret,
+                        })
+                        .collect(),
+                    ed25519_sig: prop1.ed25519_sig,
+                    mldsa65_sig: prop1.mldsa65_sig,
+                },
                 confirmed_at_ms: 1234,
             };
             ep_tbl
@@ -333,7 +413,7 @@ fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
         }
         {
             let mut mt = w.open_table(MESSAGES_TABLE).unwrap();
-            let notice6 = EncryptedChatMessage {
+            let notice7 = EncryptedChatMessage {
                 id: 1,
                 channel_id: 2,
                 sender_id: 0,
@@ -342,58 +422,37 @@ fn v2_v3_v5_and_v6_databases_plus_plaintext_key_migrate_to_v7_atomically() {
                 timestamp_unix_ms: 1000,
                 edited_at_ms: None,
                 pinned: false,
-                payload: MessageBody::SystemNotice("Keep v6 notice".into()),
+                payload: MessageBody::SystemNotice("Keep v7 notice".into()),
                 reactions: vec![],
             };
-            let old_e2ee6 = EncryptedChatMessage {
-                id: 2,
-                channel_id: 2,
-                sender_id: 1,
-                sender_name: "Alice".into(),
-                sender_color: [200, 100, 100],
-                timestamp_unix_ms: 1001,
-                edited_at_ms: None,
-                pinned: false,
-                payload: MessageBody::E2ee(cescord_proto::EncryptedChatPayload {
-                    epoch: 1,
-                    sender_instance_id: 9,
-                    sender_seq: 0,
-                    ciphertext: vec![1, 2, 3, 4],
-                    ed25519_sig: vec![5; 64],
-                    mldsa65_sig: vec![6; 64],
-                }),
-                reactions: vec![],
-            };
-            mt.insert((2, 1), postcard::to_allocvec(&notice6).unwrap().as_slice())
+            mt.insert((2, 1), postcard::to_allocvec(&notice7).unwrap().as_slice())
                 .unwrap();
-            mt.insert(
-                (2, 2),
-                postcard::to_allocvec(&old_e2ee6).unwrap().as_slice(),
-            )
-            .unwrap();
         }
         w.commit().unwrap();
     }
-    let (storage_from_v6, _) =
-        ServerStorage::open(&dir_v6.0, "MigratedV6".into(), 60_000).expect("v6 -> v7 migration");
-    assert!(dir_v6.0.join("cescord_server_v7.redb").exists());
-    assert_eq!(
-        storage_from_v6
-            .epochs()
-            .load_channel_epochs(2, 1)
+    let (storage_from_v7, _) =
+        ServerStorage::open(&dir_v7.0, "MigratedV7".into(), 60_000).expect("v7 -> v8 migration");
+    assert!(dir_v7.0.join("cescord_server_v8.redb").exists());
+    let upgraded_eps = storage_from_v7.epochs().load_channel_epochs(2, 1).unwrap();
+    assert_eq!(upgraded_eps.len(), 1);
+    assert_eq!(upgraded_eps[0].proposal.envelopes[0].recipient_prekey_id, 0);
+    assert!(
+        storage_from_v7
+            .users()
+            .get_bundle(1)
             .unwrap()
-            .len(),
-        1,
-        "v6 hash-chained epochs MUST stay preserved across v6 -> v7 upgrade"
+            .unwrap()
+            .signed_prekey
+            .is_none()
     );
-    let v6_migrated_msgs = storage_from_v6
+    let v7_migrated_msgs = storage_from_v7
         .messages()
         .load_messages(2, None, 50)
         .unwrap();
-    assert_eq!(v6_migrated_msgs.len(), 1);
+    assert_eq!(v7_migrated_msgs.len(), 1);
     assert!(matches!(
-        &v6_migrated_msgs[0].payload,
-        MessageBody::SystemNotice(txt) if txt == "Keep v6 notice"
+        &v7_migrated_msgs[0].payload,
+        MessageBody::SystemNotice(txt) if txt == "Keep v7 notice"
     ));
 }
 
@@ -402,6 +461,7 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
     let dir = TempDir::new("blob_gc");
     let (storage, _) = ServerStorage::open(&dir.0, "BlobGC".into(), 3_600_000).unwrap();
     let alice = HybridUserIdentity::generate().unwrap();
+    let (_, alice_spk) = generate_signed_prekey(&alice, 1, 1_700_000_000_000).unwrap();
     let t_hash = [7u8; 32];
     let proof = sign_auth_proof(&alice, &t_hash, "register:alice");
     let (alice_prof, _, _) = storage
@@ -410,14 +470,17 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
             "alice",
             "Alice",
             "PasswordKuat!1",
+            "",
+            false,
             [250, 200, 30],
             &alice.public_keys(),
+            &alice_spk,
             &t_hash,
             &proof,
         )
         .unwrap();
 
-    // Rotate 20 epochs in channel 2 to verify snapshot pagination caps initial epochs to <= 8.
+    // Rotate 20 epochs in channel 2 to verify byte-bounded pagination & slim snapshot.
     let mut prev_hash = [0u8; 32];
     let mut latest_key = None;
     for ep in 1..=20u64 {
@@ -428,7 +491,7 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
             ep - 1,
             prev_hash,
             ep,
-            &[(alice_prof.id, alice.public_keys())],
+            &[(alice_prof.id, alice.public_keys(), alice_spk.clone())],
         )
         .unwrap();
         match storage.epochs().propose_epoch_cas(prop).unwrap() {
@@ -441,7 +504,6 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
     }
     let epoch_key = latest_key.unwrap();
 
-    // Store Blob A (referenced) and Blob B (orphan).
     let (ct_a, fk_a, fn_a) =
         encrypt_attachment_bytes(b"referenced payload", 2, alice_prof.id).unwrap();
     let hash_a = *blake3::hash(&ct_a).as_bytes();
@@ -489,6 +551,7 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         alice_prof.id,
         0xABCD,
         1,
+        1_700_000_000_001,
         ChatOpContext::New,
         &plain,
     )

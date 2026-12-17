@@ -15,6 +15,9 @@ async fn main() {
     let mut parent_stdin_watchdog = false;
     let mut has_tcp_flag = false;
     let mut has_data_flag = false;
+    let mut initial_invite_code: Option<String> = None;
+    let mut allow_open_registration = false;
+    let mut dpapi_local_machine = false;
     let mut limits = ServerLimits::default();
 
     let mut pos = Vec::new();
@@ -65,6 +68,24 @@ async fn main() {
                 }
                 i += 2;
             }
+            "--invite-code" if i + 1 < args.len() => {
+                initial_invite_code = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--max-upload-ram-mb" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    limits.max_global_upload_inflight_bytes = v.max(8) * 1024 * 1024;
+                }
+                i += 2;
+            }
+            "--allow-open-registration" => {
+                allow_open_registration = true;
+                i += 1;
+            }
+            "--dpapi-local-machine" => {
+                dpapi_local_machine = true;
+                i += 1;
+            }
             "--fallback-port" => {
                 fallback_port = true;
                 i += 1;
@@ -104,6 +125,9 @@ async fn main() {
         data_dir: data_dir.clone(),
         server_name: server_name.clone(),
         limits: limits.clone(),
+        initial_invite_code: initial_invite_code.clone(),
+        allow_open_registration,
+        dpapi_local_machine,
     };
 
     let mut handle = match start_server(cfg).await {
@@ -116,6 +140,9 @@ async fn main() {
                 data_dir: data_dir.clone(),
                 server_name,
                 limits,
+                initial_invite_code,
+                allow_open_registration,
+                dpapi_local_machine,
             };
             match start_server(fallback_cfg).await {
                 Ok(h) => h,
@@ -147,7 +174,7 @@ async fn main() {
 
     let _ = writeln!(
         stdout,
-        "=== CesCord Server (100% Rust | True E2EE v7 Hybrid PQC) ==="
+        "=== CesCord Server (100% Rust | True E2EE v8 Hybrid PQC) ==="
     );
     let _ = writeln!(stdout, "TCP Control : {}", handle.tcp_addr);
     let _ = writeln!(stdout, "UDP Voice   : {}", handle.udp_port);

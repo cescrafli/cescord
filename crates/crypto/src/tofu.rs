@@ -1,5 +1,5 @@
-use crate::identity::{format_fingerprint_short, user_bundle_fingerprint};
-use cescord_proto::{PublicIdentityKeys, UserId, UserPublicBundle};
+use crate::identity::{format_fingerprint_short, user_bundle_fingerprint, verify_signed_prekey};
+use cescord_proto::{PublicIdentityKeys, SignedPrekeyBundle, UserId, UserPublicBundle};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +32,12 @@ pub struct PeerTofuConflict {
     pub received_fp: [u8; 32],
 }
 
-/// Client-side in-memory Peer TOFU verifier tracking trusted user public bundles.
+/// Client-side in-memory Peer TOFU verifier tracking trusted user public bundles & monotonic signed prekeys.
 #[derive(Default)]
 pub struct PeerTrustDirectory {
     pinned: HashMap<UserId, [u8; 32]>,
     verified_bundles: HashMap<UserId, UserPublicBundle>,
+    verified_prekeys: HashMap<UserId, SignedPrekeyBundle>,
     conflicts: HashMap<UserId, PeerTofuConflict>,
 }
 
@@ -47,19 +48,41 @@ impl PeerTrustDirectory {
         }
     }
 
+    fn record_verified_prekey(&mut self, bundle: &UserPublicBundle) {
+        if let Some(ref spk) = bundle.signed_prekey
+            && verify_signed_prekey(&bundle.keys, spk).is_ok()
+        {
+            let keep = self
+                .verified_prekeys
+                .get(&bundle.user_id)
+                .is_none_or(|prev| spk.prekey_id >= prev.prekey_id);
+            if keep {
+                self.verified_prekeys.insert(bundle.user_id, spk.clone());
+            }
+        }
+    }
+
     /// Evaluates an incoming `UserPublicBundle` against pinned Peer TOFU state.
     /// Rejects conflicting key updates until explicitly trusted via `accept_conflict`.
-    pub fn ingest_bundle(&mut self, bundle: UserPublicBundle) -> TofuDecision {
+    pub fn ingest_bundle(&mut self, mut bundle: UserPublicBundle) -> TofuDecision {
+        // Strip unverified/forged prekeys before accepting any identity bundle.
+        if let Some(ref spk) = bundle.signed_prekey
+            && verify_signed_prekey(&bundle.keys, spk).is_err()
+        {
+            bundle.signed_prekey = None;
+        }
         let fp = user_bundle_fingerprint(&bundle.keys);
         let decision = evaluate_tofu(self.pinned.get(&bundle.user_id), &fp);
         match decision {
             TofuDecision::FirstUsePin => {
                 self.pinned.insert(bundle.user_id, fp);
                 self.conflicts.remove(&bundle.user_id);
+                self.record_verified_prekey(&bundle);
                 self.verified_bundles.insert(bundle.user_id, bundle);
             }
             TofuDecision::VerifiedMatch => {
                 self.conflicts.remove(&bundle.user_id);
+                self.record_verified_prekey(&bundle);
                 self.verified_bundles.insert(bundle.user_id, bundle);
             }
             TofuDecision::KeyMismatch { expected, received } => {
@@ -81,6 +104,8 @@ impl PeerTrustDirectory {
     pub fn accept_conflict(&mut self, user_id: UserId) -> Option<[u8; 32]> {
         let conflict = self.conflicts.remove(&user_id)?;
         self.pinned.insert(user_id, conflict.received_fp);
+        self.verified_prekeys.remove(&user_id);
+        self.record_verified_prekey(&conflict.received_bundle);
         self.verified_bundles
             .insert(user_id, conflict.received_bundle);
         Some(conflict.received_fp)
@@ -99,6 +124,15 @@ impl PeerTrustDirectory {
             .get(&user_id)
             .map(|b| &b.keys)
             .ok_or_else(|| format!("Bundle kunci publik user #{user_id} belum tersedia."))
+    }
+
+    pub fn get_verified_prekey(&self, user_id: UserId) -> Result<&SignedPrekeyBundle, String> {
+        if self.has_conflict(user_id) {
+            return Err(format!("Konflik TOFU peer #{user_id}."));
+        }
+        self.verified_prekeys
+            .get(&user_id)
+            .ok_or_else(|| format!("SignedPrekey aktif untuk user #{user_id} belum tersedia."))
     }
 
     pub fn get_verified_fp(&self, user_id: UserId) -> Option<[u8; 32]> {

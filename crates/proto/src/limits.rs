@@ -1,6 +1,12 @@
 //! Explicit protocol sizing and rate/capacity bounds to defeat memory-exhaustion inputs.
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
+
+/// Hard cap on per-sender symmetric ratchet steps within a single epoch (prevents O(u64::MAX) DoS).
+pub const MAX_RATCHET_STEPS_PER_EPOCH: u64 = 4096;
+/// Trigger background epoch rotation before hitting the hard per-epoch ratchet limit.
+pub const SOFT_ROTATE_RATCHET_THRESHOLD: u64 = 3840;
+pub const MAX_INVITE_CODE_LEN: usize = 64;
 
 /// Hard cap before handshake authentication so unauthenticated LAN peers cannot exhaust memory.
 pub const MAX_PREAUTH_FRAME_LEN: usize = 16 * 1024;

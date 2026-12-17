@@ -6,7 +6,7 @@ use cescord_client_core::core::{
     AppController, AuthTab, SessionMode, SettingsTab, join_voice_channel, leave_voice_channel,
 };
 use cescord_client_core::net::AuthRequest;
-use cescord_proto::{ChannelKind, SoundEffect, VoicePayloadKind};
+use cescord_proto::{ChannelKind, ControlClientFrame, SoundEffect, VoicePayloadKind};
 use eframe::glow::HasContext as _;
 use std::fs;
 use std::path::PathBuf;
@@ -33,6 +33,7 @@ struct CesCordSmokeApp {
     started_at: Instant,
     voice_joined_at: Option<Instant>,
     audio_burst_sent: bool,
+    invite_requested: bool,
     bob_id: u64,
     input_devices: usize,
     output_devices: usize,
@@ -83,6 +84,7 @@ impl CesCordSmokeApp {
             started_at: Instant::now(),
             voice_joined_at: None,
             audio_burst_sent: false,
+            invite_requested: false,
             bob_id: 0,
             input_devices: inputs.len(),
             output_devices: outputs.len(),
@@ -170,17 +172,31 @@ impl eframe::App for CesCordSmokeApp {
                 self.phase = SmokePhase::WaitConnectAndEpoch;
             }
             SmokePhase::WaitConnectAndEpoch => {
-                if self.bob_id == 0
+                if !self.invite_requested
+                    && let SessionMode::Connected(ref sa) = self.inner.controller().session
+                    && sa.invite_code.is_none()
+                {
+                    self.invite_requested = true;
+                    sa.conn.send(ControlClientFrame::GetInviteCode);
+                }
+                let bob_connect_info = if self.bob_id == 0
                     && matches!(self.bob.session, SessionMode::Disconnected)
-                    && matches!(self.inner.controller().session, SessionMode::Connected(_))
+                    && let SessionMode::Connected(ref sa) = self.inner.controller().session
+                    && let Some(ref inv) = sa.invite_code
                     && let Some(ref srv) = self.inner.controller().local_server
                 {
-                    self.bob.server_addr_input = srv.tcp_addr.clone();
+                    Some((srv.tcp_addr.clone(), inv.clone()))
+                } else {
+                    None
+                };
+                if let Some((tcp_addr, inv)) = bob_connect_info {
+                    self.bob.server_addr_input = tcp_addr;
                     self.bob.begin_connect(
                         AuthRequest::Register {
                             username: "smoke_bob".into(),
                             display_name: "Smoke Bob".into(),
                             password: "smoke_bob_123".into(),
+                            invite_code: inv,
                             duck_color: [100, 180, 250],
                         },
                         false,

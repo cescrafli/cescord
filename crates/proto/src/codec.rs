@@ -1,14 +1,15 @@
 use crate::control::{ClientHello, ControlClientFrame, ControlServerFrame, ServerHello};
-use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys};
+use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys, SignedPrekeyBundle};
 use crate::limits::{
     ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ED25519_SIG_LEN, MAX_ADPCM_FRAME_BYTES,
     MAX_ATTACHMENT_BYTES, MAX_AUDIO_SAMPLE_RATE, MAX_AUTH_FRAME_LEN, MAX_BLOBS_PER_MESSAGE,
-    MAX_CIPHERTEXT_MSG_LEN, MAX_DISPLAY_NAME_LEN, MAX_MEMBERS_PER_EPOCH, MAX_NAME_LEN,
-    MAX_PASSWORD_LEN, MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN, MAX_REASON_LEN,
-    MAX_SERVER_FRAME_LEN, MAX_STATUS_LINE_LEN, MAX_TOPIC_LEN, MAX_UDP_PACKET_LEN, MAX_USERNAME_LEN,
-    MAX_WRAPPED_KEY_LEN, MIN_AUDIO_SAMPLE_RATE,
+    MAX_CIPHERTEXT_MSG_LEN, MAX_DISPLAY_NAME_LEN, MAX_INVITE_CODE_LEN, MAX_MEMBERS_PER_EPOCH,
+    MAX_NAME_LEN, MAX_PASSWORD_LEN, MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN,
+    MAX_RATCHET_STEPS_PER_EPOCH, MAX_REASON_LEN, MAX_SERVER_FRAME_LEN, MAX_STATUS_LINE_LEN,
+    MAX_TOPIC_LEN, MAX_UDP_PACKET_LEN, MAX_USERNAME_LEN, MAX_WRAPPED_KEY_LEN,
+    MIN_AUDIO_SAMPLE_RATE,
 };
-use crate::text::{EncryptedChatPayload, MessageBody};
+use crate::text::{EncryptedChatMessage, EncryptedChatPayload, MessageBody};
 use crate::voice::{UdpVoiceWire, VoicePayloadKind};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -90,6 +91,19 @@ fn validate_public_keys(pk: &PublicIdentityKeys) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_signed_prekey(spk: &SignedPrekeyBundle) -> Result<(), String> {
+    if spk.prekey_id == 0
+        || spk.mlkem768_ek.is_empty()
+        || spk.mlkem768_ek.len() > MAX_PQC_KEY_LEN
+        || spk.ed25519_sig.len() != ED25519_SIG_LEN
+        || spk.mldsa65_sig.is_empty()
+        || spk.mldsa65_sig.len() > MAX_PQC_SIG_LEN
+    {
+        return Err("Struktur atau panjang tanda tangan SignedPrekey tidak valid.".into());
+    }
+    Ok(())
+}
+
 fn validate_auth_proof(proof: &AuthProof) -> Result<(), String> {
     if proof.ed25519_sig.len() != ED25519_SIG_LEN
         || proof.mldsa65_sig.is_empty()
@@ -131,6 +145,15 @@ pub fn validate_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), String> 
     Ok(())
 }
 
+/// Strictly validates live v8 epoch proposals: all recipient envelopes must target a signed prekey (`>= 1`).
+pub fn validate_v8_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), String> {
+    validate_epoch_proposal(prop)?;
+    if prop.envelopes.iter().any(|e| e.recipient_prekey_id == 0) {
+        return Err("Proposal epoch v8 wajib menarget recipient_prekey_id >= 1.".into());
+    }
+    Ok(())
+}
+
 fn check_char_bound(s: &str, max_chars: usize, field: &str) -> Result<(), String> {
     if s.chars().count() > max_chars {
         return Err(format!(
@@ -141,13 +164,31 @@ fn check_char_bound(s: &str, max_chars: usize, field: &str) -> Result<(), String
 }
 
 pub fn validate_chat_payload(env: &EncryptedChatPayload) -> Result<(), String> {
-    if env.ciphertext.is_empty()
+    if env.sender_seq >= MAX_RATCHET_STEPS_PER_EPOCH
+        || env.signed_at_unix_ms == 0
+        || env.ciphertext.is_empty()
         || env.ciphertext.len() > MAX_CIPHERTEXT_MSG_LEN
         || env.ed25519_sig.len() != ED25519_SIG_LEN
         || env.mldsa65_sig.is_empty()
         || env.mldsa65_sig.len() > MAX_PQC_SIG_LEN
     {
-        return Err("Ciphertext atau tanda tangan pengirim pesan tidak valid.".into());
+        return Err(
+            "Ciphertext, counter ratchet, atau tanda tangan pengirim pesan tidak valid.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_stored_message_envelope(msg: &EncryptedChatMessage) -> Result<(), String> {
+    if let MessageBody::E2ee(ref env) = msg.payload {
+        validate_chat_payload(env)?;
+        if msg.edited_at_ms.is_some() {
+            if env.edit_revision == 0 {
+                return Err("Pesan berstatus edited wajib memiliki edit_revision >= 1.".into());
+            }
+        } else if env.edit_revision != 0 {
+            return Err("Pesan baru tidak boleh memiliki edit_revision != 0.".into());
+        }
     }
     Ok(())
 }
@@ -159,7 +200,9 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             username,
             display_name,
             password,
+            invite_code,
             public_keys,
+            signed_prekey,
             auth_proof,
             ..
         } => {
@@ -168,7 +211,11 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
                 return Err("Panjang password tidak valid (1..=128 byte).".into());
             }
+            if invite_code.len() > MAX_INVITE_CODE_LEN {
+                return Err("Panjang kode undangan melebihi batas.".into());
+            }
             validate_public_keys(public_keys)?;
+            validate_signed_prekey(signed_prekey)?;
             validate_auth_proof(auth_proof)?;
         }
         ControlClientFrame::Login {
@@ -185,12 +232,16 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
         ControlClientFrame::LoginWithToken { auth_proof, .. } => {
             validate_auth_proof(auth_proof)?;
         }
+        ControlClientFrame::PublishSignedPrekey(spk) => validate_signed_prekey(spk)?,
         ControlClientFrame::SendMessage {
             envelope,
             blob_hashes,
             ..
         } => {
             validate_chat_payload(envelope)?;
+            if envelope.edit_revision != 0 {
+                return Err("SendMessage wajib memiliki edit_revision == 0.".into());
+            }
             if blob_hashes.len() > MAX_BLOBS_PER_MESSAGE {
                 return Err("Daftar blob pesan melebihi batas.".into());
             }
@@ -204,6 +255,9 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
                 return Err("Target message_id edit tidak valid.".into());
             }
             validate_chat_payload(envelope)?;
+            if envelope.edit_revision == 0 {
+                return Err("EditMessage wajib memiliki edit_revision >= 1.".into());
+            }
         }
         ControlClientFrame::CreateGuild { name, motto } => {
             check_char_bound(name, MAX_NAME_LEN, "guild.name")?;
@@ -225,7 +279,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
         ControlClientFrame::UpdateStatus { status_line } => {
             check_char_bound(status_line, MAX_STATUS_LINE_LEN, "status_line")?;
         }
-        ControlClientFrame::ProposeGroupEpoch(prop) => validate_epoch_proposal(prop)?,
+        ControlClientFrame::ProposeGroupEpoch(prop) => validate_v8_epoch_proposal(prop)?,
         ControlClientFrame::UploadAttachmentStart {
             filename,
             mime,
@@ -257,11 +311,19 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
         ControlServerFrame::AuthOk { snapshot, .. } => {
             for b in &snapshot.peer_bundles {
                 validate_public_keys(&b.keys)?;
+                if let Some(ref spk) = b.signed_prekey {
+                    validate_signed_prekey(spk)?;
+                }
             }
         }
-        ControlServerFrame::PeerBundleUpdated(b) => validate_public_keys(&b.keys)?,
-        ControlServerFrame::GroupEpochConfirmed(ep)
-        | ControlServerFrame::EpochCollision {
+        ControlServerFrame::PeerBundleUpdated(b) => {
+            validate_public_keys(&b.keys)?;
+            if let Some(ref spk) = b.signed_prekey {
+                validate_signed_prekey(spk)?;
+            }
+        }
+        ControlServerFrame::GroupEpochConfirmed(ep) => validate_v8_epoch_proposal(&ep.proposal)?,
+        ControlServerFrame::EpochCollision {
             active_epoch: ep, ..
         } => validate_epoch_proposal(&ep.proposal)?,
         ControlServerFrame::ChannelEpochs { epochs, .. } => {
@@ -279,14 +341,15 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
                 validate_epoch_proposal(&ep.proposal)?;
             }
             for m in messages {
-                if let MessageBody::E2ee(ref env) = m.payload {
-                    validate_chat_payload(env)?;
-                }
+                validate_stored_message_envelope(m)?;
             }
         }
         ControlServerFrame::MessageAdded(msg) => {
             if let MessageBody::E2ee(ref env) = msg.payload {
                 validate_chat_payload(env)?;
+                if env.edit_revision != 0 {
+                    return Err("MessageAdded tidak boleh membawa edit_revision != 0.".into());
+                }
             }
         }
         ControlServerFrame::MessageEdited {
@@ -298,6 +361,12 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
                 return Err("Target message_id edit tidak valid.".into());
             }
             validate_chat_payload(envelope)?;
+            if envelope.edit_revision == 0 {
+                return Err("MessageEdited wajib memiliki edit_revision >= 1.".into());
+            }
+        }
+        ControlServerFrame::ScopedActionError { message, .. } => {
+            check_char_bound(message, MAX_REASON_LEN, "scoped_action_error.message")?;
         }
         ControlServerFrame::AttachmentDownloadFailed { reason, .. }
         | ControlServerFrame::AttachmentUploadFailed { reason, .. } => {

@@ -1,5 +1,7 @@
 use cescord_crypto::group_keys::{ChannelEpochKey, create_epoch_proposal};
-use cescord_crypto::identity::{HybridServerIdentity, HybridUserIdentity};
+use cescord_crypto::identity::{
+    HybridServerIdentity, HybridSignedPrekeySecret, HybridUserIdentity, generate_signed_prekey,
+};
 use cescord_crypto::transport::{SessionKeyMaterial, derive_hybrid_session_keys};
 use cescord_proto::{GroupEpochProposal, PublicIdentityKeys};
 use std::sync::OnceLock;
@@ -15,25 +17,30 @@ pub fn fuzz_server_identity() -> &'static HybridServerIdentity {
     })
 }
 
-/// Fixed 160-byte seed user identity + channel 1 epoch fixture shared with `fuzz_crypto_e2ee`.
+/// Fixed 160-byte seed user identity + signed prekey + channel 1 epoch fixture shared with `fuzz_crypto_e2ee`.
 pub fn fuzz_epoch_fixture() -> &'static (
     HybridUserIdentity,
     PublicIdentityKeys,
+    HybridSignedPrekeySecret,
     ChannelEpochKey,
     GroupEpochProposal,
 ) {
     static FIXTURE: OnceLock<(
         HybridUserIdentity,
         PublicIdentityKeys,
+        HybridSignedPrekeySecret,
         ChannelEpochKey,
         GroupEpochProposal,
     )> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let id = HybridUserIdentity::from_seed_bytes(&[0x24u8; 160]);
         let pk = id.public_keys();
-        let (ep_key, prop) = create_epoch_proposal(&id, 1, 1, 0, [0u8; 32], 1, &[(1, pk.clone())])
-            .expect("deterministic epoch fixture");
-        (id, pk, ep_key, prop)
+        let (spk_sec, spk_bundle) =
+            generate_signed_prekey(&id, 1, 1_700_000_000_000).expect("deterministic prekey");
+        let (ep_key, prop) =
+            create_epoch_proposal(&id, 1, 1, 0, [0u8; 32], 1, &[(1, pk.clone(), spk_bundle)])
+                .expect("deterministic epoch fixture");
+        (id, pk, spk_sec, ep_key, prop)
     })
 }
 
@@ -177,17 +184,26 @@ fn default_seeds() -> Vec<Vec<u8>> {
         seeds.push(sealed);
     }
 
-    let (user_id, _pk, ep_key, prop) = fuzz_epoch_fixture();
+    let (user_id, _pk, _spk_sec, ep_key, prop) = fuzz_epoch_fixture();
     if let Ok(b) = postcard::to_allocvec(prop) {
         seeds.push(b);
     }
     let plain = PlainChatContent {
-        body: "valid v7 seed".into(),
+        body: "valid v8 seed".into(),
         reply_to: None,
         reply_preview: Some("Alice: cek".into()),
         attachment: None,
     };
-    if let Ok(env) = seal_chat_payload(ep_key, user_id, 1, 42, 0, ChatOpContext::New, &plain) {
+    if let Ok(env) = seal_chat_payload(
+        ep_key,
+        user_id,
+        1,
+        42,
+        0,
+        1_700_000_000_000,
+        ChatOpContext::New,
+        &plain,
+    ) {
         if let Ok(b) = postcard::to_allocvec(&env) {
             seeds.push(b);
         }
@@ -205,7 +221,11 @@ fn default_seeds() -> Vec<Vec<u8>> {
         1,
         42,
         1,
-        ChatOpContext::Edit { message_id: 10 },
+        1_700_000_001_000,
+        ChatOpContext::Edit {
+            message_id: 10,
+            edit_revision: 1,
+        },
         &plain,
     ) {
         if let Ok(b) = postcard::to_allocvec(&edit_env) {
@@ -245,6 +265,11 @@ fn default_seeds() -> Vec<Vec<u8>> {
         if let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(vpkt)) {
             seeds.push(b);
         }
+    }
+    if let Ok(eos_pkt) = seal_voice_e2ee(ep_key, user_id, 1, 42, 1, &VoicePayloadKind::EndOfSpeech)
+        && let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(eos_pkt))
+    {
+        seeds.push(b);
     }
     if let Ok(b) = postcard::to_allocvec(&ControlClientFrame::ProposeGroupEpoch(prop.clone())) {
         seeds.push(b);
@@ -469,8 +494,21 @@ mod tests {
     #[test]
     fn deterministic_fuzz_seeds_pierce_signatures_and_aead_layers() {
         let seeds = default_seeds();
-        let (_id, pk, ep_key, _) = fuzz_epoch_fixture();
+        let (id, pk, spk_sec, ep_key, prop) = fuzz_epoch_fixture();
         let keys = fuzz_transport_keys();
+
+        let verified_prop =
+            cescord_crypto::group_keys::verify_epoch_proposal_signature(prop, pk, false)
+                .expect("fuzz epoch proposal sig must verify");
+        let unwrapped_ep = cescord_crypto::group_keys::unwrap_verified_epoch_proposal(
+            verified_prop,
+            1,
+            &id.fingerprint(),
+            &[spk_sec],
+            None,
+        )
+        .expect("fuzz prekey epoch unwrap must succeed");
+        assert_eq!(unwrapped_ep.digest(), ep_key.digest());
 
         let chat_ok = seeds.iter().any(|s| {
             decode_bounded::<EncryptedChatPayload>(s, MAX_SERVER_FRAME_LEN)
@@ -492,7 +530,10 @@ mod tests {
                         ep_key,
                         pk,
                         1,
-                        ChatOpContext::Edit { message_id: 10 },
+                        ChatOpContext::Edit {
+                            message_id: 10,
+                            edit_revision: 1,
+                        },
                         &p,
                     )
                     .ok()

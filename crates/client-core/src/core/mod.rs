@@ -10,7 +10,8 @@ pub mod voice_ctrl;
 
 pub use chat_ctrl::{save_edited_message, send_active_message, switch_text_or_dm_channel};
 pub use e2ee_ctrl::{
-    accept_peer_tofu_conflict, ensure_channel_epoch, peer_safety_number, verify_peer_safety_number,
+    accept_peer_tofu_conflict, ensure_channel_epoch, peer_safety_number,
+    purge_local_epoch_cache_now, rotate_my_signed_prekey_now, verify_peer_safety_number,
 };
 pub use state::{
     ActiveSession, AppController, AuthTab, BgOpResult, DecodedImageReady, DecryptedChatMessage,

@@ -107,7 +107,7 @@ pub fn render_message_feed(
                 let has_img = msg
                     .attachment
                     .as_ref()
-                    .is_some_and(|a| caches.get_image(&a.meta.hash).is_some());
+                    .is_some_and(|a| caches.has_image(&a.meta.hash));
                 let is_editing_this = sess.ui.editing_message == Some((ch_id, msg.id));
 
                 let row_key = (
@@ -137,10 +137,16 @@ pub fn render_message_feed(
                     .clone()
                     .or_else(|| msg.reply_to.map(|rid| find_reply_preview(raw_list, rid)));
 
+                let sender_role = sess
+                    .users
+                    .iter()
+                    .find(|u| u.id == msg.sender_id)
+                    .map(|u| u.role);
                 let row_height = ui
                     .vertical(|ui| {
                         render_message_row(
                             &sess.me,
+                            sender_role,
                             &sess.file_downloads,
                             &mut sess.ui.editing_message,
                             &mut sess.ui.editing_draft,

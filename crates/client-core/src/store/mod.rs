@@ -2,4 +2,4 @@ pub mod keystore;
 pub mod migrations;
 pub mod trust;
 
-pub use trust::{SavedClientSession, TofuTrustStore, fp_scope_key};
+pub use trust::{EpochPersistRecord, SavedClientSession, TofuTrustStore, fp_scope_key};

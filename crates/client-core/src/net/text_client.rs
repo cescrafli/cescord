@@ -7,6 +7,7 @@ use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
 use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
 use cescord_crypto::identity::{
     HybridUserIdentity, composite_identity_fingerprint, format_fingerprint_short,
+    generate_signed_prekey,
 };
 use cescord_crypto::tofu::{TofuDecision, evaluate_tofu};
 use cescord_crypto::transport::{
@@ -16,16 +17,23 @@ use cescord_crypto::transport::{
 use cescord_proto::codec::decode_server_frame;
 use cescord_proto::{
     ATTACHMENT_CHUNK_SIZE, ChannelId, ControlClientFrame, ControlServerFrame, MAX_ATTACHMENT_BYTES,
-    MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, UserId, VoicePayloadKind,
+    MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, SecretToken, UserId, VoicePayloadKind,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub enum AuthRequest {
@@ -33,6 +41,7 @@ pub enum AuthRequest {
         username: String,
         display_name: String,
         password: String,
+        invite_code: String,
         duck_color: [u8; 3],
     },
     Login {
@@ -41,7 +50,7 @@ pub enum AuthRequest {
     },
     LoginWithToken {
         username: String,
-        token: [u8; 32],
+        token: SecretToken,
     },
 }
 
@@ -153,6 +162,7 @@ fn send_event_and_wake(
     }
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct EncryptedUploadTicket {
     pub transfer_id: u64,
     pub channel_id: ChannelId,
@@ -162,6 +172,7 @@ pub struct EncryptedUploadTicket {
     pub original_size_bytes: u64,
     pub file_key: [u8; 32],
     pub file_nonce: [u8; 12],
+    #[zeroize(skip)]
     pub started_at: Instant,
 }
 
@@ -195,6 +206,7 @@ pub struct ClientConnection {
     pub voice_tx: mpsc::Sender<VoicePayloadKind>,
     pub voice_crypto: Arc<SharedVoiceCrypto>,
     ka_notify: Arc<Notify>,
+    last_rekey_sent: Arc<StdMutex<Option<Instant>>>,
     pub server_fingerprint: [u8; 32],
     _tasks: Arc<SessionTaskGuard>,
 }
@@ -211,20 +223,32 @@ impl std::fmt::Debug for ClientConnection {
 }
 
 impl ClientConnection {
-    pub fn send(&self, frame: ControlClientFrame) {
+    pub fn try_send_checked(&self, frame: ControlClientFrame) -> Result<(), String> {
         if matches!(frame, ControlClientFrame::LeaveVoice) {
             self.voice_crypto.clear_active_channel();
         }
-        let _ = self.cmd_tx.try_send(frame);
+        if matches!(frame, ControlClientFrame::RekeyNotice)
+            && let Ok(mut guard) = self.last_rekey_sent.lock()
+        {
+            if guard.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                return Err("Harap tunggu 2 detik sebelum rotasi kunci transport lagi.".into());
+            }
+            *guard = Some(Instant::now());
+        }
+        self.cmd_tx
+            .try_send(frame)
+            .map_err(|e| format!("Antrean kontrol penuh atau koneksi terputus: {e}"))
+    }
+
+    pub fn send(&self, frame: ControlClientFrame) {
+        let _ = self.try_send_checked(frame);
     }
 
     pub fn join_voice(&self, channel_id: ChannelId, epoch: u64) {
         self.voice_crypto
             .set_active_voice_channel(channel_id, epoch);
         self.ka_notify.notify_one();
-        let _ = self
-            .cmd_tx
-            .try_send(ControlClientFrame::JoinVoice { channel_id });
+        let _ = self.try_send_checked(ControlClientFrame::JoinVoice { channel_id });
     }
 
     pub fn send_voice(&self, kind: VoicePayloadKind) {
@@ -236,15 +260,17 @@ impl ClientConnection {
         ticket: &EncryptedUploadTicket,
         cipher_bytes: Vec<u8>,
         expected_blake3: [u8; 32],
-    ) {
-        let _ = self.upload_job_tx.try_send(QueuedUploadJob {
-            channel_id: ticket.channel_id,
-            transfer_id: ticket.transfer_id,
-            filename: ticket.original_filename.clone(),
-            mime: ticket.mime.clone(),
-            cipher_bytes,
-            expected_blake3,
-        });
+    ) -> Result<(), String> {
+        self.upload_job_tx
+            .try_send(QueuedUploadJob {
+                channel_id: ticket.channel_id,
+                transfer_id: ticket.transfer_id,
+                filename: ticket.original_filename.clone(),
+                mime: ticket.mime.clone(),
+                cipher_bytes,
+                expected_blake3,
+            })
+            .map_err(|e| format!("Antrean upload penuh atau terputus: {e}"))
     }
 
     /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT4`),
@@ -277,7 +303,7 @@ impl ClientConnection {
             file_nonce,
             started_at: Instant::now(),
         };
-        self.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3);
+        self.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3)?;
         Ok(ticket)
     }
 }
@@ -386,14 +412,17 @@ pub async fn connect_client(
     );
 
     let server_fp = Some(keys.server_fingerprint);
-    let (user_identity, register_password, auth_frame) = match &auth {
+    let now_ms = now_unix_ms();
+    let (user_identity, register_info, auth_frame) = match &auth {
         AuthRequest::Register {
             username,
             display_name,
             password,
+            invite_code,
             duck_color,
         } => {
             let id = HybridUserIdentity::generate()?;
+            let (first_spk_sec, first_spk_bundle) = generate_signed_prekey(&id, 1, now_ms)?;
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("register:{lower}"));
             let public_keys = id.public_keys();
@@ -401,11 +430,17 @@ pub async fn connect_client(
                 username: username.clone(),
                 display_name: display_name.clone(),
                 password: password.clone().into(),
+                invite_code: invite_code.clone().into(),
                 duck_color: *duck_color,
                 public_keys,
+                signed_prekey: first_spk_bundle,
                 auth_proof,
             };
-            (id, Some(Zeroizing::new(password.clone())), frame)
+            (
+                id,
+                Some((Zeroizing::new(password.clone()), first_spk_sec, now_ms)),
+                frame,
+            )
         }
         AuthRequest::Login { username, password } => {
             let Some(ref store) = tofu_store else {
@@ -447,7 +482,7 @@ pub async fn connect_client(
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("token:{lower}"));
             let frame = ControlClientFrame::LoginWithToken {
-                token: *token,
+                token: token.clone(),
                 auth_proof,
             };
             (id, None, frame)
@@ -458,6 +493,7 @@ pub async fn connect_client(
     tokio::time::timeout(connect_timeout, tcp_tx.send(&auth_frame))
         .await
         .map_err(|_| "Timeout mengirim frame autentikasi.".to_string())??;
+    drop(auth_frame);
 
     let first_raw = tokio::time::timeout(Duration::from_secs(12), tcp_rx.recv_raw())
         .await
@@ -468,10 +504,16 @@ pub async fn connect_client(
         my_user_id,
         udp_session_id,
         udp_port,
+        prekey_secrets,
+        active_prekey,
+        prekey_grace_count,
+        publish_rotated_spk,
         pinned_peers,
         verified_safety_peers,
         persisted_epoch_hashes,
         persisted_epoch_prev_hashes,
+        persisted_epoch_secrets,
+        persisted_edit_revisions,
     ) = match &first_reply {
         ControlServerFrame::AuthOk {
             user,
@@ -485,40 +527,92 @@ pub async fn connect_client(
                 let addr_own = addr_str.to_string();
                 let scope_own = scope.clone();
                 let uname = user.username.clone();
-                let tok = *token;
+                let tok = token.clone();
                 let id_clone = user_identity.clone();
-                let pw_opt = register_password.clone();
+                let reg_opt = register_info;
+                let now_for_pk = now_unix_ms();
                 let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                    if let Some(ref pw) = pw_opt {
-                        st.save_user_vault(&addr_own, server_fp.as_ref(), &uname, pw, &id_clone)?;
-                    }
-                    let _ = st.save_last_session(&addr_own, server_fp, &uname, tok, &id_clone);
+                    let pk_state = if let Some((pw, first_spk_sec, reg_ms)) = reg_opt {
+                        st.save_user_vault(&addr_own, server_fp.as_ref(), &uname, &pw, &id_clone)?;
+                        st.save_initial_prekey(
+                            &addr_own,
+                            server_fp.as_ref(),
+                            &uname,
+                            &id_clone,
+                            1,
+                            reg_ms,
+                            &first_spk_sec,
+                        )?
+                    } else {
+                        st.ensure_or_rotate_prekeys(
+                            &addr_own,
+                            server_fp.as_ref(),
+                            &uname,
+                            &id_clone,
+                            now_for_pk,
+                            false,
+                        )?
+                    };
+                    let _ = st.save_last_session(&addr_own, server_fp, &uname, &tok, &id_clone);
                     let peers = st.load_all_pinned_peers(&scope_own).unwrap_or_default();
                     let verified = st
                         .load_verified_safety_peers(&scope_own, &peers)
                         .unwrap_or_default();
                     let (ep_hashes, ep_prev_hashes) =
                         st.load_epoch_chains(&scope_own).unwrap_or_default();
-                    Ok((peers, verified, ep_hashes, ep_prev_hashes))
+                    let ep_secrets = st.load_epoch_secrets(&scope_own).unwrap_or_default();
+                    let edit_revs = st.load_edit_revisions(&scope_own).unwrap_or_default();
+                    Ok((
+                        pk_state,
+                        peers,
+                        verified,
+                        ep_hashes,
+                        ep_prev_hashes,
+                        ep_secrets,
+                        edit_revs,
+                    ))
                 })
                 .await
                 .map_err(|e| format!("Store persist worker error: {e}"))??;
+                let publish_opt = if res.0.rotated_or_created {
+                    Some(res.0.active_bundle.clone())
+                } else {
+                    None
+                };
                 (
                     user.id,
                     *udp_session_id,
                     *udp_port,
-                    res.0,
+                    res.0.secrets,
+                    Some(res.0.active_bundle),
+                    res.0.grace_count,
+                    publish_opt,
                     res.1,
                     res.2,
                     res.3,
+                    res.4,
+                    res.5,
+                    res.6,
                 )
             } else {
+                let mut ephemeral_secrets = Vec::new();
+                let mut active_spk = None;
+                if let Some((_, sec, _)) = register_info {
+                    active_spk = Some(sec.sign_bundle(&user_identity));
+                    ephemeral_secrets.push(sec);
+                }
                 (
                     user.id,
                     *udp_session_id,
                     *udp_port,
+                    ephemeral_secrets,
+                    active_spk,
+                    0usize,
+                    None,
                     Vec::new(),
                     HashSet::new(),
+                    Default::default(),
+                    Default::default(),
                     Default::default(),
                     Default::default(),
                 )
@@ -549,11 +643,12 @@ pub async fn connect_client(
     let voice_crypto = Arc::new(SharedVoiceCrypto::new(my_user_id, user_identity.clone())?);
     let ka_notify = Arc::new(Notify::new());
 
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlClientFrame>(256);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlClientFrame>(1024);
     let (upload_frame_tx, mut upload_rx) = mpsc::channel::<ControlClientFrame>(16);
     let (upload_job_tx, mut upload_job_rx) = mpsc::channel::<QueuedUploadJob>(16);
     let (voice_tx, voice_rx) = mpsc::channel::<VoicePayloadKind>(128);
     let upload_tracker = Arc::new(UploadSyncTracker::new());
+    let last_rekey_sent = Arc::new(StdMutex::new(None));
 
     // Serialize whole-file upload streaming cleanly through a single worker per session,
     // gating chunks on `AttachmentUploadReady` and aborting immediately on `AttachmentUploadFailed`.
@@ -763,19 +858,29 @@ pub async fn connect_client(
         voice_tx: voice_tx.clone(),
         voice_crypto: Arc::clone(&voice_crypto),
         ka_notify: Arc::clone(&ka_notify),
+        last_rekey_sent: Arc::clone(&last_rekey_sent),
         server_fingerprint: keys.server_fingerprint,
         _tasks: Arc::clone(&tasks),
     };
+
+    if let Some(spk) = publish_rotated_spk {
+        let _ = conn.try_send_checked(ControlClientFrame::PublishSignedPrekey(spk));
+    }
 
     send_event_and_wake(
         &event_tx,
         &wakeup,
         ClientEvent::SessionContext {
             identity: Box::new(user_identity),
+            prekey_secrets,
+            active_prekey,
+            prekey_grace_count,
             pinned_peers,
             verified_safety_peers,
             persisted_epoch_hashes,
             persisted_epoch_prev_hashes,
+            persisted_epoch_secrets,
+            persisted_edit_revisions,
             server_addr: addr_str.to_string(),
         },
     );
@@ -788,6 +893,7 @@ pub async fn connect_client(
             voice_tx,
             voice_crypto,
             ka_notify,
+            last_rekey_sent,
             server_fingerprint: keys.server_fingerprint,
             _tasks: tasks,
         }),

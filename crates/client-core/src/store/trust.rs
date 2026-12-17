@@ -1,20 +1,57 @@
 use crate::store::keystore::{protect_secret_in, unprotect_secret_in};
 use crate::store::migrations::{
-    CLIENT_SESSION_TABLE, EPOCH_CHAIN_V6_TABLE, TRUSTED_PEERS_TABLE, TRUSTED_SERVERS_TABLE,
+    CLIENT_SESSION_TABLE, EPOCH_CHAIN_V6_TABLE, EPOCH_SECRETS_DPAPI_TABLE,
+    MESSAGE_EDIT_LEDGER_TABLE, PREKEY_RING_DPAPI_TABLE, TRUSTED_PEERS_TABLE, TRUSTED_SERVERS_TABLE,
     USER_VAULT_TABLE, VERIFIED_SAFETY_TABLE, ensure_client_migrated,
 };
 use cescord_crypto::auth::{
     EncryptedIdentityVault, open_identity_vault, open_vault_with_raw_key, random_bytes,
     seal_identity_vault, seal_vault_with_raw_key,
 };
-use cescord_crypto::identity::{HybridUserIdentity, format_fingerprint_hex};
-use cescord_proto::{ChannelId, EpochId, UserId};
+use cescord_crypto::identity::{
+    HybridSignedPrekeySecret, HybridUserIdentity, format_fingerprint_hex, generate_signed_prekey,
+};
+use cescord_proto::{ChannelId, EpochId, MessageId, SecretToken, SignedPrekeyBundle, UserId};
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const PREKEY_AUTO_ROTATE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const PREKEY_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct StoredPrekeyEntry {
+    prekey_id: u64,
+    created_at_ms: u64,
+    retired_at_ms: Option<u64>,
+    secret_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct StoredPrekeyRing {
+    next_prekey_id: u64,
+    entries: Vec<StoredPrekeyEntry>,
+}
+
+pub struct ActivePrekeyRingState {
+    pub active_bundle: SignedPrekeyBundle,
+    pub secrets: Vec<HybridSignedPrekeySecret>,
+    pub rotated_or_created: bool,
+    pub active_created_at_ms: u64,
+    pub grace_count: usize,
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct EpochPersistRecord {
+    pub channel_id: ChannelId,
+    pub epoch_id: EpochId,
+    pub prev_hash: [u8; 32],
+    pub this_hash: [u8; 32],
+    pub secret: Option<Zeroizing<[u8; 32]>>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedClientSession {
@@ -41,9 +78,10 @@ pub fn fp_scope_key(server_fp: &[u8; 32]) -> String {
 impl TofuTrustStore {
     pub fn open(client_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(client_dir).map_err(|e| format!("Gagal buat dir client: {e}"))?;
-        let v6_path = client_dir.join("client_trust_v6.redb");
-        if !v6_path.exists() {
+        let v7_path = client_dir.join("client_trust_v7.redb");
+        if !v7_path.exists() {
             let legacy_source = [
+                client_dir.join("client_trust_v6.redb"),
                 client_dir.join("client_trust_v5.redb"),
                 client_dir.join("client_trust_v4.redb"),
                 client_dir.join("client_trust_v3.redb"),
@@ -52,17 +90,17 @@ impl TofuTrustStore {
             .into_iter()
             .find(|p| p.exists());
             if let Some(src) = legacy_source {
-                let staging = client_dir.join("client_trust_v6.redb.migrating");
+                let staging = client_dir.join("client_trust_v7.redb.migrating");
                 let _ = fs::remove_file(&staging);
                 fs::copy(&src, &staging)
-                    .map_err(|e| format!("Gagal salin store client lama ke v6: {e}"))?;
+                    .map_err(|e| format!("Gagal salin store client lama ke v7: {e}"))?;
                 let mig_res = (|| -> Result<(), String> {
                     let db = Database::create(&staging)
-                        .map_err(|e| format!("Gagal buka staging TOFU v6: {e}"))?;
+                        .map_err(|e| format!("Gagal buka staging TOFU v7: {e}"))?;
                     ensure_client_migrated(&db)?;
                     drop(db);
-                    atomic_replace_file(&staging, &v6_path)
-                        .map_err(|e| format!("Gagal finalisasi TOFU v6: {e}"))?;
+                    atomic_replace_file(&staging, &v7_path)
+                        .map_err(|e| format!("Gagal finalisasi TOFU v7: {e}"))?;
                     Ok(())
                 })();
                 if let Err(err) = mig_res {
@@ -71,7 +109,7 @@ impl TofuTrustStore {
                 }
             }
         }
-        let db = Database::create(&v6_path).map_err(|e| format!("Gagal buka TOFU store: {e}"))?;
+        let db = Database::create(&v7_path).map_err(|e| format!("Gagal buka TOFU store: {e}"))?;
         ensure_client_migrated(&db)?;
         Ok(Self {
             db,
@@ -126,18 +164,31 @@ impl TofuTrustStore {
         user_id: UserId,
         fp: &[u8; 32],
     ) -> Result<(), String> {
+        self.pin_peers_batch(server_scope, &[(user_id, *fp)])
+    }
+
+    pub fn pin_peers_batch(
+        &self,
+        server_scope: &str,
+        updates: &[(UserId, [u8; 32])],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut tbl = write_txn
                 .open_table(TRUSTED_PEERS_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert((server_scope, user_id), fp)
-                .map_err(|e| e.to_string())?;
             // Updating a peer identity key clears prior out-of-band Safety Number verification until re-verified.
             let mut safety = write_txn
                 .open_table(VERIFIED_SAFETY_TABLE)
                 .map_err(|e| e.to_string())?;
-            let _ = safety.remove((server_scope, user_id));
+            for (user_id, fp) in updates {
+                tbl.insert((server_scope, *user_id), fp)
+                    .map_err(|e| e.to_string())?;
+                let _ = safety.remove((server_scope, *user_id));
+            }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -209,19 +260,375 @@ impl TofuTrustStore {
         prev_hash: &[u8; 32],
         this_hash: &[u8; 32],
     ) -> Result<(), String> {
-        let mut combined = [0u8; 64];
-        combined[..32].copy_from_slice(prev_hash);
-        combined[32..].copy_from_slice(this_hash);
+        self.save_epoch_records_batch(
+            server_scope,
+            &[EpochPersistRecord {
+                channel_id,
+                epoch_id,
+                prev_hash: *prev_hash,
+                this_hash: *this_hash,
+                secret: None,
+            }],
+        )
+    }
+
+    pub fn save_epoch_records_batch(
+        &self,
+        server_scope: &str,
+        records: &[EpochPersistRecord],
+    ) -> Result<(), String> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(records.len());
+        for rec in records {
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&rec.prev_hash);
+            combined[32..].copy_from_slice(&rec.this_hash);
+            let sealed_secret = match &rec.secret {
+                Some(sec) => Some(protect_secret_in(&self.store_dir, sec.as_slice())?),
+                None => None,
+            };
+            prepared.push((rec.channel_id, rec.epoch_id, combined, sealed_secret));
+        }
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut tbl = write_txn
                 .open_table(EPOCH_CHAIN_V6_TABLE)
                 .map_err(|e| e.to_string())?;
-            tbl.insert((server_scope, channel_id, epoch_id), &combined)
+            let mut sec_tbl = write_txn
+                .open_table(EPOCH_SECRETS_DPAPI_TABLE)
                 .map_err(|e| e.to_string())?;
+            for (cid, ep, combined, sealed_opt) in &prepared {
+                tbl.insert((server_scope, *cid, *ep), combined)
+                    .map_err(|e| e.to_string())?;
+                if let Some(sealed) = sealed_opt {
+                    sec_tbl
+                        .insert((server_scope, *cid, *ep), sealed.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn load_epoch_secrets(
+        &self,
+        server_scope: &str,
+    ) -> Result<HashMap<(ChannelId, EpochId), Zeroizing<[u8; 32]>>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let tbl = read_txn
+            .open_table(EPOCH_SECRETS_DPAPI_TABLE)
+            .map_err(|e| e.to_string())?;
+        let range = tbl
+            .range((server_scope, 0, 0)..=(server_scope, u64::MAX, u64::MAX))
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for entry in range {
+            let (k, v) = entry.map_err(|e| e.to_string())?;
+            let (_, cid, ep) = k.value();
+            if let Ok(plain) = unprotect_secret_in(&self.store_dir, v.value())
+                && plain.len() == 32
+            {
+                let mut arr = Zeroizing::new([0u8; 32]);
+                arr.copy_from_slice(&plain);
+                out.insert((cid, ep), arr);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn purge_epoch_secrets(&self, server_scope: &str) -> Result<usize, String> {
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let keys: Vec<(u64, u64)> = {
+            let tbl = write_txn
+                .open_table(EPOCH_SECRETS_DPAPI_TABLE)
+                .map_err(|e| e.to_string())?;
+            tbl.range((server_scope, 0, 0)..=(server_scope, u64::MAX, u64::MAX))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| {
+                    let (k, _) = r.ok()?;
+                    let (_, cid, ep) = k.value();
+                    Some((cid, ep))
+                })
+                .collect()
+        };
+        let removed = keys.len();
+        if !keys.is_empty() {
+            let mut tbl = write_txn
+                .open_table(EPOCH_SECRETS_DPAPI_TABLE)
+                .map_err(|e| e.to_string())?;
+            for (cid, ep) in keys {
+                let _ = tbl.remove((server_scope, cid, ep));
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
+    pub fn record_edit_revisions_batch(
+        &self,
+        server_scope: &str,
+        entries: &[(ChannelId, MessageId, u32, u64)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut tbl = write_txn
+                .open_table(MESSAGE_EDIT_LEDGER_TABLE)
+                .map_err(|e| e.to_string())?;
+            for &(cid, mid, rev, ts) in entries {
+                let cur = tbl
+                    .get((server_scope, cid, mid))
+                    .map_err(|e| e.to_string())?
+                    .map(|g| g.value())
+                    .unwrap_or((0, 0));
+                let next = (cur.0.max(rev), cur.1.max(ts));
+                tbl.insert((server_scope, cid, mid), next)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn load_edit_revisions(
+        &self,
+        server_scope: &str,
+    ) -> Result<HashMap<(ChannelId, MessageId), (u32, u64)>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let tbl = read_txn
+            .open_table(MESSAGE_EDIT_LEDGER_TABLE)
+            .map_err(|e| e.to_string())?;
+        let range = tbl
+            .range((server_scope, 0, 0)..=(server_scope, u64::MAX, u64::MAX))
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for entry in range {
+            let (k, v) = entry.map_err(|e| e.to_string())?;
+            let (_, cid, mid) = k.value();
+            out.insert((cid, mid), v.value());
+        }
+        Ok(out)
+    }
+
+    /// Loads, auto-rotates (every 7d), force-rotates, or prunes (>24h grace) the local DPAPI prekey ring.
+    pub fn ensure_or_rotate_prekeys(
+        &self,
+        server_addr: &str,
+        server_fp: Option<&[u8; 32]>,
+        username: &str,
+        identity: &HybridUserIdentity,
+        now_ms: u64,
+        force_rotate: bool,
+    ) -> Result<ActivePrekeyRingState, String> {
+        let lower = username.trim().to_ascii_lowercase();
+        let mut loaded_from_fallback = false;
+        let existing_bytes: Option<Vec<u8>> = {
+            let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+            let tbl = read_txn
+                .open_table(PREKEY_RING_DPAPI_TABLE)
+                .map_err(|e| e.to_string())?;
+            if let Some(fp) = server_fp {
+                if let Some(r) = tbl
+                    .get((fp_scope_key(fp).as_str(), lower.as_str()))
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(r.value().to_vec())
+                } else {
+                    let pinned_at_addr = read_txn
+                        .open_table(TRUSTED_SERVERS_TABLE)
+                        .map_err(|e| e.to_string())?
+                        .get(server_addr)
+                        .map_err(|e| e.to_string())?
+                        .map(|g| *g.value());
+                    if pinned_at_addr.is_none_or(|pinned| pinned == *fp) {
+                        loaded_from_fallback = true;
+                        tbl.get((server_addr, lower.as_str()))
+                            .map_err(|e| e.to_string())?
+                            .map(|r| r.value().to_vec())
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                tbl.get((server_addr, lower.as_str()))
+                    .map_err(|e| e.to_string())?
+                    .map(|r| r.value().to_vec())
+            }
+        };
+
+        let mut ring: StoredPrekeyRing = if let Some(sealed) = existing_bytes {
+            let plain = Zeroizing::new(unprotect_secret_in(&self.store_dir, &sealed)?);
+            postcard::from_bytes(&plain)
+                .map_err(|e| format!("Gagal decode prekey ring DPAPI: {e}"))?
+        } else {
+            StoredPrekeyRing {
+                next_prekey_id: 1,
+                entries: Vec::new(),
+            }
+        };
+
+        let before_len = ring.entries.len();
+        ring.entries.sort_by_key(|e| e.prekey_id);
+        let max_id = ring.entries.iter().map(|e| e.prekey_id).max().unwrap_or(0);
+        ring.next_prekey_id = ring.next_prekey_id.max(max_id.saturating_add(1)).max(1);
+
+        let mut active_opt: Option<StoredPrekeyEntry> = None;
+        let mut grace_candidates: Vec<StoredPrekeyEntry> = Vec::new();
+        for e in ring.entries.drain(..) {
+            match e.retired_at_ms {
+                None => {
+                    if let Some(mut prev_act) = active_opt.replace(e) {
+                        prev_act.retired_at_ms = Some(now_ms);
+                        grace_candidates.push(prev_act);
+                    }
+                }
+                Some(ret_ms) => {
+                    if now_ms.saturating_sub(ret_ms) < PREKEY_GRACE_MS {
+                        grace_candidates.push(e);
+                    }
+                }
+            }
+        }
+        // Keep at most 1 previous grace prekey inside the 24h grace window.
+        grace_candidates.sort_by_key(|e| e.prekey_id);
+        let mut grace_opt = grace_candidates.pop();
+        drop(grace_candidates);
+
+        let expired_or_trimmed =
+            before_len != (active_opt.is_some() as usize + grace_opt.is_some() as usize);
+
+        let needs_new = match &active_opt {
+            None => true,
+            Some(act) => {
+                force_rotate || now_ms.saturating_sub(act.created_at_ms) >= PREKEY_AUTO_ROTATE_MS
+            }
+        };
+
+        if needs_new {
+            let next_id = ring.next_prekey_id.max(1);
+            ring.next_prekey_id = next_id.saturating_add(1);
+            let (new_sec, _) = generate_signed_prekey(identity, next_id, now_ms)?;
+            let new_bytes = new_sec.to_secret_bytes();
+            if let Some(mut old_act) = active_opt.take() {
+                old_act.retired_at_ms = Some(now_ms);
+                grace_opt = Some(old_act);
+            }
+            active_opt = Some(StoredPrekeyEntry {
+                prekey_id: next_id,
+                created_at_ms: now_ms,
+                retired_at_ms: None,
+                secret_bytes: new_bytes.to_vec(),
+            });
+        }
+
+        if let Some(act) = active_opt {
+            ring.entries.push(act);
+        }
+        if let Some(gr) = grace_opt {
+            ring.entries.push(gr);
+        }
+
+        if needs_new || expired_or_trimmed || loaded_from_fallback {
+            self.write_prekey_ring(server_addr, server_fp, &lower, &ring)?;
+        }
+
+        self.ring_to_active_state(&ring, identity, needs_new)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_initial_prekey(
+        &self,
+        server_addr: &str,
+        server_fp: Option<&[u8; 32]>,
+        username: &str,
+        identity: &HybridUserIdentity,
+        prekey_id: u64,
+        created_at_ms: u64,
+        secret: &HybridSignedPrekeySecret,
+    ) -> Result<ActivePrekeyRingState, String> {
+        let lower = username.trim().to_ascii_lowercase();
+        let ring = StoredPrekeyRing {
+            next_prekey_id: prekey_id.saturating_add(1),
+            entries: vec![StoredPrekeyEntry {
+                prekey_id,
+                created_at_ms,
+                retired_at_ms: None,
+                secret_bytes: secret.to_secret_bytes().to_vec(),
+            }],
+        };
+        self.write_prekey_ring(server_addr, server_fp, &lower, &ring)?;
+        self.ring_to_active_state(&ring, identity, false)
+    }
+
+    fn write_prekey_ring(
+        &self,
+        server_addr: &str,
+        server_fp: Option<&[u8; 32]>,
+        lower: &str,
+        ring: &StoredPrekeyRing,
+    ) -> Result<(), String> {
+        let encoded = Zeroizing::new(
+            postcard::to_allocvec(ring)
+                .map_err(|e| format!("Serialisasi prekey ring gagal: {e}"))?,
+        );
+        let sealed = protect_secret_in(&self.store_dir, &encoded)?;
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut tbl = write_txn
+                .open_table(PREKEY_RING_DPAPI_TABLE)
+                .map_err(|e| e.to_string())?;
+            tbl.insert((server_addr, lower), sealed.as_slice())
+                .map_err(|e| e.to_string())?;
+            if let Some(fp) = server_fp {
+                let fp_key = fp_scope_key(fp);
+                tbl.insert((fp_key.as_str(), lower), sealed.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn ring_to_active_state(
+        &self,
+        ring: &StoredPrekeyRing,
+        identity: &HybridUserIdentity,
+        rotated_or_created: bool,
+    ) -> Result<ActivePrekeyRingState, String> {
+        // Rebuild runtime secrets (active first, then grace).
+        let active_entry = ring
+            .entries
+            .iter()
+            .find(|e| e.retired_at_ms.is_none())
+            .ok_or_else(|| "Ring prekey aktif hilang setelah rotasi.".to_string())?;
+        let active_created_at_ms = active_entry.created_at_ms;
+        let active_sec = HybridSignedPrekeySecret::from_secret_bytes(&active_entry.secret_bytes)?;
+        let active_bundle = active_sec.sign_bundle(identity);
+        let mut secrets = vec![active_sec];
+        let mut grace_count = 0usize;
+        for entry in &ring.entries {
+            if entry.retired_at_ms.is_some()
+                && let Ok(sec) = HybridSignedPrekeySecret::from_secret_bytes(&entry.secret_bytes)
+            {
+                secrets.push(sec);
+                grace_count += 1;
+            }
+        }
+
+        Ok(ActivePrekeyRingState {
+            active_bundle,
+            secrets,
+            rotated_or_created,
+            active_created_at_ms,
+            grace_count,
+        })
     }
 
     #[allow(clippy::type_complexity)]
@@ -342,13 +749,13 @@ impl TofuTrustStore {
         server_addr: &str,
         server_fp: Option<[u8; 32]>,
         username: &str,
-        token: [u8; 32],
+        token: &SecretToken,
         identity: &HybridUserIdentity,
     ) -> Result<(), String> {
         let raw_auto_key = Zeroizing::new(random_bytes::<32>()?);
         let auto_vault = seal_vault_with_raw_key(identity, &raw_auto_key)?;
         let sealed_auto_key = protect_secret_in(&self.store_dir, &*raw_auto_key)?;
-        let sealed_token = protect_secret_in(&self.store_dir, &token)?;
+        let sealed_token = protect_secret_in(&self.store_dir, token.as_bytes())?;
         let sess = SavedClientSession {
             server_addr: server_addr.to_string(),
             server_fp,
@@ -371,7 +778,7 @@ impl TofuTrustStore {
         Ok(())
     }
 
-    pub fn load_last_session(&self) -> Result<Option<(SavedClientSession, [u8; 32])>, String> {
+    pub fn load_last_session(&self) -> Result<Option<(SavedClientSession, SecretToken)>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let tbl = read_txn
             .open_table(CLIENT_SESSION_TABLE)
@@ -382,11 +789,13 @@ impl TofuTrustStore {
         let sess: SavedClientSession =
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
         let token_vec = Zeroizing::new(unprotect_secret_in(&self.store_dir, &sess.sealed_token)?);
-        let token: [u8; 32] = token_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| "Panjang token sesi keystore tidak valid.".to_string())?;
-        Ok(Some((sess, token)))
+        let arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+            token_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Panjang token sesi keystore tidak valid.".to_string())?,
+        );
+        Ok(Some((sess, SecretToken::new(*arr))))
     }
 
     pub fn unlock_saved_identity(

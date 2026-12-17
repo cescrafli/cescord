@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -42,9 +42,10 @@ impl TokenBucket {
     }
 }
 
-/// Sharded, bounded per-IP handshake rate limiter avoiding global lock contention under IP floods.
+/// Sharded, bounded per-IP handshake rate limiter with randomized SipHash shard routing.
 pub struct HandshakeRateLimiter {
     per_shard_max: usize,
+    shard_hasher: RandomState,
     shards: [Mutex<HashMap<IpAddr, TokenBucket>>; SHARD_COUNT],
 }
 
@@ -53,12 +54,13 @@ impl HandshakeRateLimiter {
         let per_shard_max = (max_entries.max(64) / SHARD_COUNT).max(4);
         Self {
             per_shard_max,
+            shard_hasher: RandomState::new(),
             shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         }
     }
 
-    pub async fn check(&self, ip: IpAddr) -> bool {
-        let idx = shard_index(&ip);
+    pub fn check(&self, ip: IpAddr) -> bool {
+        let idx = (self.shard_hasher.hash_one(ip) as usize) & (SHARD_COUNT - 1);
         let mut guard = self.shards[idx]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -76,10 +78,4 @@ impl HandshakeRateLimiter {
         let entry = guard.entry(ip).or_insert_with(|| TokenBucket::new(16.0));
         entry.allow(16.0, 6.0)
     }
-}
-
-fn shard_index(ip: &IpAddr) -> usize {
-    let mut hasher = DefaultHasher::new();
-    ip.hash(&mut hasher);
-    (hasher.finish() as usize) & (SHARD_COUNT - 1)
 }

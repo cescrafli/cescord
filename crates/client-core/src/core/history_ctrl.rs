@@ -43,7 +43,7 @@ pub fn ingest_history_batch(
                         Some("Pesan tidak terenkripsi ditolak".into()),
                     )
                 };
-                immediate.push(build_decrypted_msg(&raw, body, None, None, None, locked));
+                immediate.push(build_decrypted_msg(&raw, 0, body, None, None, None, locked));
             }
             MessageBody::E2ee(env) => {
                 if let Some(epoch_key) = sess.keyring.get_key(raw.channel_id, env.epoch).cloned() {
@@ -56,6 +56,7 @@ pub fn ingest_history_batch(
                     } else if sess.peer_trust.has_conflict(raw.sender_id) {
                         immediate.push(build_decrypted_msg(
                             &raw,
+                            env.edit_revision,
                             String::new(),
                             None,
                             None,
@@ -73,6 +74,7 @@ pub fn ingest_history_batch(
                 {
                     immediate.push(build_decrypted_msg(
                         &raw,
+                        env.edit_revision,
                         String::new(),
                         None,
                         None,
@@ -111,13 +113,16 @@ pub fn ingest_history_batch(
                 let MessageBody::E2ee(ref env) = job.raw.payload else {
                     continue;
                 };
-                let op_ctx = if job.raw.edited_at_ms.is_some() {
+                let op_ctx = if job.raw.edited_at_ms.is_some() || env.edit_revision > 0 {
                     ChatOpContext::Edit {
                         message_id: job.raw.id,
+                        edit_revision: env.edit_revision,
                     }
                 } else {
                     ChatOpContext::New
                 };
+                let env_rev = env.edit_revision;
+                let env_signed_ms = env.signed_at_unix_ms;
                 match open_chat_payload_stateless(
                     &job.epoch_key,
                     &job.sender_keys,
@@ -134,26 +139,39 @@ pub fn ingest_history_batch(
                         if let Some(ref att) = valid_att {
                             unlocked_attachments.push((att.meta.hash, att.clone()));
                         }
-                        let new_seq_proof = if job.raw.edited_at_ms.is_none() {
+                        let is_edited = job.raw.edited_at_ms.is_some() || env_rev > 0;
+                        let new_seq_proof = if !is_edited {
                             Some((env.epoch, env.sender_instance_id, env.sender_seq))
                         } else {
                             None
                         };
+                        let edit_proof = if is_edited && env_rev > 0 {
+                            Some((env_rev, env_signed_ms))
+                        } else {
+                            None
+                        };
+                        let mut dec_msg = build_decrypted_msg(
+                            &job.raw,
+                            env_rev,
+                            plain.body,
+                            plain.reply_to,
+                            plain.reply_preview,
+                            valid_att,
+                            None,
+                        );
+                        if is_edited {
+                            dec_msg.edited_at_ms = Some(env_signed_ms);
+                        }
                         items.push(DecryptedHistoryItem {
-                            msg: build_decrypted_msg(
-                                &job.raw,
-                                plain.body,
-                                plain.reply_to,
-                                plain.reply_preview,
-                                valid_att,
-                                None,
-                            ),
+                            msg: dec_msg,
                             new_seq_proof,
+                            edit_proof,
                         });
                     }
                     Err(e) => items.push(DecryptedHistoryItem {
                         msg: build_decrypted_msg(
                             &job.raw,
+                            env_rev,
                             String::new(),
                             None,
                             None,
@@ -161,6 +179,7 @@ pub fn ingest_history_batch(
                             Some(e),
                         ),
                         new_seq_proof: None,
+                        edit_proof: None,
                     }),
                 }
             }
@@ -203,7 +222,35 @@ pub fn merge_decrypted_history_batch(
     }
 
     let mut verified_msgs = Vec::with_capacity(items.len());
+    let mut edit_ledger_updates = Vec::new();
     for mut item in items {
+        let incoming_rev = item
+            .edit_proof
+            .map(|(r, _)| r)
+            .unwrap_or(item.msg.edit_revision);
+        let incoming_ts = item.edit_proof.map(|(_, t)| t).unwrap_or(0);
+        if item.msg.locked_notice.is_none()
+            && let Some(&(ledger_rev, ledger_ts)) =
+                sess.edit_revisions.get(&(channel_id, item.msg.id))
+            && (incoming_rev < ledger_rev
+                || (incoming_rev == ledger_rev && ledger_rev > 0 && incoming_ts != ledger_ts))
+        {
+            item.msg.body.clear();
+            item.msg.attachment = None;
+            item.msg.reply_to = None;
+            item.msg.reply_preview = None;
+            item.msg.locked_notice = Some(format!(
+                "DITOLAK: Server mencoba rollback pesan ke revisi #{incoming_rev} (lokal #{ledger_rev})."
+            ));
+        } else if let Some((rev, ts)) = item.edit_proof
+            && item.msg.locked_notice.is_none()
+            && rev > 0
+        {
+            sess.edit_revisions
+                .insert((channel_id, item.msg.id), (rev, ts));
+            edit_ledger_updates.push((channel_id, item.msg.id, rev, ts));
+        }
+
         if let Some((ep, inst, seq)) = item.new_seq_proof
             && item.msg.locked_notice.is_none()
             && let Err(err) = sess.verify_and_record_history_seq(
@@ -222,6 +269,16 @@ pub fn merge_decrypted_history_batch(
             item.msg.locked_notice = Some(err);
         }
         verified_msgs.push(item.msg);
+    }
+
+    if !edit_ledger_updates.is_empty()
+        && let Some(ref st) = sess.trust_store
+    {
+        let store = Arc::clone(st);
+        let scope = sess.server_scope.clone();
+        sess.rt_handle.spawn_blocking(move || {
+            let _ = store.record_edit_revisions_batch(&scope, &edit_ledger_updates);
+        });
     }
 
     let list = sess.messages.entry(channel_id).or_default();

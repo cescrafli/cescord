@@ -101,6 +101,11 @@ fn mixer_loop(shared: Arc<SharedAudioState>, out_rate: u32, rx: Receiver<Decoded
                     let resampled = resample_linear(&pcm, VOICE_SAMPLE_RATE, out_rate);
                     shared.remote_sb_ring.push_slice(&resampled);
                 }
+                VoicePayloadKind::EndOfSpeech => {
+                    if let Some(state) = peers.get_mut(&ev.sender_id) {
+                        state.jitter.mark_end_of_speech();
+                    }
+                }
             }
         }
 
@@ -118,10 +123,12 @@ fn mixer_loop(shared: Arc<SharedAudioState>, out_rate: u32, rx: Receiver<Decoded
                 let avail = slot.ring.available_read();
                 if avail < target_ring_lead {
                     state.jitter.pull_samples(FEED_CHUNK_24K, &mut temp_24k);
-                    state.resampler_out.process_into(
+                    let skew = state.jitter.suggested_skew();
+                    state.resampler_out.process_into_with_skew(
                         &temp_24k,
                         VOICE_SAMPLE_RATE,
                         out_rate,
+                        skew,
                         &mut out_pcm,
                     );
                     slot.ring.push_slice(&out_pcm);

@@ -1,18 +1,21 @@
-use crate::core::state::{ActiveSession, PendingKickRotation};
+use crate::core::state::{ActiveSession, BgOpResult, PendingKickRotation};
 use crate::net::SharedVoiceCrypto;
-use crate::store::TofuTrustStore;
+use crate::store::{EpochPersistRecord, TofuTrustStore};
 use cescord_crypto::group_keys::{
-    create_epoch_proposal, group_proposal_hash, open_epoch_proposal,
+    ChannelEpochKey, create_epoch_proposal, group_proposal_hash, unwrap_verified_epoch_proposal,
     verify_epoch_proposal_signature,
 };
-use cescord_crypto::identity::{compute_safety_number, user_bundle_fingerprint};
+use cescord_crypto::identity::{
+    HybridSignedPrekeySecret, compute_safety_number, user_bundle_fingerprint,
+};
 use cescord_crypto::tofu::{PeerTrustDirectory, TofuDecision};
 use cescord_proto::{
-    ChannelId, ChannelInfo, ControlClientFrame, EpochId, MessageBody, PublicIdentityKeys, Role,
-    SignedGroupEpoch, UserId, UserPublicBundle,
+    ChannelId, ChannelInfo, ControlClientFrame, EpochId, MAX_MEMBERS_PER_EPOCH, MessageBody,
+    PublicIdentityKeys, Role, SignedGroupEpoch, SignedPrekeyBundle, UserId, UserPublicBundle,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_PENDING_EPOCHS: usize = 512;
@@ -66,19 +69,18 @@ pub fn ingest_bundles_into_directory(
     dir: &mut PeerTrustDirectory,
     verified_safety: &mut HashSet<UserId>,
     server_scope: &str,
-    store: Option<&TofuTrustStore>,
+    store: Option<&Arc<TofuTrustStore>>,
+    rt_handle: Option<&tokio::runtime::Handle>,
     voice_crypto: Option<&SharedVoiceCrypto>,
 ) {
+    let mut first_use_pins = Vec::new();
     for b in bundles {
         let uid = b.user_id;
         let ed_vk = b.keys.ed25519_vk;
         let decision = dir.ingest_bundle(b.clone());
         match decision {
             TofuDecision::FirstUsePin => {
-                if let Some(st) = store {
-                    let fp = user_bundle_fingerprint(&b.keys);
-                    let _ = st.pin_peer(server_scope, uid, &fp);
-                }
+                first_use_pins.push((uid, user_bundle_fingerprint(&b.keys)));
                 if let Some(vc) = voice_crypto {
                     vc.set_peer_ed25519_key(uid, ed_vk);
                 }
@@ -95,6 +97,32 @@ pub fn ingest_bundles_into_directory(
                 }
             }
         }
+    }
+    if !first_use_pins.is_empty()
+        && let Some(st) = store
+    {
+        let st_clone = Arc::clone(st);
+        let scope_own = server_scope.to_string();
+        if let Some(rt) = rt_handle {
+            rt.spawn_blocking(move || {
+                let _ = st_clone.pin_peers_batch(&scope_own, &first_use_pins);
+            });
+        } else {
+            let _ = st_clone.pin_peers_batch(&scope_own, &first_use_pins);
+        }
+    }
+}
+
+fn flush_persist_epoch_records(sess: &ActiveSession, batch: Vec<EpochPersistRecord>) {
+    if batch.is_empty() {
+        return;
+    }
+    if let Some(ref st) = sess.trust_store {
+        let st_clone = Arc::clone(st);
+        let scope_own = sess.server_scope.clone();
+        sess.rt_handle.spawn_blocking(move || {
+            let _ = st_clone.save_epoch_records_batch(&scope_own, &batch);
+        });
     }
 }
 
@@ -119,6 +147,7 @@ fn apply_single_epoch_step(
     sess: &mut ActiveSession,
     signed: &SignedGroupEpoch,
     from_snapshot: bool,
+    persist_batch: &mut Vec<EpochPersistRecord>,
 ) -> EpochApplyOutcome {
     let cid = signed.proposal.channel_id;
     let ep = signed.proposal.new_epoch;
@@ -218,12 +247,15 @@ fn apply_single_epoch_step(
         return EpochApplyOutcome::NoOp;
     };
 
-    if verify_epoch_proposal_signature(&signed.proposal, &pk).is_err() {
-        sess.equivocation_alerts.push(format!(
-            "PERINGATAN KEAMANAN: Tanda tangan proposal epoch channel #{cid} epoch #{ep} tidak valid!"
-        ));
-        return EpochApplyOutcome::NoOp;
-    }
+    let verified = match verify_epoch_proposal_signature(&signed.proposal, &pk, true) {
+        Ok(v) => v,
+        Err(_) => {
+            sess.equivocation_alerts.push(format!(
+                "PERINGATAN KEAMANAN: Tanda tangan proposal epoch channel #{cid} epoch #{ep} tidak valid!"
+            ));
+            return EpochApplyOutcome::NoOp;
+        }
+    };
 
     let roster: HashSet<UserId> = signed
         .proposal
@@ -235,15 +267,6 @@ fn apply_single_epoch_step(
     sess.epoch_hashes.insert((cid, ep), this_hash);
     sess.epoch_prev_hashes
         .insert((cid, ep), signed.proposal.prev_epoch_hash);
-    if !hash_already_pinned && let Some(ref store) = sess.trust_store {
-        let _ = store.save_epoch_chain(
-            &sess.server_scope,
-            cid,
-            ep,
-            &signed.proposal.prev_epoch_hash,
-            &this_hash,
-        );
-    }
     let known_latest = sess
         .known_server_epochs
         .get(&cid)
@@ -277,9 +300,44 @@ fn apply_single_epoch_step(
         }
     }
 
-    if let Ok(key) = open_epoch_proposal(&sess.user_identity, sess.me.id, &signed.proposal, &pk) {
+    let prekey_refs: Vec<&HybridSignedPrekeySecret> = sess.prekey_secrets.iter().collect();
+    let unwrapped_key = if let Some(own) = sess.proposed_epoch_keys.remove(&(cid, ep, this_hash)) {
+        Some(own)
+    } else if let Ok(key) = unwrap_verified_epoch_proposal(
+        verified,
+        sess.me.id,
+        &sess.user_identity.fingerprint(),
+        &prekey_refs,
+        Some(&sess.user_identity),
+    ) {
+        Some(key)
+    } else {
+        sess.persisted_epoch_secrets
+            .get(&(cid, ep))
+            .map(|cached| ChannelEpochKey::from_zeroizing(cid, ep, cached.clone()))
+    };
+
+    let mut secret_to_persist = None;
+    if let Some(key) = unwrapped_key {
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            sess.persisted_epoch_secrets.entry((cid, ep))
+        {
+            let z = key.export_secret_zeroizing();
+            e.insert(z.clone());
+            secret_to_persist = Some(z);
+        }
         sess.keyring.insert_epoch(key.clone());
         sess.conn.voice_crypto.install_epoch_key(key);
+    }
+
+    if !hash_already_pinned || secret_to_persist.is_some() {
+        persist_batch.push(EpochPersistRecord {
+            channel_id: cid,
+            epoch_id: ep,
+            prev_hash: signed.proposal.prev_epoch_hash,
+            this_hash,
+            secret: secret_to_persist,
+        });
     }
 
     EpochApplyOutcome::Applied {
@@ -296,6 +354,17 @@ pub fn apply_signed_epoch_with_mode(
     signed: &SignedGroupEpoch,
     from_snapshot: bool,
 ) {
+    let mut persist_batch = Vec::new();
+    apply_signed_epoch_into_batch(sess, signed, from_snapshot, &mut persist_batch);
+    flush_persist_epoch_records(sess, persist_batch);
+}
+
+fn apply_signed_epoch_into_batch(
+    sess: &mut ActiveSession,
+    signed: &SignedGroupEpoch,
+    from_snapshot: bool,
+    persist_batch: &mut Vec<EpochPersistRecord>,
+) {
     let mut worklist = VecDeque::from([(signed.clone(), from_snapshot)]);
     let mut steps = 0usize;
     while let Some((cur, snap)) = worklist.pop_front() {
@@ -303,7 +372,7 @@ pub fn apply_signed_epoch_with_mode(
             break;
         }
         steps += 1;
-        match apply_single_epoch_step(sess, &cur, snap) {
+        match apply_single_epoch_step(sess, &cur, snap, persist_batch) {
             EpochApplyOutcome::NoOp => {}
             EpochApplyOutcome::AlreadyHydrated { cid, ep } => {
                 if ep > 1
@@ -351,6 +420,16 @@ pub fn ingest_epoch_batch_smart(
     allow_anchor: bool,
     requested_start: Option<EpochId>,
 ) {
+    if !epochs
+        .windows(2)
+        .all(|w| w[0].proposal.new_epoch < w[1].proposal.new_epoch)
+    {
+        sess.equivocation_alerts.push(format!(
+            "PERINGATAN KEAMANAN: Urutan nomor epoch pada channel #{cid} tidak valid atau duplikat!"
+        ));
+        return;
+    }
+
     let (min_before, _) = channel_epoch_bounds(sess, cid);
     let step = sess
         .epoch_bridge_step
@@ -359,6 +438,7 @@ pub fn ingest_epoch_batch_smart(
         .unwrap_or(64)
         .clamp(1, 64);
 
+    let mut persist_batch = Vec::new();
     if min_before > 0
         && !allow_anchor
         && epochs
@@ -369,31 +449,40 @@ pub fn ingest_epoch_batch_smart(
         if let Some(start) = requested_start
             && let Some(last) = epochs.last()
             && (epochs.len() as u64) < step
+            && last.proposal.new_epoch >= start
             && last.proposal.new_epoch + 1 < min_before
+            && let Some(fitted_raw) = last
+                .proposal
+                .new_epoch
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
         {
-            let fitted = (last.proposal.new_epoch - start + 1).clamp(1, 64);
+            let fitted = fitted_raw.clamp(1, 64);
             sess.epoch_bridge_step.insert(cid, fitted);
         }
         // Apply highest -> lowest so `min_before - 1` links immediately via forward hash check with O(1) buffering.
         for ep in epochs.iter().rev() {
-            apply_signed_epoch_with_mode(sess, ep, false);
+            apply_signed_epoch_into_batch(sess, ep, false, &mut persist_batch);
         }
     } else {
         for (idx, ep) in epochs.iter().enumerate() {
-            apply_signed_epoch_with_mode(sess, ep, allow_anchor && idx == 0);
+            apply_signed_epoch_into_batch(sess, ep, allow_anchor && idx == 0, &mut persist_batch);
         }
     }
+    flush_persist_epoch_records(sess, persist_batch);
 }
 
 pub fn drain_pending_epochs(sess: &mut ActiveSession) {
     let mut keys: Vec<(ChannelId, u64)> = sess.pending_epochs.keys().copied().collect();
     keys.sort_unstable();
+    let mut persist_batch = Vec::new();
     for k in keys {
         if let Some(ep) = sess.pending_epochs.remove(&k) {
             let allow_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != k.0);
-            apply_signed_epoch_with_mode(sess, &ep, allow_anchor);
+            apply_signed_epoch_into_batch(sess, &ep, allow_anchor, &mut persist_batch);
         }
     }
+    flush_persist_epoch_records(sess, persist_batch);
 }
 
 fn compute_next_bridge_request(sess: &ActiveSession, cid: ChannelId) -> Option<EpochId> {
@@ -515,11 +604,14 @@ pub fn authorized_verified_recipients(
     sess: &ActiveSession,
     ch: &ChannelInfo,
     exclude_uid: Option<UserId>,
-) -> Vec<(UserId, PublicIdentityKeys)> {
+) -> Result<Vec<(UserId, PublicIdentityKeys, SignedPrekeyBundle)>, String> {
     let mut list = Vec::new();
     let my_id = sess.me.id;
     if exclude_uid != Some(my_id) && ch.allows_user(my_id) {
-        list.push((my_id, sess.user_identity.public_keys()));
+        let my_spk = sess.active_prekey.clone().ok_or_else(|| {
+            "Signed prekey lokal belum siap untuk membungkus kunci epoch baru.".to_string()
+        })?;
+        list.push((my_id, sess.user_identity.public_keys(), my_spk));
     }
     for u in &sess.users {
         if u.id == my_id
@@ -529,11 +621,75 @@ pub fn authorized_verified_recipients(
         {
             continue;
         }
-        if let Ok(keys) = sess.peer_trust.get_verified_keys(u.id) {
-            list.push((u.id, keys.clone()));
+        if let (Ok(keys), Ok(spk)) = (
+            sess.peer_trust.get_verified_keys(u.id),
+            sess.peer_trust.get_verified_prekey(u.id),
+        ) {
+            list.push((u.id, keys.clone(), spk.clone()));
         }
     }
-    list
+    if list.len() > MAX_MEMBERS_PER_EPOCH {
+        return Err(format!(
+            "Jumlah anggota terverifikasi ({}) melebihi batas MAX_MEMBERS_PER_EPOCH ({MAX_MEMBERS_PER_EPOCH}).",
+            list.len()
+        ));
+    }
+    Ok(list)
+}
+
+fn spawn_epoch_proposal_worker(
+    sess: &mut ActiveSession,
+    channel_id: ChannelId,
+    prev: EpochId,
+    prev_hash: [u8; 32],
+    next: EpochId,
+    recipients: Vec<(UserId, PublicIdentityKeys, SignedPrekeyBundle)>,
+) -> bool {
+    if recipients.is_empty() {
+        return false;
+    }
+    if recipients.len() > MAX_MEMBERS_PER_EPOCH {
+        let _ = sess.bg_tx.send(BgOpResult::EpochProposalFailed {
+            channel_id,
+            reason: format!(
+                "Rotasi epoch channel #{channel_id} ditolak: melebihi {MAX_MEMBERS_PER_EPOCH} penerima."
+            ),
+        });
+        sess.notify_wakeup();
+        return false;
+    }
+    sess.queued_kick_rotations.retain(|&(c, _)| c != channel_id);
+    sess.pending_epoch_rechecks.remove(&channel_id);
+    sess.epoch_proposal_inflight
+        .insert(channel_id, Instant::now());
+    let identity = sess.user_identity.clone();
+    let my_id = sess.me.id;
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    sess.rt_handle.spawn_blocking(move || {
+        match create_epoch_proposal(
+            &identity,
+            my_id,
+            channel_id,
+            prev,
+            prev_hash,
+            next,
+            &recipients,
+        ) {
+            Ok((epoch_key, proposal)) => {
+                let _ = tx.send(BgOpResult::EpochProposalReady {
+                    channel_id,
+                    proposal: Box::new(proposal),
+                    epoch_key,
+                });
+            }
+            Err(reason) => {
+                let _ = tx.send(BgOpResult::EpochProposalFailed { channel_id, reason });
+            }
+        }
+        crate::notify_wakeup_slot(&wakeup);
+    });
+    true
 }
 
 /// Ensures `channel_id` has an active hash-chained `ChannelEpochKey` including all verified channel peers.
@@ -559,17 +715,30 @@ pub fn ensure_channel_epoch(
         .queued_kick_rotations
         .iter()
         .any(|&(c, _)| c == channel_id);
+    let exhausted = cur_ep > 0 && sess.keyring.is_text_ratchet_exhausted(channel_id, cur_ep);
     let epoch_live_allowed = cur_ep > 0
         && sess.keyring.is_epoch_allowed_live(channel_id, cur_ep)
         && !pending_kick
-        && !queued_kick;
+        && !queued_kick
+        && !exhausted;
 
-    let recipients = authorized_verified_recipients(sess, &ch, None);
+    let recipients = match authorized_verified_recipients(sess, &ch, None) {
+        Ok(r) => r,
+        Err(reason) => {
+            if !sess.epoch_proposal_inflight.contains_key(&channel_id) {
+                let _ = sess
+                    .bg_tx
+                    .send(BgOpResult::EpochProposalFailed { channel_id, reason });
+                sess.notify_wakeup();
+            }
+            return false;
+        }
+    };
     let need_rotate = if force_rotate || cur_ep == 0 || !epoch_live_allowed {
         true
     } else if let Some(roster) = sess.epoch_rosters.get(&(channel_id, cur_ep)) {
         roster.iter().any(|uid| sess.kicked_users.contains(uid))
-            || recipients.iter().any(|(uid, _)| !roster.contains(uid))
+            || recipients.iter().any(|(uid, _, _)| !roster.contains(uid))
     } else {
         true
     };
@@ -582,7 +751,15 @@ pub fn ensure_channel_epoch(
         return true;
     }
 
-    if sess.epoch_proposal_inflight.contains_key(&channel_id) || pending_kick {
+    if sess.epoch_proposal_inflight.contains_key(&channel_id) {
+        let entry = sess
+            .pending_epoch_rechecks
+            .entry(channel_id)
+            .or_insert(false);
+        *entry |= force_rotate;
+        return false;
+    }
+    if pending_kick {
         return false;
     }
 
@@ -612,23 +789,7 @@ pub fn ensure_channel_epoch(
     let Some(next) = prev.checked_add(1) else {
         return false;
     };
-    if let Ok((_, proposal)) = create_epoch_proposal(
-        &sess.user_identity,
-        sess.me.id,
-        channel_id,
-        prev,
-        prev_hash,
-        next,
-        &recipients,
-    ) {
-        sess.queued_kick_rotations.retain(|&(c, _)| c != channel_id);
-        sess.epoch_proposal_inflight
-            .insert(channel_id, Instant::now());
-        sess.conn
-            .send(ControlClientFrame::ProposeGroupEpoch(proposal));
-        return false;
-    }
-
+    let _ = spawn_epoch_proposal_worker(sess, channel_id, prev, prev_hash, next, recipients);
     false
 }
 
@@ -684,22 +845,18 @@ fn send_kick_rotation_proposal(
     let Some(prev_hash) = sess.epoch_hashes.get(&(ch.id, latest)).copied() else {
         return false;
     };
-    let recipients = authorized_verified_recipients(sess, ch, Some(kicked_uid));
-    if let Ok((_, proposal)) = create_epoch_proposal(
-        &sess.user_identity,
-        sess.me.id,
-        ch.id,
-        latest,
-        prev_hash,
-        next,
-        &recipients,
-    ) {
-        sess.epoch_proposal_inflight.insert(ch.id, Instant::now());
-        sess.conn
-            .send(ControlClientFrame::ProposeGroupEpoch(proposal));
-        return true;
-    }
-    false
+    let recipients = match authorized_verified_recipients(sess, ch, Some(kicked_uid)) {
+        Ok(r) => r,
+        Err(reason) => {
+            let _ = sess.bg_tx.send(BgOpResult::EpochProposalFailed {
+                channel_id: ch.id,
+                reason,
+            });
+            sess.notify_wakeup();
+            return false;
+        }
+    };
+    spawn_epoch_proposal_worker(sess, ch.id, latest, prev_hash, next, recipients)
 }
 
 /// Invalidates pre-kick epochs immediately across all channels, elects the primary rotator,
@@ -990,4 +1147,66 @@ pub fn verify_peer_safety_number(
     }
     sess.verified_safety_peers.insert(peer_id);
     Ok(())
+}
+
+/// Rotates this device's signed prekey immediately off-thread and publishes the new bundle upon completion.
+pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
+    let Some(ref st) = sess.trust_store else {
+        let _ = sess.bg_tx.send(BgOpResult::Error(
+            "Penyimpanan DPAPI lokal diperlukan untuk merotasi signed prekey.".into(),
+        ));
+        sess.notify_wakeup();
+        return;
+    };
+    let store = Arc::clone(st);
+    let addr = sess.server_addr.clone();
+    let fp = sess.conn.server_fingerprint;
+    let uname = sess.me.username.clone();
+    let id = sess.user_identity.clone();
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    let now_ms = crate::unix_now_ms();
+    sess.rt_handle.spawn_blocking(move || {
+        match store.ensure_or_rotate_prekeys(&addr, Some(&fp), &uname, &id, now_ms, true) {
+            Ok(state) => {
+                let _ = tx.send(BgOpResult::PrekeyRotated {
+                    secrets: state.secrets,
+                    active_bundle: state.active_bundle,
+                    grace_count: state.grace_count,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BgOpResult::Error(e));
+            }
+        }
+        crate::notify_wakeup_slot(&wakeup);
+    });
+}
+
+/// Clears DPAPI-cached epoch secrets on disk and historical epoch keys in memory while preserving active live keys.
+pub fn purge_local_epoch_cache_now(sess: &mut ActiveSession) {
+    sess.persisted_epoch_secrets.clear();
+    sess.proposed_epoch_keys.clear();
+    sess.keyring.purge_non_active_epochs();
+    sess.conn.voice_crypto.purge_cached_keys_except_active();
+    let Some(ref st) = sess.trust_store else {
+        let _ = sess.bg_tx.send(BgOpResult::EpochCachePurged { removed: 0 });
+        sess.notify_wakeup();
+        return;
+    };
+    let store = Arc::clone(st);
+    let scope = sess.server_scope.clone();
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    sess.rt_handle.spawn_blocking(move || {
+        match store.purge_epoch_secrets(&scope) {
+            Ok(removed) => {
+                let _ = tx.send(BgOpResult::EpochCachePurged { removed });
+            }
+            Err(e) => {
+                let _ = tx.send(BgOpResult::Error(e));
+            }
+        }
+        crate::notify_wakeup_slot(&wakeup);
+    });
 }

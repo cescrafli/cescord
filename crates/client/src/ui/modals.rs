@@ -5,7 +5,8 @@ use crate::ui::theme::{
 use cescord_client_core::core::state::ActiveSession;
 use cescord_client_core::core::{
     accept_peer_tofu_conflict, ensure_channel_epoch, join_voice_channel, peer_safety_number,
-    switch_text_or_dm_channel, verify_peer_safety_number,
+    purge_local_epoch_cache_now, rotate_my_signed_prekey_now, switch_text_or_dm_channel,
+    verify_peer_safety_number,
 };
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
 use cescord_proto::{ChannelKind, ControlClientFrame};
@@ -233,10 +234,19 @@ pub(crate) fn render_workspace_modals(
                 ui.label(format!("Server: {}", sess.server_addr));
                 ui.label("Transport KEM : X25519 + NIST FIPS 203 ML-KEM-768");
                 ui.label(
-                    "Signatures    : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth & v7 New/Edit Chat)",
+                    "Signatures    : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth, Epoch & EditRev Bind v8)",
                 );
-                ui.label("Group E2EE    : Per-Channel Epoch KEM + 128B Padded ChaCha20-Poly1305");
+                ui.label("Group E2EE    : Rotating SignedPrekey + Bounded BLAKE3 Ratchet + 128B Pad");
                 ui.label(format!("My Identity FP: {user_fp}"));
+                let pk_id = sess
+                    .active_prekey
+                    .as_ref()
+                    .map(|p| format!("#{}", p.prekey_id))
+                    .unwrap_or_else(|| "-".into());
+                ui.label(format!(
+                    "Signed Prekey : {pk_id} ({} grace key aktif)",
+                    sess.prekey_grace_count
+                ));
                 ui.label(format!("Transport Ratchet Epoch: #{}", sess.rekey_epoch));
                 ui.label(format!("Channel Group Key Epoch: #{active_group_epoch}"));
                 ui.add_space(4.0);
@@ -260,6 +270,21 @@ pub(crate) fn render_workspace_modals(
                         .clicked()
                     {
                         ensure_channel_epoch(sess, sess.selected_channel, true);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(Button::new("Rotate Signed Prekey").fill(ACCENT_BLURPLE))
+                        .clicked()
+                    {
+                        rotate_my_signed_prekey_now(sess);
+                    }
+                    if ui
+                        .add(Button::new("Purge Local Epoch Cache").fill(STATUS_DND))
+                        .clicked()
+                    {
+                        purge_local_epoch_cache_now(sess);
                     }
                 });
 

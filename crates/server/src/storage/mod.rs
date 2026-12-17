@@ -17,11 +17,14 @@ use zeroize::Zeroizing;
 use std::ptr;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    CryptUnprotectData,
 };
 use zeroize::Zeroize;
 
-const DPAPI_KEY_MAGIC: &[u8; 8] = b"CCSRVDP6";
+const DPAPI_KEY_USER_MAGIC: &[u8; 9] = b"CCSRVDP8U";
+const DPAPI_KEY_MACHINE_MAGIC: &[u8; 9] = b"CCSRVDP8M";
+const DPAPI_KEY_LEGACY_V6_MAGIC: &[u8; 8] = b"CCSRVDP6";
 const SERVER_DPAPI_ENTROPY: &[u8] = b"CesCord-Server-DPAPI-v6";
 
 pub struct ServerStorage {
@@ -36,17 +39,28 @@ impl ServerStorage {
         server_name: String,
         orphan_blob_ttl_ms: u64,
     ) -> Result<(Self, HybridServerIdentity), String> {
+        Self::open_with_options(data_dir, server_name, orphan_blob_ttl_ms, None, false)
+    }
+
+    pub fn open_with_options(
+        data_dir: &Path,
+        server_name: String,
+        orphan_blob_ttl_ms: u64,
+        initial_invite_code: Option<String>,
+        dpapi_local_machine: bool,
+    ) -> Result<(Self, HybridServerIdentity), String> {
         fs::create_dir_all(data_dir).map_err(|e| format!("Gagal buat direktori data: {e}"))?;
         let attachments_dir = data_dir.join("attachments");
         fs::create_dir_all(&attachments_dir)
             .map_err(|e| format!("Gagal buat direktori attachments: {e}"))?;
 
         let identity_path = data_dir.join("server_identity.key");
-        let identity = load_or_create_server_identity(&identity_path)?;
+        let identity = load_or_create_server_identity(&identity_path, dpapi_local_machine)?;
 
-        let v7_path = data_dir.join("cescord_server_v7.redb");
-        if !v7_path.exists() {
+        let v8_path = data_dir.join("cescord_server_v8.redb");
+        if !v8_path.exists() {
             let legacy_source = [
+                data_dir.join("cescord_server_v7.redb"),
                 data_dir.join("cescord_server_v6.redb"),
                 data_dir.join("cescord_server_v5.redb"),
                 data_dir.join("cescord_server_v4.redb"),
@@ -57,18 +71,18 @@ impl ServerStorage {
             .find(|p| p.exists());
 
             if let Some(src) = legacy_source {
-                let staging_path = data_dir.join("cescord_server_v7.redb.migrating");
+                let staging_path = data_dir.join("cescord_server_v8.redb.migrating");
                 let _ = fs::remove_file(&staging_path);
                 fs::copy(&src, &staging_path).map_err(|e| {
-                    format!("Gagal menyalin database lama untuk migrasi ke v7: {e}")
+                    format!("Gagal menyalin database lama untuk migrasi ke v8: {e}")
                 })?;
                 let mig_res = (|| -> Result<(), String> {
                     let staging_db = Database::create(&staging_path)
-                        .map_err(|e| format!("Gagal buka staging redb v7: {e}"))?;
+                        .map_err(|e| format!("Gagal buka staging redb v8: {e}"))?;
                     ensure_migrated_and_seeded(&staging_db, &server_name)?;
                     drop(staging_db);
-                    atomic_replace_file(&staging_path, &v7_path)
-                        .map_err(|e| format!("Gagal finalisasi rename redb v7: {e}"))?;
+                    atomic_replace_file(&staging_path, &v8_path)
+                        .map_err(|e| format!("Gagal finalisasi rename redb v8: {e}"))?;
                     Ok(())
                 })();
                 if let Err(err) = mig_res {
@@ -78,7 +92,7 @@ impl ServerStorage {
             }
         }
 
-        let db = Database::create(&v7_path).map_err(|e| format!("Gagal buka redb v7: {e}"))?;
+        let db = Database::create(&v8_path).map_err(|e| format!("Gagal buka redb v8: {e}"))?;
         ensure_migrated_and_seeded(&db, &server_name)?;
 
         let storage = Self {
@@ -86,6 +100,10 @@ impl ServerStorage {
             attachments_dir,
             server_name,
         };
+        if let Some(code) = initial_invite_code {
+            storage.users().set_invite_code(&code)?;
+        }
+        let _ = storage.users().gc_expired_sessions();
         let _ = storage.blobs().gc_orphan_blobs(orphan_blob_ttl_ms);
         Ok((storage, identity))
     }
@@ -123,6 +141,15 @@ impl ServerStorage {
         let guilds = self.topology().list_guilds()?;
         let channels = self.topology().list_channels_for_user(for_user_id)?;
         let peer_bundles = self.users().list_all_bundles()?;
+        let can_moderate = self
+            .users()
+            .get_user_profile(for_user_id)?
+            .is_some_and(|p| p.role.can_moderate_messages());
+        let banned_users = if can_moderate {
+            self.users().list_banned_users().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut active_channel_epochs = Vec::new();
         for ch in &channels {
@@ -138,6 +165,7 @@ impl ServerStorage {
             users: live_users,
             peer_bundles,
             active_channel_epochs,
+            banned_users,
         })
     }
 }
@@ -173,21 +201,52 @@ pub(crate) fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()>
     }
 }
 
-fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerIdentity, String> {
+fn seal_server_identity_blob(
+    seed: &[u8],
+    dpapi_local_machine: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let magic = if dpapi_local_machine {
+        DPAPI_KEY_MACHINE_MAGIC
+    } else {
+        DPAPI_KEY_USER_MAGIC
+    };
+    let mut sealed = Zeroizing::new(Vec::with_capacity(magic.len() + seed.len() + 256));
+    sealed.extend_from_slice(magic);
+    sealed.extend_from_slice(&dpapi_protect(seed, dpapi_local_machine)?);
+    Ok(sealed)
+}
+
+fn load_or_create_server_identity(
+    identity_path: &Path,
+    dpapi_local_machine: bool,
+) -> Result<HybridServerIdentity, String> {
     if identity_path.exists() {
         let raw =
             fs::read(identity_path).map_err(|e| format!("Gagal baca server_identity.key: {e}"))?;
-        if raw.starts_with(DPAPI_KEY_MAGIC) {
-            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_MAGIC.len()..])?);
+        if raw.starts_with(DPAPI_KEY_USER_MAGIC) {
+            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_USER_MAGIC.len()..])?);
+            let id = HybridServerIdentity::from_seed_bytes(&seed)?;
+            if dpapi_local_machine {
+                let sealed = seal_server_identity_blob(&seed, true)?;
+                write_secret_file_atomic(identity_path, &sealed)
+                    .map_err(|e| format!("Gagal migrasi DPAPI local-machine: {e}"))?;
+            }
+            Ok(id)
+        } else if raw.starts_with(DPAPI_KEY_MACHINE_MAGIC) {
+            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_MACHINE_MAGIC.len()..])?);
             HybridServerIdentity::from_seed_bytes(&seed)
+        } else if raw.starts_with(DPAPI_KEY_LEGACY_V6_MAGIC) {
+            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_LEGACY_V6_MAGIC.len()..])?);
+            let id = HybridServerIdentity::from_seed_bytes(&seed)?;
+            let sealed = seal_server_identity_blob(&seed, dpapi_local_machine)?;
+            write_secret_file_atomic(identity_path, &sealed)
+                .map_err(|e| format!("Gagal upgrade DPAPI v6->v8 server_identity.key: {e}"))?;
+            Ok(id)
         } else {
             // Upgrade legacy plaintext 64-byte seed transparently into DPAPI-sealed format.
             let seed = Zeroizing::new(raw);
             let id = HybridServerIdentity::from_seed_bytes(&seed)?;
-            let mut sealed =
-                Zeroizing::new(Vec::with_capacity(DPAPI_KEY_MAGIC.len() + seed.len() + 256));
-            sealed.extend_from_slice(DPAPI_KEY_MAGIC);
-            sealed.extend_from_slice(&dpapi_protect(&seed)?);
+            let sealed = seal_server_identity_blob(&seed, dpapi_local_machine)?;
             write_secret_file_atomic(identity_path, &sealed)
                 .map_err(|e| format!("Gagal upgrade DPAPI server_identity.key: {e}"))?;
             Ok(id)
@@ -195,10 +254,7 @@ fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerId
     } else {
         let id = HybridServerIdentity::generate()?;
         let seed = id.to_seed_bytes();
-        let mut sealed =
-            Zeroizing::new(Vec::with_capacity(DPAPI_KEY_MAGIC.len() + seed.len() + 256));
-        sealed.extend_from_slice(DPAPI_KEY_MAGIC);
-        sealed.extend_from_slice(&dpapi_protect(&*seed)?);
+        let sealed = seal_server_identity_blob(&*seed, dpapi_local_machine)?;
         write_secret_file_atomic(identity_path, &sealed)
             .map_err(|e| format!("Gagal simpan server_identity.key: {e}"))?;
         Ok(id)
@@ -221,7 +277,7 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     res
 }
 
-fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+fn dpapi_protect(plaintext: &[u8], local_machine: bool) -> Result<Vec<u8>, String> {
     let mut entropy = SERVER_DPAPI_ENTROPY.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: plaintext.len() as u32,
@@ -235,6 +291,11 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         cbData: 0,
         pbData: ptr::null_mut(),
     };
+    let flags = if local_machine {
+        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE
+    } else {
+        CRYPTPROTECT_UI_FORBIDDEN
+    };
     let ok = unsafe {
         CryptProtectData(
             &in_blob,
@@ -242,7 +303,7 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
             &entropy_blob,
             ptr::null_mut(),
             ptr::null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
+            flags,
             &mut out_blob,
         )
     };

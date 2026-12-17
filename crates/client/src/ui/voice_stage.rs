@@ -14,7 +14,11 @@ use egui::{
     Align, Button, CentralPanel, Color32, Frame, Layout, Panel, RichText, Sense, Stroke, Vec2,
 };
 
-pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
+pub(crate) fn render_voice_stage(
+    sess: &mut ActiveSession,
+    ui: &mut egui::Ui,
+    banner: &mut Option<(String, bool)>,
+) {
     let voice_ch_id = sess.me.voice_channel.unwrap_or(0);
     let ch_name = sess
         .channels
@@ -69,6 +73,8 @@ pub(crate) fn render_voice_stage(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         });
                     });
                 });
+
+            crate::ui::chat::render_security_and_status_banners(sess, ui, banner);
 
             let mut do_hangup = false;
             Panel::bottom("voice_stage_controls")

@@ -8,7 +8,9 @@ use crate::ui::theme::{
     STATUS_IDLE, TEXT_MUTED, TEXT_NORMAL, TEXT_PRIMARY,
 };
 use cescord_client_core::core::state::DecryptedChatMessage;
-use cescord_proto::{ChannelId, ControlClientFrame, MessageId, ReactionKind, UserId, UserProfile};
+use cescord_proto::{
+    ChannelId, ControlClientFrame, MessageId, ReactionKind, Role, UserId, UserProfile,
+};
 use egui::{Button, Color32, Frame, Pos2, Rect, RichText, Sense, Stroke, Vec2, WidgetText};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,6 +29,7 @@ pub struct RowActions {
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_row(
     me: &UserProfile,
+    sender_role: Option<Role>,
     file_downloads: &HashMap<[u8; 32], (String, Vec<u8>)>,
     editing_message: &mut Option<(ChannelId, MessageId)>,
     editing_draft: &mut String,
@@ -355,8 +358,10 @@ pub fn render_message_row(
                                 *editing_message = Some((ch_id, msg.id));
                                 *editing_draft = msg.body.clone();
                             }
-                            if (msg.sender_id == me.id || me.role.can_moderate_messages())
-                                && msg.sender_id != 0
+                            let can_delete = msg.sender_id != 0
+                                && (msg.sender_id == me.id
+                                    || sender_role.is_some_and(|r| me.role.can_moderate_target(r)));
+                            if can_delete
                                 && icon_button(
                                     ui,
                                     Vec2::splat(22.0),

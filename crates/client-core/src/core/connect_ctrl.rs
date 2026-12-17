@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 #[derive(Clone, Copy)]
 enum LocalServerPlan {
@@ -23,8 +23,7 @@ impl AppController {
             .map(Arc::new);
         let saved_session = trust_store
             .as_ref()
-            .and_then(|s| s.load_last_session().ok().flatten())
-            .map(|(sess, tok)| (sess, Zeroizing::new(tok)));
+            .and_then(|s| s.load_last_session().ok().flatten());
 
         let (auth_tab, server_addr_input, username_input) =
             if let Some((ref saved, _)) = saved_session {
@@ -51,15 +50,21 @@ impl AppController {
             display_name_input: "Bos Bebek".into(),
             password_input: String::new(),
             password_confirm_input: String::new(),
+            invite_code_input: String::new(),
             duck_color_rgb: [245, 195, 65],
             saved_session,
             banner_message: None,
             tofu_conflict: None,
             pending_identity: None,
+            pending_prekey_secrets: Vec::new(),
+            pending_active_prekey: None,
+            pending_prekey_grace_count: 0,
             pending_pinned_peers: Vec::new(),
             pending_verified_safety: HashSet::new(),
             pending_epoch_hashes: HashMap::new(),
             pending_epoch_prev_hashes: HashMap::new(),
+            pending_epoch_secrets: HashMap::new(),
+            pending_edit_revisions: HashMap::new(),
             pending_conn: None,
             pending_auth: None,
             pending_connect_task: None,
@@ -88,6 +93,7 @@ impl AppController {
                 username: self.username_input.trim().to_string(),
                 display_name: self.display_name_input.trim().to_string(),
                 password: self.password_input.clone(),
+                invite_code: self.invite_code_input.trim().to_string(),
                 duck_color: self.duck_color_rgb,
             }),
         }
@@ -115,10 +121,15 @@ impl AppController {
         self.tofu_conflict = None;
         self.pending_conn = None;
         self.pending_identity = None;
+        self.pending_prekey_secrets.clear();
+        self.pending_active_prekey = None;
+        self.pending_prekey_grace_count = 0;
         self.pending_pinned_peers.clear();
         self.pending_verified_safety.clear();
         self.pending_epoch_hashes.clear();
         self.pending_epoch_prev_hashes.clear();
+        self.pending_epoch_secrets.clear();
+        self.pending_edit_revisions.clear();
         self.pending_auth = Some(auth.clone());
         self.server_addr_input = initial_addr.clone();
         self.session = SessionMode::Connecting(initial_addr.clone());
@@ -233,7 +244,7 @@ impl AppController {
         };
         let auth = AuthRequest::LoginWithToken {
             username: saved.username.clone(),
-            token: *tok,
+            token: tok,
         };
         let plan = if host_local_first
             && self.local_server.is_none()
@@ -286,7 +297,7 @@ impl AppController {
             self.begin_connect(
                 AuthRequest::LoginWithToken {
                     username: saved.username,
-                    token: *tok,
+                    token: tok,
                 },
                 false,
             );

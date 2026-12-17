@@ -262,6 +262,22 @@ pub(crate) fn render_auth_screen(
                             {
                                 submit_enter = true;
                             }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("INVITE CODE (KOSONGKAN UNTUK OWNER PERTAMA)")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            let inv_resp = ui.add(
+                                egui::TextEdit::singleline(&mut ctrl.invite_code_input)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if inv_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                submit_enter = true;
+                            }
                         }
 
                         ui.add_space(12.0);

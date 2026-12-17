@@ -4,13 +4,14 @@ use crate::net::{
     AuthRequest, ClientConnection, ClientEvent, EncryptedUploadTicket, LocalServerProcess,
 };
 use crate::store::TofuTrustStore;
-use cescord_crypto::group_keys::ChannelKeyring;
-use cescord_crypto::identity::HybridUserIdentity;
+use cescord_crypto::group_keys::{ChannelEpochKey, ChannelKeyring};
+use cescord_crypto::identity::{HybridSignedPrekeySecret, HybridUserIdentity};
 use cescord_crypto::tofu::PeerTrustDirectory;
 use cescord_proto::{
-    ChannelId, ChannelInfo, ChannelKind, EncryptedAttachmentRef, EncryptedChatMessage,
-    EncryptedChatPayload, EpochId, GuildId, GuildInfo, MessageId, PlainChatContent, ReactionCount,
-    Role, SignedGroupEpoch, UserId, UserProfile,
+    BannedUserInfo, ChannelId, ChannelInfo, ChannelKind, EncryptedAttachmentRef,
+    EncryptedChatMessage, EncryptedChatPayload, EpochId, GroupEpochProposal, GuildId, GuildInfo,
+    MessageId, PlainChatContent, ReactionCount, Role, SecretToken, SignedGroupEpoch,
+    SignedPrekeyBundle, UserId, UserProfile,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
@@ -59,6 +60,7 @@ pub struct DecryptedChatMessage {
     pub sender_color: [u8; 3],
     pub timestamp_unix_ms: u64,
     pub edited_at_ms: Option<u64>,
+    pub edit_revision: u32,
     pub pinned: bool,
     pub body: String,
     pub reply_to: Option<MessageId>,
@@ -72,6 +74,8 @@ pub struct DecryptedHistoryItem {
     pub msg: DecryptedChatMessage,
     /// `(epoch, sender_instance_id, sender_seq)` proof checked against `history_seq_ledger` for unedited `New` rows.
     pub new_seq_proof: Option<(EpochId, u64, u64)>,
+    /// `(edit_revision, signed_at_unix_ms)` persisted to `MESSAGE_EDIT_LEDGER_TABLE` to prevent edit rollback.
+    pub edit_proof: Option<(u32, u64)>,
 }
 
 pub enum QueuedE2eeWrite {
@@ -120,6 +124,23 @@ pub enum BgOpResult {
     AudioDevicesListed {
         inputs: Vec<String>,
         outputs: Vec<String>,
+    },
+    EpochProposalReady {
+        channel_id: ChannelId,
+        proposal: Box<GroupEpochProposal>,
+        epoch_key: ChannelEpochKey,
+    },
+    EpochProposalFailed {
+        channel_id: ChannelId,
+        reason: String,
+    },
+    PrekeyRotated {
+        secrets: Vec<HybridSignedPrekeySecret>,
+        active_bundle: SignedPrekeyBundle,
+        grace_count: usize,
+    },
+    EpochCachePurged {
+        removed: usize,
     },
     Error(String),
 }
@@ -222,6 +243,11 @@ pub struct ActiveSession {
     pub server_name: String,
     pub me: UserProfile,
     pub user_identity: HybridUserIdentity,
+    pub invite_code: Option<String>,
+    pub banned_users: Vec<BannedUserInfo>,
+    pub prekey_secrets: Vec<HybridSignedPrekeySecret>,
+    pub active_prekey: Option<SignedPrekeyBundle>,
+    pub prekey_grace_count: usize,
     pub keyring: ChannelKeyring,
     pub peer_trust: PeerTrustDirectory,
     pub verified_safety_peers: HashSet<UserId>,
@@ -229,6 +255,10 @@ pub struct ActiveSession {
     pub epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
     pub known_server_epochs: HashMap<ChannelId, EpochId>,
+    pub persisted_epoch_secrets: HashMap<(ChannelId, EpochId), Zeroizing<[u8; 32]>>,
+    pub proposed_epoch_keys: HashMap<(ChannelId, EpochId, [u8; 32]), ChannelEpochKey>,
+    pub edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
+    pub pending_banner_notice: Option<String>,
     pub loaded_history_channels: HashSet<ChannelId>,
     pub history_exhausted_channels: HashSet<ChannelId>,
     pub history_load_inflight: HashMap<ChannelId, Instant>,
@@ -244,6 +274,7 @@ pub struct ActiveSession {
     pub queued_kick_rotations: VecDeque<(ChannelId, UserId)>,
     pub last_paced_rotation_at: Instant,
     pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
+    pub pending_epoch_rechecks: HashMap<ChannelId, bool>,
     pub pending_outgoing: HashMap<ChannelId, Vec<QueuedE2eeWrite>>,
     pub pending_decrypt_raw: Vec<EncryptedChatMessage>,
     pub pending_history_raw: HashMap<ChannelId, Vec<EncryptedChatMessage>>,
@@ -319,15 +350,21 @@ pub struct AppController {
     pub display_name_input: String,
     pub password_input: String,
     pub password_confirm_input: String,
+    pub invite_code_input: String,
     pub duck_color_rgb: [u8; 3],
-    pub saved_session: Option<(crate::store::SavedClientSession, Zeroizing<[u8; 32]>)>,
+    pub saved_session: Option<(crate::store::SavedClientSession, SecretToken)>,
     pub banner_message: Option<(String, bool)>,
     pub tofu_conflict: Option<TofuConflict>,
     pub pending_identity: Option<HybridUserIdentity>,
+    pub pending_prekey_secrets: Vec<HybridSignedPrekeySecret>,
+    pub pending_active_prekey: Option<SignedPrekeyBundle>,
+    pub pending_prekey_grace_count: usize,
     pub pending_pinned_peers: Vec<(UserId, [u8; 32])>,
     pub pending_verified_safety: HashSet<UserId>,
     pub pending_epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub pending_epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
+    pub pending_epoch_secrets: HashMap<(ChannelId, EpochId), Zeroizing<[u8; 32]>>,
+    pub pending_edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
     pub pending_conn: Option<ClientConnection>,
     pub pending_auth: Option<AuthRequest>,
     pub pending_connect_task: Option<JoinHandle<()>>,

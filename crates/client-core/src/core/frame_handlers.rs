@@ -15,9 +15,9 @@ use crate::core::transfer_ctrl::{
     handle_download_start,
 };
 use crate::core::voice_ctrl::leave_voice_channel;
-use cescord_proto::{ChannelId, ChannelKind, ControlServerFrame};
+use cescord_proto::{ActionErrorScope, ChannelId, ChannelKind, ControlServerFrame};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) {
     match frame {
@@ -32,21 +32,39 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         }
         ControlServerFrame::ActionError(err) => {
             ctrl.banner_message = Some((err, true));
+        }
+        ControlServerFrame::ScopedActionError { scope, message } => {
+            ctrl.banner_message = Some((message, true));
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.epoch_proposal_inflight.clear();
-                sess.self_pending_create_guild = false;
-                sess.self_pending_create_channel = false;
-                sess.self_initiated_dm = None;
-                let failed_loads: Vec<ChannelId> = sess
-                    .history_load_inflight
-                    .iter()
-                    .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(5))
-                    .map(|(&cid, _)| cid)
-                    .collect();
-                for cid in failed_loads {
-                    sess.history_load_inflight.remove(&cid);
-                    sess.loaded_history_channels.remove(&cid);
+                match scope {
+                    ActionErrorScope::General => {}
+                    ActionErrorScope::EpochProposal(cid) => {
+                        sess.epoch_proposal_inflight.remove(&cid);
+                    }
+                    ActionErrorScope::HistoryLoad(cid) => {
+                        sess.history_load_inflight.remove(&cid);
+                        sess.loaded_history_channels.remove(&cid);
+                    }
+                    ActionErrorScope::CreateGuild => {
+                        sess.self_pending_create_guild = false;
+                    }
+                    ActionErrorScope::CreateChannel => {
+                        sess.self_pending_create_channel = false;
+                    }
+                    ActionErrorScope::OpenDm => {
+                        sess.self_initiated_dm = None;
+                    }
                 }
+            }
+        }
+        ControlServerFrame::InviteCodeInfo { invite_code } => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.invite_code = Some(invite_code.as_str().to_string());
+            }
+        }
+        ControlServerFrame::BannedUsersUpdated(list) => {
+            if let SessionMode::Connected(ref mut sess) = ctrl.session {
+                sess.banned_users = list;
             }
         }
         ControlServerFrame::Kicked(reason) => {
@@ -63,13 +81,15 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                 sess.stalled_epoch_bridges.clear();
                 let store = sess.trust_store.clone();
                 let scope = sess.server_scope.clone();
+                let rt_handle = sess.rt_handle.clone();
                 let vc = Arc::clone(&sess.conn.voice_crypto);
                 ingest_bundles_into_directory(
                     &[bundle],
                     &mut sess.peer_trust,
                     &mut sess.verified_safety_peers,
                     &scope,
-                    store.as_deref(),
+                    store.as_ref(),
+                    Some(&rt_handle),
                     Some(&vc),
                 );
                 drain_pending_epochs(sess);
@@ -95,6 +115,9 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                     .and_modify(|e| *e = (*e).max(ep_num))
                     .or_insert(ep_num);
                 apply_signed_epoch(sess, &epoch);
+                if let Some(force) = sess.pending_epoch_rechecks.remove(&cid) {
+                    let _ = ensure_channel_epoch(sess, cid, force);
+                }
                 flush_pending_messages(sess, cid);
                 retry_pending_history(sess, cid);
                 retry_pending_decrypts(sess, cid);
@@ -115,7 +138,11 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                 apply_signed_epoch(sess, &active_epoch);
                 retry_pending_history(sess, channel_id);
                 retry_pending_decrypts(sess, channel_id);
-                if ensure_channel_epoch(sess, channel_id, false) {
+                let force = sess
+                    .pending_epoch_rechecks
+                    .remove(&channel_id)
+                    .unwrap_or(false);
+                if ensure_channel_epoch(sess, channel_id, force) {
                     flush_pending_messages(sess, channel_id);
                 }
             }
@@ -393,12 +420,16 @@ fn handle_channel_deleted(sess: &mut ActiveSession, cid: ChannelId) {
     sess.queued_kick_rotations.retain(|&(c, _)| c != cid);
     sess.pending_outgoing.remove(&cid);
     sess.epoch_proposal_inflight.remove(&cid);
+    sess.pending_epoch_rechecks.remove(&cid);
     sess.last_epoch_sync_req.remove(&cid);
     sess.pending_kick_rotations.remove(&cid);
     sess.pending_history_raw.remove(&cid);
     sess.pending_decrypt_raw.retain(|m| m.channel_id != cid);
     sess.pending_edit_retries.retain(|e| e.channel_id != cid);
     sess.history_seq_ledger.retain(|&(c, _, _, _), _| c != cid);
+    sess.edit_revisions.retain(|&(c, _), _| c != cid);
+    sess.proposed_epoch_keys.retain(|&(c, _, _), _| c != cid);
+    sess.persisted_epoch_secrets.retain(|&(c, _), _| c != cid);
     if sess
         .pending_attachment
         .as_ref()

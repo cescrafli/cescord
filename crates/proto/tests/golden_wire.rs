@@ -3,26 +3,27 @@ use cescord_proto::codec::{
     decode_server_hello, decode_voice_payload, decode_voice_wire, encode_bounded,
 };
 use cescord_proto::{
-    AuthProof, ClientHello, ControlClientFrame, ControlServerFrame, EncryptedChatPayload,
-    GroupEpochProposal, MAX_AUTH_FRAME_LEN, MAX_PREAUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
-    MAX_UDP_PACKET_LEN, PROTOCOL_VERSION, PlainChatContent, PresenceStatus, PublicIdentityKeys,
-    Role, SecretString, ServerHello, ServerSnapshot, UdpVoiceWire, UserProfile, VoiceE2eePacket,
+    ActionErrorScope, AuthProof, ClientHello, ControlClientFrame, ControlServerFrame,
+    EncryptedChatPayload, GroupEpochProposal, MAX_AUTH_FRAME_LEN, MAX_PREAUTH_FRAME_LEN,
+    MAX_RATCHET_STEPS_PER_EPOCH, MAX_SERVER_FRAME_LEN, MAX_UDP_PACKET_LEN, PROTOCOL_VERSION,
+    PlainChatContent, PresenceStatus, PublicIdentityKeys, Role, SecretString, SecretToken,
+    ServerHello, ServerSnapshot, SignedPrekeyBundle, UdpVoiceWire, UserProfile, VoiceE2eePacket,
     VoicePayloadKind, WrappedMemberKey,
 };
 
 #[test]
-fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
+    assert_eq!(PROTOCOL_VERSION, 8);
 
-    // 1. Real binary golden byte-vector check for ClientHello (version=7, compact zero keys)
+    // 1. Real binary golden byte-vector check for ClientHello (version=8, compact zero keys)
     let min_hello = ClientHello {
-        version: 7,
+        version: 8,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 4],
     };
     let enc_min = encode_bounded(&min_hello, MAX_PREAUTH_FRAME_LEN).unwrap();
-    let mut expected_bytes = vec![7u8]; // postcard varint u16=7
+    let mut expected_bytes = vec![8u8]; // postcard varint u16=8
     expected_bytes.extend_from_slice(&[1u8; 32]);
     expected_bytes.extend_from_slice(&[2u8; 32]);
     expected_bytes.push(4u8); // vec len varint
@@ -33,14 +34,14 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
     );
 
     let hello = ClientHello {
-        version: 7,
+        version: 8,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 1184],
     };
     let enc_hello = encode_bounded(&hello, MAX_PREAUTH_FRAME_LEN).unwrap();
     let dec_hello = decode_client_hello(&enc_hello).unwrap();
-    assert_eq!(dec_hello.version, 7);
+    assert_eq!(dec_hello.version, 8);
     assert_eq!(dec_hello.mlkem768_ek.len(), 1184);
 
     // Trailing garbage rejection
@@ -59,12 +60,12 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
     );
 
     // Huge postcard Vec length varint inside payload is rejected before allocation runs wild
-    let mut malicious_vec_len = vec![7]; // postcard u16 varint for version = 7
+    let mut malicious_vec_len = vec![8]; // postcard u16 varint for version = 8
     malicious_vec_len.extend_from_slice(&[1u8; 64]); // client_random + x25519_pk
     malicious_vec_len.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x07]); // varint u32::MAX
     assert!(decode_client_hello(&malicious_vec_len).is_err());
 
-    // 2. GroupEpochProposal: roundtrip + duplicate recipient rejection + u64::MAX overflow rejection
+    // 2. GroupEpochProposal: roundtrip + prekey_id enforcement + duplicate rejection + u64::MAX overflow rejection
     let prop = GroupEpochProposal {
         channel_id: 2,
         expected_prev_epoch: 1,
@@ -76,6 +77,7 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
         envelopes: vec![WrappedMemberKey {
             recipient_id: 2,
             recipient_fp: [0x11; 32],
+            recipient_prekey_id: 7,
             sender_x25519_epk: [0x22; 32],
             mlkem768_ct: vec![0x33; 1088],
             wrapped_epoch_secret: vec![0x44; 48],
@@ -90,6 +92,20 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
         dec_cf,
         ControlClientFrame::ProposeGroupEpoch(p) if p.prev_epoch_hash == [0xAB; 32]
     ));
+
+    let mut zero_pk_prop = prop.clone();
+    zero_pk_prop.envelopes[0].recipient_prekey_id = 0;
+    assert!(
+        decode_client_frame(
+            &encode_bounded(
+                &ControlClientFrame::ProposeGroupEpoch(zero_pk_prop),
+                MAX_AUTH_FRAME_LEN
+            )
+            .unwrap()
+        )
+        .is_err(),
+        "Live v8 ProposeGroupEpoch with recipient_prekey_id == 0 must be rejected"
+    );
 
     let mut dup_prop = prop.clone();
     dup_prop.envelopes.push(prop.envelopes[0].clone());
@@ -110,7 +126,7 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
     .unwrap();
     assert!(decode_client_frame(&enc_ov).is_err());
 
-    // 3. Reject oversized password / blob_hashes on ControlClientFrame
+    // 3. Reject oversized password / blob_hashes / excessive ratchet seq / invalid edit_revision on ControlClientFrame
     let bad_pw = ControlClientFrame::Login {
         username: "cescr".into(),
         password: "A".repeat(200).into(),
@@ -128,6 +144,8 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
             epoch: 1,
             sender_instance_id: 1,
             sender_seq: 0,
+            edit_revision: 0,
+            signed_at_unix_ms: 1_700_000_000_000,
             ciphertext: vec![9u8; 32],
             ed25519_sig: vec![1u8; 64],
             mldsa65_sig: vec![2u8; 64],
@@ -136,6 +154,44 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
     };
     let enc_bad = encode_bounded(&bad_send, MAX_AUTH_FRAME_LEN).unwrap();
     assert!(decode_client_frame(&enc_bad).is_err());
+
+    let bad_seq_send = ControlClientFrame::SendMessage {
+        channel_id: 2,
+        envelope: EncryptedChatPayload {
+            epoch: 1,
+            sender_instance_id: 1,
+            sender_seq: MAX_RATCHET_STEPS_PER_EPOCH,
+            edit_revision: 0,
+            signed_at_unix_ms: 1_700_000_000_000,
+            ciphertext: vec![9u8; 32],
+            ed25519_sig: vec![1u8; 64],
+            mldsa65_sig: vec![2u8; 64],
+        },
+        blob_hashes: vec![],
+    };
+    assert!(
+        decode_client_frame(&encode_bounded(&bad_seq_send, MAX_AUTH_FRAME_LEN).unwrap()).is_err(),
+        "sender_seq >= MAX_RATCHET_STEPS_PER_EPOCH must be rejected at codec boundary"
+    );
+
+    let bad_rev_edit = ControlClientFrame::EditMessage {
+        channel_id: 2,
+        message_id: 5,
+        envelope: EncryptedChatPayload {
+            epoch: 1,
+            sender_instance_id: 1,
+            sender_seq: 1,
+            edit_revision: 0,
+            signed_at_unix_ms: 1_700_000_000_000,
+            ciphertext: vec![9u8; 32],
+            ed25519_sig: vec![1u8; 64],
+            mldsa65_sig: vec![2u8; 64],
+        },
+    };
+    assert!(
+        decode_client_frame(&encode_bounded(&bad_rev_edit, MAX_AUTH_FRAME_LEN).unwrap()).is_err(),
+        "EditMessage with edit_revision == 0 must be rejected"
+    );
 
     // Raw whitespace padding before .trim() must also be rejected cleanly
     let bad_space_login = ControlClientFrame::Login {
@@ -154,9 +210,28 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
             .is_err()
     );
 
-    // 4. Roundtrip ServerHello, AuthOk slim snapshot, PresenceDelta, & UdpVoiceWire + fixed KeepAlive vector
+    // 4. Roundtrip ServerHello, AuthOk slim snapshot with SecretToken, SignedPrekeyBundle, ScopedActionError, & UdpVoiceWire
+    let spk = SignedPrekeyBundle {
+        prekey_id: 1,
+        created_at_ms: 1_700_000_000_000,
+        x25519_pk: [9u8; 32],
+        mlkem768_ek: vec![8u8; 1184],
+        ed25519_sig: vec![7u8; 64],
+        mldsa65_sig: vec![6u8; 3309],
+    };
+    assert!(
+        decode_client_frame(
+            &encode_bounded(
+                &ControlClientFrame::PublishSignedPrekey(spk),
+                MAX_AUTH_FRAME_LEN
+            )
+            .unwrap()
+        )
+        .is_ok()
+    );
+
     let sh = ServerHello {
-        version: 7,
+        version: 8,
         server_random: [1; 32],
         x25519_pk: [2; 32],
         mlkem768_ct: vec![3; 1088],
@@ -166,12 +241,14 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
         mldsa65_sig: vec![7; 3309],
     };
     let enc_sh = encode_bounded(&sh, MAX_PREAUTH_FRAME_LEN).unwrap();
-    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 7);
+    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 8);
 
     let mut bad_sh = sh;
     bad_sh.ed25519_sig = vec![6; 65];
     assert!(decode_server_hello(&encode_bounded(&bad_sh, MAX_PREAUTH_FRAME_LEN).unwrap()).is_err());
 
+    let tok = SecretToken::new([7u8; 32]);
+    assert!(format!("{tok:?}").contains("REDACTED_TOKEN"));
     let sf = ControlServerFrame::AuthOk {
         user: UserProfile {
             id: 1,
@@ -186,7 +263,7 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
             muted: false,
             deafened: false,
         },
-        token: [7u8; 32],
+        token: tok,
         snapshot: ServerSnapshot {
             server_name: "Lab".into(),
             guilds: vec![],
@@ -194,6 +271,7 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
             users: vec![],
             peer_bundles: vec![],
             active_channel_epochs: vec![(2, 1)],
+            banned_users: vec![],
         },
         udp_session_id: 42,
         udp_port: 5555,
@@ -204,9 +282,27 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
         ControlServerFrame::AuthOk { udp_port: 5555, .. }
     ));
 
+    let scoped_err = ControlServerFrame::ScopedActionError {
+        scope: ActionErrorScope::EpochProposal(3),
+        message: "Ditolak.".into(),
+    };
+    assert!(matches!(
+        decode_server_frame(&encode_bounded(&scoped_err, MAX_SERVER_FRAME_LEN).unwrap()).unwrap(),
+        ControlServerFrame::ScopedActionError {
+            scope: ActionErrorScope::EpochProposal(3),
+            ..
+        }
+    ));
+
     let ka = UdpVoiceWire::KeepAlive { channel_id: 5 };
     let enc_ka = encode_bounded(&ka, MAX_UDP_PACKET_LEN).unwrap();
     assert_eq!(enc_ka, vec![0u8, 5u8], "KeepAlive binary golden drifted!");
+
+    let eos_enc = encode_bounded(&VoicePayloadKind::EndOfSpeech, MAX_UDP_PACKET_LEN).unwrap();
+    assert!(matches!(
+        decode_voice_payload(&eos_enc).unwrap(),
+        VoicePayloadKind::EndOfSpeech
+    ));
 
     let vw = UdpVoiceWire::E2eeFrame(VoiceE2eePacket {
         channel_id: 5,
@@ -261,6 +357,8 @@ fn golden_wire_roundtrip_v7_frames_vectors_and_bounds() {
             epoch: 1,
             sender_instance_id: 1,
             sender_seq: 0,
+            edit_revision: 1,
+            signed_at_unix_ms: 1_700_000_000_000,
             ciphertext: vec![9u8; 32],
             ed25519_sig: vec![1u8; 64],
             mldsa65_sig: vec![2u8; 64],

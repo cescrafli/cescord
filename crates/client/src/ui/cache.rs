@@ -32,6 +32,10 @@ impl UiCaches {
         self.images.insert(hash, tex);
     }
 
+    pub fn has_image(&self, hash: &[u8; 32]) -> bool {
+        self.images.contains_key(hash)
+    }
+
     pub fn get_image(&mut self, hash: &[u8; 32]) -> Option<&egui::TextureHandle> {
         if self.images.contains_key(hash) {
             if let Some(pos) = self.image_order.iter().position(|h| h == hash) {

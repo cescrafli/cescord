@@ -1,6 +1,8 @@
-//! Pure-Rust IMA-ADPCM 4:1 audio codec and phase-continuous stateful linear resampler.
+//! Pure-Rust IMA-ADPCM 4:1 audio codec, 85 Hz Butterworth HPF, soft limiter,
+//! and Blackman-Harris windowed-sinc + cubic Hermite streaming resampler.
 
 use cescord_proto::{MAX_ADPCM_FRAME_BYTES, MAX_AUDIO_SAMPLE_RATE, MIN_AUDIO_SAMPLE_RATE};
+use std::f32::consts::PI;
 
 const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
@@ -131,22 +133,212 @@ pub fn rms_f32(samples: &[f32]) -> f32 {
     (sum / samples.len() as f32).sqrt().clamp(0.0, 1.0)
 }
 
-/// Phase-continuous resampler carrying boundary sample & fractional phase across 10–20 ms chunks
-/// so upsampling/downsampling never introduces click discontinuities between audio callbacks.
-#[derive(Default)]
+/// Soft knee limiter preventing harsh digital clipping above +/-0.85 without dynamic-range pumping.
+#[inline]
+pub fn soft_limit_sample(x: f32) -> f32 {
+    let abs = x.abs();
+    if abs <= 0.85 {
+        x
+    } else {
+        x.signum() * (0.85 + 0.15 * ((abs - 0.85) / 0.15).tanh())
+    }
+}
+
+/// Applies a 10 ms raised-cosine fade-in or fade-out envelope (240 samples at 24 kHz) in place.
+pub fn apply_raised_cosine_fade(frame: &mut [f32], fade_in: bool) {
+    let ramp = (VOICE_FRAME_SAMPLES / 2).min(frame.len());
+    if ramp == 0 {
+        return;
+    }
+    for (i, sample) in frame[..ramp].iter_mut().enumerate() {
+        let phase = PI * (i as f32) / (ramp as f32);
+        let w = if fade_in {
+            0.5 * (1.0 - phase.cos())
+        } else {
+            0.5 * (1.0 + phase.cos())
+        };
+        *sample *= w;
+    }
+    if !fade_in && frame.len() > ramp {
+        frame[ramp..].fill(0.0);
+    }
+}
+
+/// 2nd-order Butterworth 85 Hz high-pass biquad (Direct Form II Transposed) eliminating rumble and DC drift.
+#[derive(Clone, Debug)]
+pub struct BiquadHpf {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadHpf {
+    pub fn new_85hz(sample_rate: u32) -> Self {
+        let fs = (sample_rate.max(8_000)) as f32;
+        let w0 = 2.0 * PI * 85.0 / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for s in samples {
+            *s = self.process_sample(*s);
+        }
+    }
+}
+
+fn design_blackman_harris_lpf<const N: usize>(cutoff_norm: f32) -> [f32; N] {
+    let mut taps = [0.0f32; N];
+    let center = (N - 1) as f32 * 0.5;
+    let m = (N - 1) as f32;
+    let wc = 2.0 * PI * cutoff_norm.clamp(0.01, 0.48);
+    let mut sum = 0.0f32;
+    for (n, tap) in taps.iter_mut().enumerate() {
+        let k = n as f32 - center;
+        let sinc = if k.abs() < 1e-6 {
+            wc / PI
+        } else {
+            (wc * k).sin() / (PI * k)
+        };
+        let t = 2.0 * PI * (n as f32) / m;
+        let win =
+            0.35875 - 0.48829 * t.cos() + 0.14128 * (2.0 * t).cos() - 0.01168 * (3.0 * t).cos();
+        *tap = sinc * win;
+        sum += *tap;
+    }
+    if sum.abs() > 1e-9 {
+        for tap in &mut taps {
+            *tap /= sum;
+        }
+    }
+    taps
+}
+
+/// Phase-continuous windowed-sinc (31-tap Blackman-Harris + 15-tap anti-imaging post-filter)
+/// paired with 4-point cubic Hermite interpolation supporting +/-0.1% clock-drift skew.
 pub struct StreamingResampler {
     pos: f64,
-    prev_tail: f32,
-    lp_state: f32,
+    down_hist: [f32; 31],
+    hermite_prev: [f32; 3],
+    post_hist: [f32; 15],
+    cached_src: u32,
+    cached_dst: u32,
+    taps_down: [f32; 31],
+    taps_post: [f32; 15],
     filtered_scratch: Vec<f32>,
+    hermite_scratch: Vec<f32>,
+}
+
+impl Default for StreamingResampler {
+    fn default() -> Self {
+        Self {
+            pos: 0.0,
+            down_hist: [0.0; 31],
+            hermite_prev: [0.0; 3],
+            post_hist: [0.0; 15],
+            cached_src: 0,
+            cached_dst: 0,
+            taps_down: [0.0; 31],
+            taps_post: [0.0; 15],
+            filtered_scratch: Vec::new(),
+            hermite_scratch: Vec::new(),
+        }
+    }
 }
 
 impl StreamingResampler {
     pub fn reset(&mut self) {
         self.pos = 0.0;
-        self.prev_tail = 0.0;
-        self.lp_state = 0.0;
+        self.down_hist = [0.0; 31];
+        self.hermite_prev = [0.0; 3];
+        self.post_hist = [0.0; 15];
         self.filtered_scratch.clear();
+        self.hermite_scratch.clear();
+    }
+
+    fn ensure_taps(&mut self, src_rate: u32, dst_rate: u32) {
+        if self.cached_src == src_rate && self.cached_dst == dst_rate {
+            return;
+        }
+        self.cached_src = src_rate;
+        self.cached_dst = dst_rate;
+        if dst_rate < src_rate {
+            let cutoff_hz = (dst_rate as f32 * 0.43).min(10_200.0);
+            self.taps_down = design_blackman_harris_lpf::<31>(cutoff_hz / src_rate as f32);
+        } else if dst_rate > src_rate {
+            let cutoff_hz = (src_rate as f32 * 0.45).min(10_800.0);
+            self.taps_post = design_blackman_harris_lpf::<15>(cutoff_hz / dst_rate as f32);
+        }
+    }
+
+    #[inline]
+    fn cubic_hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+        let a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        let b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c = -0.5 * y0 + 0.5 * y2;
+        ((a * t + b) * t + c) * t + y1
+    }
+
+    fn run_cubic_hermite_into(&mut self, src: &[f32], ratio: f64, dst: &mut Vec<f32>) {
+        dst.clear();
+        let len_i = src.len() as isize;
+        let len_f = src.len() as f64;
+        let sample_at = |idx: isize| -> f32 {
+            if idx < 0 {
+                let p = (3 + idx).clamp(0, 2) as usize;
+                self.hermite_prev[p]
+            } else {
+                src[(idx as usize).min(src.len() - 1)]
+            }
+        };
+        while self.pos < len_f {
+            let idx = self.pos.floor() as isize;
+            let frac = (self.pos - idx as f64) as f32;
+            let y0 = sample_at(idx - 1);
+            let y1 = sample_at(idx);
+            let y2 = sample_at(idx + 1);
+            let y3 = sample_at(idx + 2);
+            dst.push(Self::cubic_hermite(y0, y1, y2, y3, frac));
+            self.pos += ratio;
+        }
+        self.pos = (self.pos - len_f).max(0.0);
+        if len_i >= 3 {
+            self.hermite_prev.copy_from_slice(&src[src.len() - 3..]);
+        } else {
+            for &s in src {
+                self.hermite_prev[0] = self.hermite_prev[1];
+                self.hermite_prev[1] = self.hermite_prev[2];
+                self.hermite_prev[2] = s;
+            }
+        }
     }
 
     pub fn process_into(
@@ -156,77 +348,94 @@ impl StreamingResampler {
         dst_rate: u32,
         out: &mut Vec<f32>,
     ) {
+        self.process_into_with_skew(input, src_rate, dst_rate, 1.0, out);
+    }
+
+    pub fn process_into_with_skew(
+        &mut self,
+        input: &[f32],
+        src_rate: u32,
+        dst_rate: u32,
+        skew: f64,
+        out: &mut Vec<f32>,
+    ) {
         out.clear();
         if input.is_empty() || !is_valid_audio_rate(src_rate) || !is_valid_audio_rate(dst_rate) {
             return;
         }
-        if src_rate == dst_rate {
+        let clamped_skew = skew.clamp(0.999, 1.001);
+        let near_unity_skew = (clamped_skew - 1.0).abs() < 1e-6;
+        if src_rate == dst_rate && near_unity_skew {
             out.extend_from_slice(input);
-            if let Some(&last) = input.last() {
-                self.prev_tail = last;
+            if input.len() >= 3 {
+                self.hermite_prev.copy_from_slice(&input[input.len() - 3..]);
             }
             return;
         }
 
-        let ratio = src_rate as f64 / dst_rate as f64;
-        // Single-pole anti-aliasing pre-filter when downsampling aggressively.
-        let alpha = if dst_rate < src_rate {
-            (dst_rate as f32 / src_rate as f32).clamp(0.15, 1.0)
-        } else {
-            1.0
-        };
+        self.ensure_taps(src_rate, dst_rate);
 
+        // Zero-alloc symmetric 31-tap Blackman-Harris half-band FIR fast path for 48 kHz -> 24 kHz.
+        if src_rate == 48_000 && dst_rate == 24_000 && near_unity_skew {
+            let est = input.len() / 2 + 2;
+            out.reserve(est);
+            let mut phase = (self.pos.round() as usize) & 1;
+            let taps = self.taps_down;
+            for &s in input {
+                self.down_hist.copy_within(1..31, 0);
+                self.down_hist[30] = s;
+                if phase == 0 {
+                    let mut acc = self.down_hist[15] * taps[15];
+                    for k in 0..15 {
+                        acc += (self.down_hist[k] + self.down_hist[30 - k]) * taps[k];
+                    }
+                    out.push(acc);
+                    phase = 1;
+                } else {
+                    phase = 0;
+                }
+            }
+            self.pos = phase as f64;
+            return;
+        }
+
+        let ratio = (src_rate as f64 / dst_rate as f64) * clamped_skew;
         let est_len = ((input.len() as f64 / ratio).ceil() as usize).saturating_add(4);
         out.reserve(est_len);
 
-        let len_f = input.len() as f64;
-        let sample_at = |signed_idx: isize, lp_filtered: &[f32]| -> f32 {
-            if signed_idx < 0 {
-                self.prev_tail
-            } else {
-                lp_filtered[(signed_idx as usize).min(lp_filtered.len() - 1)]
-            }
-        };
-
-        // Light pre-filter only when downsampling; zero-alloc scratch buffer reuse across callbacks.
-        if alpha < 0.999 {
+        if dst_rate < src_rate {
             self.filtered_scratch.clear();
             self.filtered_scratch.reserve(input.len());
+            let taps = self.taps_down;
             for &s in input {
-                self.lp_state += alpha * (s - self.lp_state);
-                self.filtered_scratch.push(self.lp_state);
+                self.down_hist.copy_within(1..31, 0);
+                self.down_hist[30] = s;
+                let mut acc = self.down_hist[15] * taps[15];
+                for k in 0..15 {
+                    acc += (self.down_hist[k] + self.down_hist[30 - k]) * taps[k];
+                }
+                self.filtered_scratch.push(acc);
             }
-            while self.pos < len_f {
-                let idx = self.pos.floor() as isize;
-                let frac = (self.pos - idx as f64) as f32;
-                let s0 = if idx - 1 < 0 {
-                    self.prev_tail
-                } else {
-                    self.filtered_scratch[((idx - 1) as usize).min(self.filtered_scratch.len() - 1)]
-                };
-                let s1 = if idx < 0 {
-                    self.prev_tail
-                } else {
-                    self.filtered_scratch[(idx as usize).min(self.filtered_scratch.len() - 1)]
-                };
-                out.push(s0 * (1.0 - frac) + s1 * frac);
-                self.pos += ratio;
+            let src_len = self.filtered_scratch.len();
+            let src = std::mem::take(&mut self.filtered_scratch);
+            self.run_cubic_hermite_into(&src[..src_len], ratio, out);
+            self.filtered_scratch = src;
+        } else if dst_rate > src_rate {
+            let mut herm = std::mem::take(&mut self.hermite_scratch);
+            self.run_cubic_hermite_into(input, ratio, &mut herm);
+            let taps = self.taps_post;
+            for &s in &herm {
+                self.post_hist.copy_within(1..15, 0);
+                self.post_hist[14] = s;
+                let mut acc = self.post_hist[7] * taps[7];
+                for k in 0..7 {
+                    acc += (self.post_hist[k] + self.post_hist[14 - k]) * taps[k];
+                }
+                out.push(acc);
             }
-            self.prev_tail = *self.filtered_scratch.last().unwrap_or(&self.prev_tail);
+            self.hermite_scratch = herm;
         } else {
-            while self.pos < len_f {
-                let idx = self.pos.floor() as isize;
-                let frac = (self.pos - idx as f64) as f32;
-                let s0 = sample_at(idx - 1, input);
-                let s1 = sample_at(idx, input);
-                out.push(s0 * (1.0 - frac) + s1 * frac);
-                self.pos += ratio;
-            }
-            self.prev_tail = *input.last().unwrap_or(&self.prev_tail);
-        }
-        self.pos -= len_f;
-        if self.pos < 0.0 {
-            self.pos = 0.0;
+            self.run_cubic_hermite_into(input, ratio, out);
         }
     }
 }
@@ -307,5 +516,20 @@ mod tests {
         resampler.process_into(&sine_48k[480..], 48_000, 24_000, &mut p2);
         let jump = (p2[0] - *p1.last().unwrap()).abs();
         assert!(jump < 0.15, "resampler seam click detected: jump={jump}");
+
+        // 15 kHz out-of-band alias tone at 48 kHz -> 24 kHz must be attenuated by > 45 dB.
+        resampler.reset();
+        let mut high_tone = Vec::with_capacity(4800);
+        for i in 0..4800 {
+            high_tone.push((2.0 * std::f32::consts::PI * 15_000.0 * i as f32 / 48_000.0).sin());
+        }
+        let mut high_out = Vec::new();
+        resampler.process_into(&high_tone, 48_000, 24_000, &mut high_out);
+        let steady_rms = rms_f32(&high_out[64..]).max(1e-7);
+        let atten_db = 20.0 * (0.70710677f32 / steady_rms).log10();
+        assert!(
+            atten_db > 45.0,
+            "15 kHz FIR stopband attenuation too weak: {atten_db:.2} dB"
+        );
     }
 }

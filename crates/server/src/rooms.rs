@@ -205,6 +205,30 @@ impl OutboundTx {
         Err("Unduhan dihentikan karena batas waktu antrean koneksi lambat (30 detik).".into())
     }
 
+    pub async fn send_non_evicting(&self, mut frame: ControlServerFrame) -> Result<(), String> {
+        for _ in 0..20 {
+            if self.evict.is_evicted() {
+                return Err("Koneksi telah dihentikan.".into());
+            }
+            match self.try_send(frame) {
+                Ok(()) => return Ok(()),
+                Err(err) => match *err {
+                    mpsc::error::TrySendError::Closed(_) => {
+                        return Err("Saluran kirim klien ditutup.".into());
+                    }
+                    mpsc::error::TrySendError::Full(f) => {
+                        frame = f;
+                        tokio::select! {
+                            _ = self.evict.notified() => return Err("Koneksi dieviksi.".into()),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                        }
+                    }
+                },
+            }
+        }
+        Err("Antrean kirim klien penuh saat mencoba mengirim notifikasi non-fatal.".into())
+    }
+
     pub async fn send(&self, mut frame: ControlServerFrame) -> Result<(), String> {
         for _ in 0..80 {
             if self.evict.is_evicted() {
@@ -303,6 +327,8 @@ pub struct SharedState {
     pub identity: HybridServerIdentity,
     pub udp_port: u16,
     pub limits: ServerLimits,
+    pub allow_open_registration: bool,
+    pub global_upload_bytes_inflight: Arc<AtomicUsize>,
     pub connection_semaphore: Arc<Semaphore>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub handshake_semaphore: Arc<Semaphore>,
@@ -490,6 +516,11 @@ impl SharedState {
 
     pub async fn send_to_user(&self, user_id: UserId, frame: ControlServerFrame) {
         self.record_delivery_health(frame, |c| c.profile.id == user_id)
+            .await;
+    }
+
+    pub async fn broadcast_to_moderators(&self, frame: ControlServerFrame) {
+        self.record_delivery_health(frame, |c| c.profile.role.can_moderate_messages())
             .await;
     }
 

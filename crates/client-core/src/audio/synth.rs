@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
     let sr = VOICE_SAMPLE_RATE as f32;
     match effect {
-        SoundEffect::Kwek => {
+        SoundEffect::Quack => {
             let len = (0.36 * sr) as usize;
             let mut out = Vec::with_capacity(len);
             let mut phase = 0.0f32;
@@ -26,7 +26,7 @@ pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
             }
             out
         }
-        SoundEffect::TerompetGagal => {
+        SoundEffect::SadHorn => {
             let notes = [
                 (293.66f32, 0.18f32),
                 (277.18, 0.18),
@@ -66,7 +66,7 @@ pub fn synthesize_effect(effect: SoundEffect) -> Vec<f32> {
             }
             out
         }
-        SoundEffect::LaserKuantum => {
+        SoundEffect::QuantumZap => {
             let len = (0.32 * sr) as usize;
             let mut out = Vec::with_capacity(len);
             let mut phase = 0.0f32;

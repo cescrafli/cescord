@@ -3,7 +3,7 @@ use redb::{
     WriteTransaction,
 };
 
-pub const CLIENT_SCHEMA_VERSION: u32 = 7;
+pub const CLIENT_SCHEMA_VERSION: u32 = 8;
 
 pub const CLIENT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("client_meta");
 pub const TRUSTED_SERVERS_TABLE: TableDefinition<&str, &[u8; 32]> =
@@ -20,10 +20,10 @@ pub const EPOCH_HASHES_TABLE: TableDefinition<(&str, u64, u64), &[u8; 32]> =
     TableDefinition::new("epoch_hashes");
 pub const EPOCH_CHAIN_V6_TABLE: TableDefinition<(&str, u64, u64), &[u8; 64]> =
     TableDefinition::new("epoch_chain_v6");
-/// Per-identity DPAPI-sealed signed prekey ring (`(server_scope_or_addr, lower_username)` -> sealed ring).
+/// Per-identity OS-keystore-sealed signed prekey ring (`(server_scope_or_addr, lower_username)` -> sealed ring).
 pub const PREKEY_RING_DPAPI_TABLE: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("prekey_ring_dpapi_v7");
-/// Local DPAPI-sealed cache of channel epoch secrets (`(server_scope, channel_id, epoch_id)` -> sealed `[u8; 32]`).
+/// Local OS-keystore-sealed cache of channel epoch secrets (`(server_scope, channel_id, epoch_id)` -> sealed `[u8; 32]`).
 pub const EPOCH_SECRETS_DPAPI_TABLE: TableDefinition<(&str, u64, u64), &[u8]> =
     TableDefinition::new("epoch_secrets_dpapi_v7");
 /// Persisted monotonic edit ledger (`(server_scope, channel_id, message_id)` -> `(max_edit_rev, max_signed_at_ms)`).
@@ -103,9 +103,9 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            None | Some(2) | Some(3) | Some(4) | Some(5) => {
+            None | Some(2..=7) => {
                 drop(meta);
-                migrate_client_to_v6(&wtx, ver.unwrap_or(2))?;
+                migrate_client_to_v8(&wtx, ver.unwrap_or(2))?;
                 let mut m2 = wtx
                     .open_table(CLIENT_META_TABLE)
                     .map_err(|e| e.to_string())?;
@@ -115,17 +115,10 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            Some(6) => {
-                meta.insert(
-                    "schema_version",
-                    CLIENT_SCHEMA_VERSION.to_le_bytes().as_slice(),
-                )
-                .map_err(|e| e.to_string())?;
-            }
             Some(v) if v == CLIENT_SCHEMA_VERSION => {}
             Some(v) => {
                 return Err(format!(
-                    "Versi skema client DB (v{v}) lebih baru daripada aplikasi ini (v{CLIENT_SCHEMA_VERSION})."
+                    "Client database schema version (v{v}) is newer than this app (v{CLIENT_SCHEMA_VERSION})."
                 ));
             }
         }
@@ -134,16 +127,14 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
     Ok(())
 }
 
-fn migrate_client_to_v6(wtx: &WriteTransaction, from_ver: u32) -> Result<(), String> {
+fn migrate_client_to_v8(wtx: &WriteTransaction, from_ver: u32) -> Result<(), String> {
     if from_ver <= 4 {
-        // Pre-v5 saved sessions held unsealed keys/tokens.
         let mut sess_tbl = wtx
             .open_table(CLIENT_SESSION_TABLE)
             .map_err(|e| e.to_string())?;
         let _ = sess_tbl.remove("last");
     }
     if from_ver <= 5 {
-        // Pre-v6 server epochs reset during v6 migration; clear legacy epoch hashes so v6 chain starts clean.
         let mut legacy_ep = wtx
             .open_table(EPOCH_HASHES_TABLE)
             .map_err(|e| e.to_string())?;
@@ -158,6 +149,59 @@ fn migrate_client_to_v6(wtx: &WriteTransaction, from_ver: u32) -> Result<(), Str
             .collect();
         for (s, c, e) in keys {
             let _ = legacy_ep.remove((s.as_str(), c, e));
+        }
+    }
+    // Wire v9 resets epoch wrap/signature domains and removes `sender_instance_id` from chat payloads.
+    // Preserve pinned servers, peer TOFU pins, verified safety numbers, user vaults, and prekey rings.
+    if from_ver <= 7 {
+        let mut chain = wtx
+            .open_table(EPOCH_CHAIN_V6_TABLE)
+            .map_err(|e| e.to_string())?;
+        let ckeys: Vec<(String, u64, u64)> = chain
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| {
+                let (k, _) = r.ok()?;
+                let (s, c, e) = k.value();
+                Some((s.to_string(), c, e))
+            })
+            .collect();
+        for (s, c, e) in ckeys {
+            let _ = chain.remove((s.as_str(), c, e));
+        }
+        drop(chain);
+
+        let mut secs = wtx
+            .open_table(EPOCH_SECRETS_DPAPI_TABLE)
+            .map_err(|e| e.to_string())?;
+        let skeys: Vec<(String, u64, u64)> = secs
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| {
+                let (k, _) = r.ok()?;
+                let (s, c, e) = k.value();
+                Some((s.to_string(), c, e))
+            })
+            .collect();
+        for (s, c, e) in skeys {
+            let _ = secs.remove((s.as_str(), c, e));
+        }
+        drop(secs);
+
+        let mut edits = wtx
+            .open_table(MESSAGE_EDIT_LEDGER_TABLE)
+            .map_err(|e| e.to_string())?;
+        let ekeys: Vec<(String, u64, u64)> = edits
+            .iter()
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| {
+                let (k, _) = r.ok()?;
+                let (s, c, m) = k.value();
+                Some((s.to_string(), c, m))
+            })
+            .collect();
+        for (s, c, m) in ekeys {
+            let _ = edits.remove((s.as_str(), c, m));
         }
     }
     Ok(())

@@ -11,7 +11,9 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct LocalServerProcess {
     pub tcp_addr: String,
+    pub bind_tcp_addr: String,
     pub udp_port: u16,
+    pub allow_lan: bool,
     pub expected_fingerprint: Option<[u8; 32]>,
     child: Child,
     _stdin_keepalive: Option<ChildStdin>,
@@ -115,7 +117,7 @@ fn find_server_binary() -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "Binary '{bin_name}' tidak ditemukan di folder aplikasi. Pastikan '{bin_name}' berada tepat di sebelah executable client."
+        "Binary '{bin_name}' not found next to the client executable."
     ))
 }
 
@@ -138,12 +140,20 @@ fn parse_hex_fp(hex_str: &str) -> Option<[u8; 32]> {
 pub fn spawn_local_server(
     data_dir: &Path,
     server_name: &str,
+    allow_lan: bool,
 ) -> Result<LocalServerProcess, String> {
     let bin = find_server_binary()?;
+    let (tcp_arg, udp_arg) = if allow_lan {
+        ("0.0.0.0:4242", "0.0.0.0:4243")
+    } else {
+        ("127.0.0.1:4242", "127.0.0.1:0")
+    };
     let mut cmd = Command::new(&bin);
     cmd.args([
         "--tcp",
-        "127.0.0.1:4242",
+        tcp_arg,
+        "--udp",
+        udp_arg,
         "--fallback-port",
         "--parent-stdin-watchdog",
         "--data",
@@ -229,16 +239,25 @@ pub fn spawn_local_server(
         .map_err(|e| format!("Gagal spawn stdout reader: {e}"))?;
 
     match rx.recv_timeout(Duration::from_secs(8)) {
-        Ok((tcp_addr, udp_port, expected_fingerprint)) => Ok(LocalServerProcess {
-            tcp_addr,
-            udp_port,
-            expected_fingerprint,
-            child,
-            _stdin_keepalive: stdin_keepalive,
-            recent_stderr: stderr_ring,
-            #[cfg(windows)]
-            job_handle,
-        }),
+        Ok((bind_tcp_addr, udp_port, expected_fingerprint)) => {
+            let tcp_addr = if let Some(port) = bind_tcp_addr.strip_prefix("0.0.0.0:") {
+                format!("127.0.0.1:{port}")
+            } else {
+                bind_tcp_addr.clone()
+            };
+            Ok(LocalServerProcess {
+                tcp_addr,
+                bind_tcp_addr,
+                udp_port,
+                allow_lan,
+                expected_fingerprint,
+                child,
+                _stdin_keepalive: stdin_keepalive,
+                recent_stderr: stderr_ring,
+                #[cfg(windows)]
+                job_handle,
+            })
+        }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -247,10 +266,10 @@ pub fn spawn_local_server(
                 .map(|g| g.iter().cloned().collect::<Vec<_>>().join(" | "))
                 .unwrap_or_default();
             if tail.is_empty() {
-                Err("Timeout menunggu sinyal CESCORD_READY dari server lokal.".into())
+                Err("Timed out waiting for CESCORD_READY from local server.".into())
             } else {
                 Err(format!(
-                    "Timeout menunggu CESCORD_READY dari server lokal ({tail})."
+                    "Timed out waiting for CESCORD_READY from local server ({tail})."
                 ))
             }
         }

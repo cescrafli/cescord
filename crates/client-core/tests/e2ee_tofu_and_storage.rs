@@ -122,7 +122,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.users.len() >= 2 && s.peer_trust.get_verified_keys(2).is_ok()
+                    if s.users.len() >= 2 && s.e2ee.peer_trust.get_verified_keys(2).is_ok()
             )
         })
         .await;
@@ -130,15 +130,15 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             ensure_channel_epoch(s1, 2, false);
         }
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1 && s.epoch_rosters.get(&(2, s.keyring.active_epoch(2))).is_some_and(|r| r.contains(&2)))
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.epoch_rosters.get(&(2, s.e2ee.keyring.active_epoch(2))).is_some_and(|r| r.contains(&2)))
         })
         .await;
         let ch2_shared_ep = match &app1.session {
-            SessionMode::Connected(s) => s.keyring.active_epoch(2),
+            SessionMode::Connected(s) => s.e2ee.keyring.active_epoch(2),
             _ => unreachable!(),
         };
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= ch2_shared_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= ch2_shared_ep)
         })
         .await;
         let before_tcp_wake = wake2.load(Ordering::Relaxed);
@@ -167,11 +167,11 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             join_voice_channel(s1, 5);
         }
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(5) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(5) >= 1)
         })
         .await;
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(5) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(5) >= 1)
         })
         .await;
         if let SessionMode::Connected(ref mut s2) = app2.session {
@@ -240,7 +240,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
         })
         .await;
 
-        let (bad_hash, h1, h2, target_mid, ep2_key, s1_uid, s1_inst, next_seq1, next_seq2) = {
+        let (bad_hash, h1, h2, target_mid, ep2_key, s1_uid) = {
             let SessionMode::Connected(ref s2) = app2.session else {
                 panic!();
             };
@@ -255,16 +255,25 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
                 .find(|m| m.sender_id == 1 && m.attachment.is_some())
                 .unwrap()
                 .id;
-            let SessionMode::Connected(ref mut s1) = app1.session else {
+            let SessionMode::Connected(ref s1) = app1.session else {
                 panic!();
             };
-            let ep = s1.keyring.active_epoch(2);
-            let ek = s1.keyring.get_key(2, ep).unwrap().clone();
-            let uid = s1.me.id;
-            let inst = s1.keyring.sender_instance_id();
-            let sq1 = s1.keyring.next_text_message_key(2, ep, 1).unwrap().0;
-            let sq2 = s1.keyring.next_text_message_key(2, ep, 1).unwrap().0;
-            (hashes[0], hashes[1], hashes[2], mid, ek, uid, inst, sq1, sq2)
+            let ep = s1.e2ee.keyring.active_epoch(2);
+            let mut done_rx = s1.e2ee.persist_done_rx.clone();
+            let target_gen = s1.e2ee.persist_gen;
+            if target_gen > 0 {
+                let _ = done_rx.wait_for(|&g| g >= target_gen).await;
+            }
+            let secret = s1
+                .trust_store
+                .as_ref()
+                .unwrap()
+                .load_epoch_secrets_for_ids(&s1.server_scope, &[(2, ep)])
+                .unwrap()
+                .remove(&(2, ep))
+                .expect("persisted epoch secret");
+            let ek = cescord_crypto::group_keys::ChannelEpochKey::from_zeroizing(2, ep, secret);
+            (hashes[0], hashes[1], hashes[2], mid, ek, s1.me.id)
         };
 
         let mut total_saves = Vec::new();
@@ -279,7 +288,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             let (_imgs, saves) = app2.process_events();
             total_saves.extend(saves);
             if total_saves.len() == 2
-                && matches!(app2.session, SessionMode::Connected(ref s) if s.undecodable_images.contains(&bad_hash))
+                && matches!(app2.session, SessionMode::Connected(ref s) if s.transfers.undecodable_images.contains(&bad_hash))
             {
                 break;
             }
@@ -292,12 +301,12 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
         );
         if let SessionMode::Connected(ref mut s2) = app2.session {
             assert!(
-                s2.undecodable_images.contains(&bad_hash),
+                s2.transfers.undecodable_images.contains(&bad_hash),
                 "Corrupt PNG must be recorded in undecodable_images"
             );
             s2.ensure_inline_image_ready(bad_hash);
             assert!(
-                !s2.decoding_images.contains(&bad_hash),
+                !s2.transfers.decoding_images.contains(&bad_hash),
                 "Repeated ensure_inline_image_ready must NOT re-decode corrupt PNG every frame"
             );
 
@@ -309,8 +318,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
                 &ep2_key,
                 &s1.user_identity,
                 s1_uid,
-                s1_inst,
-                next_seq1,
+                200,
                 2000,
                 ChatOpContext::Edit {
                     message_id: target_mid,
@@ -328,8 +336,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
                 &ep2_key,
                 &s1.user_identity,
                 s1_uid,
-                s1_inst,
-                next_seq2,
+                201,
                 1000,
                 ChatOpContext::Edit {
                     message_id: target_mid,
@@ -414,7 +421,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.users.len() >= 2 && s.peer_trust.get_verified_keys(2).is_ok()
+                    if s.users.len() >= 2 && s.e2ee.peer_trust.get_verified_keys(2).is_ok()
             )
         })
         .await;
@@ -428,7 +435,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(2) >= 1 && s.keyring.active_epoch(ch3) >= 1
+                    if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.keyring.active_epoch(ch3) >= 1
             )
         })
         .await;
@@ -436,7 +443,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(2) >= 1 && s.keyring.active_epoch(ch3) >= 1
+                    if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.keyring.active_epoch(ch3) >= 1
             )
         })
         .await;
@@ -461,7 +468,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.users.len() >= 3 && s.peer_trust.get_verified_keys(3).is_ok()
+                    if s.users.len() >= 3 && s.e2ee.peer_trust.get_verified_keys(3).is_ok()
             )
         })
         .await;
@@ -472,8 +479,8 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.epoch_rosters
-                        .get(&(2, s.keyring.active_epoch(2)))
+                    if s.e2ee.epoch_rosters
+                        .get(&(2, s.e2ee.keyring.active_epoch(2)))
                         .is_some_and(|r| r.contains(&3))
             )
         })
@@ -482,18 +489,18 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.epoch_rosters
-                        .get(&(2, s.keyring.active_epoch(2)))
+                    if s.e2ee.epoch_rosters
+                        .get(&(2, s.e2ee.keyring.active_epoch(2)))
                         .is_some_and(|r| r.contains(&3))
             )
         })
         .await;
         let ch2_pre_kick = match &owner.session {
-            SessionMode::Connected(s) => s.keyring.active_epoch(2),
+            SessionMode::Connected(s) => s.e2ee.keyring.active_epoch(2),
             _ => unreachable!(),
         };
         let ch3_ep = match &owner.session {
-            SessionMode::Connected(s) => s.keyring.active_epoch(ch3),
+            SessionMode::Connected(s) => s.e2ee.keyring.active_epoch(ch3),
             _ => unreachable!(),
         };
 
@@ -508,7 +515,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         );
         if let SessionMode::Connected(ref mut sp) = peer.session {
             assert!(
-                !sp.keyring.is_epoch_allowed_live(2, ch2_pre_kick),
+                !sp.e2ee.keyring.is_epoch_allowed_live(2, ch2_pre_kick),
                 "Pre-kick epoch must be blocked immediately"
             );
             assert!(
@@ -519,7 +526,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             send_active_message(sp);
             cescord_client_core::core::chat_ctrl::flush_pending_messages(sp, 2);
             assert_eq!(
-                sp.pending_outgoing.get(&2).map(|v| v.len()).unwrap_or(0),
+                sp.history.pending_outgoing.get(&2).map(|v| v.len()).unwrap_or(0),
                 1,
                 "Message queued during post-kick rotation window MUST wait in pending_outgoing (never seal with pre-kick key)"
             );
@@ -537,7 +544,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         pump_until(&mut owner, |a| {
             matches!(
                 a.session,
-                SessionMode::Connected(ref s) if s.keyring.active_epoch(2) > ch2_pre_kick
+                SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) > ch2_pre_kick
             )
         })
         .await;
@@ -545,8 +552,8 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(2) > ch2_pre_kick
-                        && s.pending_outgoing.get(&2).is_none_or(|v| v.is_empty())
+                    if s.e2ee.keyring.active_epoch(2) > ch2_pre_kick
+                        && s.history.pending_outgoing.get(&2).is_none_or(|v| v.is_empty())
                         && s.messages
                             .get(&2)
                             .is_some_and(|v| v.iter().any(|m| m.body == "Pesan aman pasca rotasi" && m.locked_notice.is_none()))
@@ -579,7 +586,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
 
         // Wait only until AuthOk arrives (ch3 is queued, NOT synced yet!).
         pump_until(&mut owner_re, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if !s.epoch_rosters.contains_key(&(ch3, ch3_ep)))
+            matches!(a.session, SessionMode::Connected(ref s) if !s.e2ee.epoch_rosters.contains_key(&(ch3, ch3_ep)))
         })
         .await;
 
@@ -592,7 +599,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         );
         if let SessionMode::Connected(ref s) = owner_re.session {
             assert!(
-                s.keyring.is_epoch_allowed_live(ch3, ch3_ep),
+                s.e2ee.keyring.is_epoch_allowed_live(ch3, ch3_ep),
                 "Must NOT blindly raise min_live_epoch for unhydrated ch3 before inspecting its roster"
             );
         }
@@ -601,9 +608,9 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.epoch_rosters.contains_key(&(ch3, ch3_ep))
-                        && !s.pending_kick_rotations.contains_key(&ch3)
-                        && s.keyring.is_epoch_allowed_live(ch3, ch3_ep)
+                    if s.e2ee.epoch_rosters.contains_key(&(ch3, ch3_ep))
+                        && !s.e2ee.pending_kick_rotations.contains_key(&ch3)
+                        && s.e2ee.keyring.is_epoch_allowed_live(ch3, ch3_ep)
             )
         })
         .await;
@@ -613,6 +620,18 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             so.ui.draft = "Ch3 bebas lockout!".into();
             send_active_message(so);
         }
+        // Post-restart cold-hydrated ch3 lacks SenderChainState until owner_re auto-rotates,
+        // so pump owner_re until its proposal is confirmed & flushed, then pump peer to receive it.
+        pump_until(&mut owner_re, |a| {
+            matches!(
+                a.session,
+                SessionMode::Connected(ref s)
+                    if s.e2ee.keyring.active_epoch(ch3) > ch3_ep
+                        && s.history.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty())
+                        && s.messages.get(&ch3).is_some_and(|v| v.iter().any(|m| m.body == "Ch3 bebas lockout!" && m.locked_notice.is_none()))
+            )
+        })
+        .await;
         pump_until(&mut peer, |a| {
             matches!(
                 a.session,
@@ -643,13 +662,13 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                 .1,
                 confirmed_at_ms: 5,
             };
-            so.pending_epochs.insert((synthetic_ch, 5), ep_item);
+            so.e2ee.pending_epochs.insert((synthetic_ch, 5), ep_item);
             let h_dec = [0xABu8; 32];
-            so.decrypting_attachments.insert(h_dec);
-            so.download_queue.clear();
+            so.transfers.decrypting_attachments.insert(h_dec);
+            so.transfers.download_queue.clear();
             so.request_attachment_download(h_dec, true);
             assert!(
-                so.download_queue.is_empty(),
+                so.transfers.download_queue.is_empty(),
                 "Save click while decrypting_attachments active MUST NOT enqueue a duplicate download"
             );
             let mut imgs = Vec::new();
@@ -669,7 +688,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                 &mut errs,
             );
             assert_eq!(saves.len(), 1);
-            assert!(!so.decrypting_attachments.contains(&h_dec));
+            assert!(!so.transfers.decrypting_attachments.contains(&h_dec));
         }
 
         handle_server_frame(
@@ -693,20 +712,20 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         );
         if let SessionMode::Connected(ref mut so) = owner_re.session {
             assert!(
-                so.stalled_epoch_bridges
+                so.e2ee.stalled_epoch_bridges
                     .get(&777)
                     .is_none_or(|&(_, c)| c < 3),
                 "SystemNotice-only OlderMessages page MUST NOT mark bridge permanently stalled"
             );
             // Simulate silent server dropping 3 retries without any ChannelEpochs reply.
             for _ in 0..5 {
-                so.last_epoch_sync_req.clear();
-                so.queued_epoch_syncs.clear();
-                so.last_paced_sync_at = std::time::Instant::now() - Duration::from_secs(1);
+                so.e2ee.last_epoch_sync_req.clear();
+                so.e2ee.queued_epoch_syncs.clear();
+                so.e2ee.last_paced_sync_at = std::time::Instant::now() - Duration::from_secs(1);
                 drive_paced_e2ee_queues(so);
             }
             assert!(
-                !so.queued_epoch_syncs.iter().any(|&(c, _)| c == 777),
+                !so.e2ee.queued_epoch_syncs.iter().any(|&(c, _)| c == 777),
                 "Silent server dropping ChannelEpochs MUST stop retrying after MAX_BRIDGE_STALLS=3"
             );
         }
@@ -720,7 +739,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             },
         );
         if let SessionMode::Connected(ref so) = owner_re.session {
-            assert!(so.history_exhausted_channels.contains(&777));
+            assert!(so.history.history_exhausted_channels.contains(&777));
         }
 
         srv.shutdown_graceful().await;
@@ -765,10 +784,11 @@ fn v8_client_db_v6_to_v7_migration_preserves_pins_and_creates_prekey_and_edit_le
         wtx.commit().unwrap();
     }
 
-    // 2. Open TofuTrustStore: must migrate atomically to `client_trust_v7.redb` preserving all pins!
+    // 2. Open TofuTrustStore: must migrate atomically to `client_trust_v8.redb`,
+    //    preserving pins/safety while clearing pre-v8 epoch chains!
     let store = TofuTrustStore::open(&client_dir).unwrap();
-    let v7_path = client_dir.join("client_trust_v7.redb");
-    assert!(v7_path.exists());
+    let v8_path = client_dir.join("client_trust_v8.redb");
+    assert!(v8_path.exists());
 
     assert_eq!(store.get_pinned("127.0.0.1:4242").unwrap(), Some(server_fp));
     assert_eq!(store.get_pinned_peer(&scope, 2).unwrap(), Some(peer_fp));
@@ -779,8 +799,10 @@ fn v8_client_db_v6_to_v7_migration_preserves_pins_and_creates_prekey_and_edit_le
             .contains(&2)
     );
     let (chains_this, chains_prev) = store.load_epoch_chains(&scope).unwrap();
-    assert_eq!(chains_this.get(&(2, 1)), Some(&[0xA1u8; 32]));
-    assert_eq!(chains_prev.get(&(2, 1)), Some(&[0xA1u8; 32]));
+    assert!(
+        chains_this.is_empty() && chains_prev.is_empty(),
+        "v8 migration must clear pre-v8 epoch chain rows"
+    );
 
     // Verify new DPAPI tables: SignedPrekey ring, Epoch secrets cache, Edit ledger, and SecretToken session.
     let id = HybridUserIdentity::generate().unwrap();
@@ -827,11 +849,43 @@ fn v8_client_db_v6_to_v7_migration_preserves_pins_and_creates_prekey_and_edit_le
     let (saved, loaded_tok) = store.load_last_session().unwrap().unwrap();
     assert_eq!(saved.server_fp, Some(server_fp));
     assert_eq!(loaded_tok.as_bytes(), tok.as_bytes());
-    drop(store);
 
-    // Check schema version on raw v7 redb file directly.
-    let raw_v7 = Database::open(&v7_path).unwrap();
-    let rtx = raw_v7.begin_read().unwrap();
+    // Test .cescord-id encrypted backup export + import into a brand-new client store.
+    store
+        .save_user_vault(
+            "127.0.0.1:4242",
+            Some(&server_fp),
+            "alice",
+            "backup-pw-99",
+            &id,
+        )
+        .unwrap();
+    let backup = store
+        .export_identity_backup_from_store(
+            "127.0.0.1:4242",
+            Some(&server_fp),
+            "alice",
+            "backup-pw-99",
+        )
+        .unwrap();
+    drop(store);
+    let import_dir = root.join("client_new_pc");
+    let new_store = TofuTrustStore::open(&import_dir).unwrap();
+    let restored_id = new_store
+        .import_identity_backup_into_store(
+            "127.0.0.1:4242",
+            Some(&server_fp),
+            "alice",
+            "backup-pw-99",
+            &backup,
+        )
+        .unwrap();
+    assert_eq!(restored_id.fingerprint(), id.fingerprint());
+    drop(new_store);
+
+    // Check schema version on raw v8 redb file directly.
+    let raw_v8 = Database::open(&v8_path).unwrap();
+    let rtx = raw_v8.begin_read().unwrap();
     let meta = rtx.open_table(CLIENT_META_TABLE).unwrap();
     let ver_bytes = meta.get("schema_version").unwrap().unwrap();
     let mut arr = [0u8; 4];
@@ -839,6 +893,45 @@ fn v8_client_db_v6_to_v7_migration_preserves_pins_and_creates_prekey_and_edit_le
     assert_eq!(u32::from_le_bytes(arr), CLIENT_SCHEMA_VERSION);
 
     drop(rtx);
-    drop(raw_v7);
+    drop(raw_v8);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hermite_resampler_chunk_seam_continuity_has_no_spike() {
+    use cescord_client_core::audio::codec::StreamingResampler;
+    let src_rate = 48_000u32;
+    let dst_rate = 16_000u32;
+    let total = 4800usize;
+    let wave: Vec<f32> = (0..total)
+        .map(|i| {
+            let t = i as f32 / src_rate as f32;
+            (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.6
+        })
+        .collect();
+
+    let mut one_shot = StreamingResampler::default();
+    let mut ref_out = Vec::new();
+    one_shot.process_into_with_skew(&wave, src_rate, dst_rate, 1.0, &mut ref_out);
+
+    let mut chunked = StreamingResampler::default();
+    let mut chunk_out = Vec::new();
+    let mut tmp = Vec::new();
+    for chunk in wave.chunks(480) {
+        chunked.process_into_with_skew(chunk, src_rate, dst_rate, 1.0, &mut tmp);
+        chunk_out.extend_from_slice(&tmp);
+    }
+
+    let compare_len = ref_out.len().min(chunk_out.len());
+    assert!(compare_len > 500);
+    let max_diff = ref_out
+        .iter()
+        .zip(chunk_out.iter())
+        .take(compare_len)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "StreamingResampler 10ms chunk seams must match continuous signal (max_diff={max_diff})"
+    );
 }

@@ -110,8 +110,8 @@ pub fn render_chat_header(
                             });
                         });
 
-                    let has_alerts = !sess.peer_trust.active_conflicts().is_empty()
-                        || !sess.equivocation_alerts.is_empty();
+                    let has_alerts = !sess.e2ee.peer_trust.active_conflicts().is_empty()
+                        || !sess.moderation.equivocation_alerts.is_empty();
                     let shield = icon_button(
                         ui,
                         Vec2::splat(28.0),

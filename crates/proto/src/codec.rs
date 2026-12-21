@@ -1,5 +1,6 @@
 use crate::control::{ClientHello, ControlClientFrame, ControlServerFrame, ServerHello};
 use crate::e2ee::{AuthProof, GroupEpochProposal, PublicIdentityKeys, SignedPrekeyBundle};
+use crate::error::ProtoError;
 use crate::limits::{
     ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ED25519_SIG_LEN, MAX_ADPCM_FRAME_BYTES,
     MAX_ATTACHMENT_BYTES, MAX_AUDIO_SAMPLE_RATE, MAX_AUTH_FRAME_LEN, MAX_BLOBS_PER_MESSAGE,
@@ -13,59 +14,66 @@ use crate::text::{EncryptedChatMessage, EncryptedChatPayload, MessageBody};
 use crate::voice::{UdpVoiceWire, VoicePayloadKind};
 use serde::{Serialize, de::DeserializeOwned};
 
-pub fn encode_bounded<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, String> {
-    let bytes = postcard::to_allocvec(value).map_err(|e| format!("Encode gagal: {e}"))?;
+pub fn encode_bounded<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, ProtoError> {
+    let bytes = postcard::to_allocvec(value).map_err(|e| ProtoError::Encode(e.to_string()))?;
     if bytes.len() > max_len {
-        return Err(format!(
-            "Frame {} byte melebihi batas {max_len} byte.",
-            bytes.len()
-        ));
+        return Err(ProtoError::FrameTooLarge {
+            len: bytes.len(),
+            max: max_len,
+        });
     }
     Ok(bytes)
 }
 
-pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_len: usize) -> Result<T, String> {
+pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_len: usize) -> Result<T, ProtoError> {
     if bytes.is_empty() || bytes.len() > max_len {
-        return Err(format!(
-            "Ukuran frame ditolak ({} byte, maks {max_len}).",
-            bytes.len()
-        ));
+        return Err(ProtoError::InvalidFrameSize {
+            len: bytes.len(),
+            max: max_len,
+        });
     }
     let (val, remainder) =
-        postcard::take_from_bytes(bytes).map_err(|e| format!("Decode gagal: {e}"))?;
+        postcard::take_from_bytes(bytes).map_err(|e| ProtoError::Decode(e.to_string()))?;
     if !remainder.is_empty() {
-        return Err(format!(
-            "Frame memiliki {} byte sisa yang tidak terpakai.",
-            remainder.len()
-        ));
+        return Err(ProtoError::TrailingBytes {
+            count: remainder.len(),
+        });
     }
     Ok(val)
 }
 
 /// Safely reads and validates a 4-byte length-prefixed preauth packet before decoding.
-pub fn decode_length_prefixed_preauth<T: DeserializeOwned>(packet: &[u8]) -> Result<T, String> {
+pub fn decode_length_prefixed_preauth<T: DeserializeOwned>(packet: &[u8]) -> Result<T, ProtoError> {
     if packet.len() < 4 {
-        return Err("Header panjang preauth kurang dari 4 byte.".into());
+        return Err(ProtoError::InvalidPreauthHeader(
+            "header shorter than 4 bytes",
+        ));
     }
     let declared = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
     if declared == 0 || declared > MAX_PREAUTH_FRAME_LEN {
-        return Err("Panjang frame preauth di luar batas 16 KiB.".into());
+        return Err(ProtoError::InvalidPreauthHeader(
+            "preauth frame length exceeds 16 KiB limit",
+        ));
     }
     if packet.len() != 4 + declared {
-        return Err("Panjang payload preauth tidak cocok dengan header.".into());
+        return Err(ProtoError::InvalidPreauthHeader(
+            "preauth payload length does not match header",
+        ));
     }
     decode_bounded(&packet[4..], MAX_PREAUTH_FRAME_LEN)
 }
 
-pub fn decode_client_hello(bytes: &[u8]) -> Result<ClientHello, String> {
+pub fn decode_client_hello(bytes: &[u8]) -> Result<ClientHello, ProtoError> {
     let msg: ClientHello = decode_bounded(bytes, MAX_PREAUTH_FRAME_LEN)?;
     if msg.mlkem768_ek.is_empty() || msg.mlkem768_ek.len() > MAX_PQC_KEY_LEN {
-        return Err("Panjang mlkem768_ek di luar batas.".into());
+        return Err(ProtoError::InvalidCryptoField(
+            "mlkem768_ek length out of bounds",
+        ));
     }
     Ok(msg)
 }
 
-pub fn decode_server_hello(bytes: &[u8]) -> Result<ServerHello, String> {
+pub fn decode_server_hello(bytes: &[u8]) -> Result<ServerHello, ProtoError> {
     let msg: ServerHello = decode_bounded(bytes, MAX_PREAUTH_FRAME_LEN)?;
     if msg.mlkem768_ct.is_empty()
         || msg.mlkem768_ct.len() > MAX_PQC_KEY_LEN
@@ -75,23 +83,27 @@ pub fn decode_server_hello(bytes: &[u8]) -> Result<ServerHello, String> {
         || msg.mldsa65_sig.is_empty()
         || msg.mldsa65_sig.len() > MAX_PQC_SIG_LEN
     {
-        return Err("Panjang field kripto ServerHello tidak valid.".into());
+        return Err(ProtoError::InvalidCryptoField(
+            "invalid ServerHello cryptographic field length",
+        ));
     }
     Ok(msg)
 }
 
-fn validate_public_keys(pk: &PublicIdentityKeys) -> Result<(), String> {
+fn validate_public_keys(pk: &PublicIdentityKeys) -> Result<(), ProtoError> {
     if pk.mldsa65_vk.is_empty()
         || pk.mldsa65_vk.len() > MAX_PQC_KEY_LEN
         || pk.mlkem768_ek.is_empty()
         || pk.mlkem768_ek.len() > MAX_PQC_KEY_LEN
     {
-        return Err("Ukuran kunci publik user tidak valid.".into());
+        return Err(ProtoError::InvalidCryptoField(
+            "invalid user public key length",
+        ));
     }
     Ok(())
 }
 
-fn validate_signed_prekey(spk: &SignedPrekeyBundle) -> Result<(), String> {
+fn validate_signed_prekey(spk: &SignedPrekeyBundle) -> Result<(), ProtoError> {
     if spk.prekey_id == 0
         || spk.mlkem768_ek.is_empty()
         || spk.mlkem768_ek.len() > MAX_PQC_KEY_LEN
@@ -99,33 +111,43 @@ fn validate_signed_prekey(spk: &SignedPrekeyBundle) -> Result<(), String> {
         || spk.mldsa65_sig.is_empty()
         || spk.mldsa65_sig.len() > MAX_PQC_SIG_LEN
     {
-        return Err("Struktur atau panjang tanda tangan SignedPrekey tidak valid.".into());
+        return Err(ProtoError::InvalidCryptoField(
+            "invalid SignedPrekey structure or signature length",
+        ));
     }
     Ok(())
 }
 
-fn validate_auth_proof(proof: &AuthProof) -> Result<(), String> {
+fn validate_auth_proof(proof: &AuthProof) -> Result<(), ProtoError> {
     if proof.ed25519_sig.len() != ED25519_SIG_LEN
         || proof.mldsa65_sig.is_empty()
         || proof.mldsa65_sig.len() > MAX_PQC_SIG_LEN
     {
-        return Err("Ukuran tanda tangan AuthProof tidak valid.".into());
+        return Err(ProtoError::InvalidCryptoField(
+            "invalid AuthProof signature length",
+        ));
     }
     Ok(())
 }
 
-pub fn validate_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), String> {
+pub fn validate_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), ProtoError> {
     if prop.envelopes.is_empty() || prop.envelopes.len() > MAX_MEMBERS_PER_EPOCH {
-        return Err("Jumlah amplop kunci anggota di luar batas.".into());
+        return Err(ProtoError::InvalidEpochProposal(
+            "member envelope count out of bounds",
+        ));
     }
     if prop.expected_prev_epoch.checked_add(1) != Some(prop.new_epoch) {
-        return Err("Nomor epoch harus meningkat tepat +1 tanpa overflow.".into());
+        return Err(ProtoError::InvalidEpochProposal(
+            "new_epoch must increment expected_prev_epoch by exactly 1",
+        ));
     }
     if prop.ed25519_sig.len() != ED25519_SIG_LEN
         || prop.mldsa65_sig.is_empty()
         || prop.mldsa65_sig.len() > MAX_PQC_SIG_LEN
     {
-        return Err("Ukuran tanda tangan proposal epoch tidak valid.".into());
+        return Err(ProtoError::InvalidEpochProposal(
+            "invalid proposal signature length",
+        ));
     }
     for (i, env) in prop.envelopes.iter().enumerate() {
         if env.mlkem768_ct.is_empty()
@@ -133,37 +155,44 @@ pub fn validate_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), String> 
             || env.wrapped_epoch_secret.is_empty()
             || env.wrapped_epoch_secret.len() > MAX_WRAPPED_KEY_LEN
         {
-            return Err("Ukuran amplop anggota tidak valid.".into());
+            return Err(ProtoError::InvalidEpochProposal(
+                "invalid member envelope length",
+            ));
         }
         if prop.envelopes[..i]
             .iter()
             .any(|prev| prev.recipient_id == env.recipient_id)
         {
-            return Err("Duplikat recipient_id pada amplop proposal epoch.".into());
+            return Err(ProtoError::InvalidEpochProposal(
+                "duplicate recipient_id in epoch proposal envelopes",
+            ));
         }
     }
     Ok(())
 }
 
-/// Strictly validates live v8 epoch proposals: all recipient envelopes must target a signed prekey (`>= 1`).
-pub fn validate_v8_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), String> {
+/// Strictly validates live epoch proposals: all recipient envelopes must target a signed prekey (`>= 1`).
+pub fn validate_v9_epoch_proposal(prop: &GroupEpochProposal) -> Result<(), ProtoError> {
     validate_epoch_proposal(prop)?;
     if prop.envelopes.iter().any(|e| e.recipient_prekey_id == 0) {
-        return Err("Proposal epoch v8 wajib menarget recipient_prekey_id >= 1.".into());
-    }
-    Ok(())
-}
-
-fn check_char_bound(s: &str, max_chars: usize, field: &str) -> Result<(), String> {
-    if s.chars().count() > max_chars {
-        return Err(format!(
-            "Field '{field}' melebihi batas {max_chars} karakter."
+        return Err(ProtoError::InvalidEpochProposal(
+            "live v9 epoch proposals must target recipient_prekey_id >= 1",
         ));
     }
     Ok(())
 }
 
-pub fn validate_chat_payload(env: &EncryptedChatPayload) -> Result<(), String> {
+fn check_char_bound(s: &str, max_chars: usize, field: &'static str) -> Result<(), ProtoError> {
+    if s.chars().count() > max_chars {
+        return Err(ProtoError::FieldTooLong {
+            field,
+            max: max_chars,
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_chat_payload(env: &EncryptedChatPayload) -> Result<(), ProtoError> {
     if env.sender_seq >= MAX_RATCHET_STEPS_PER_EPOCH
         || env.signed_at_unix_ms == 0
         || env.ciphertext.is_empty()
@@ -172,28 +201,32 @@ pub fn validate_chat_payload(env: &EncryptedChatPayload) -> Result<(), String> {
         || env.mldsa65_sig.is_empty()
         || env.mldsa65_sig.len() > MAX_PQC_SIG_LEN
     {
-        return Err(
-            "Ciphertext, counter ratchet, atau tanda tangan pengirim pesan tidak valid.".into(),
-        );
+        return Err(ProtoError::InvalidChatPayload(
+            "ciphertext, ratchet counter, timestamp, or sender signature out of bounds",
+        ));
     }
     Ok(())
 }
 
-fn validate_stored_message_envelope(msg: &EncryptedChatMessage) -> Result<(), String> {
+fn validate_stored_message_envelope(msg: &EncryptedChatMessage) -> Result<(), ProtoError> {
     if let MessageBody::E2ee(ref env) = msg.payload {
         validate_chat_payload(env)?;
         if msg.edited_at_ms.is_some() {
             if env.edit_revision == 0 {
-                return Err("Pesan berstatus edited wajib memiliki edit_revision >= 1.".into());
+                return Err(ProtoError::InvalidChatPayload(
+                    "edited message must carry edit_revision >= 1",
+                ));
             }
         } else if env.edit_revision != 0 {
-            return Err("Pesan baru tidak boleh memiliki edit_revision != 0.".into());
+            return Err(ProtoError::InvalidChatPayload(
+                "new message must carry edit_revision == 0",
+            ));
         }
     }
     Ok(())
 }
 
-pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
+pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, ProtoError> {
     let frame: ControlClientFrame = decode_bounded(bytes, MAX_AUTH_FRAME_LEN)?;
     match &frame {
         ControlClientFrame::Register {
@@ -209,10 +242,14 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             check_char_bound(username, MAX_USERNAME_LEN, "username")?;
             check_char_bound(display_name, MAX_DISPLAY_NAME_LEN, "display_name")?;
             if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
-                return Err("Panjang password tidak valid (1..=128 byte).".into());
+                return Err(ProtoError::InvalidControlFrame(
+                    "password length must be 1..=128 bytes",
+                ));
             }
             if invite_code.len() > MAX_INVITE_CODE_LEN {
-                return Err("Panjang kode undangan melebihi batas.".into());
+                return Err(ProtoError::InvalidControlFrame(
+                    "invite_code exceeds maximum length",
+                ));
             }
             validate_public_keys(public_keys)?;
             validate_signed_prekey(signed_prekey)?;
@@ -225,7 +262,9 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
         } => {
             check_char_bound(username, MAX_USERNAME_LEN, "username")?;
             if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
-                return Err("Panjang password tidak valid (1..=128 byte).".into());
+                return Err(ProtoError::InvalidControlFrame(
+                    "password length must be 1..=128 bytes",
+                ));
             }
             validate_auth_proof(auth_proof)?;
         }
@@ -240,10 +279,14 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
         } => {
             validate_chat_payload(envelope)?;
             if envelope.edit_revision != 0 {
-                return Err("SendMessage wajib memiliki edit_revision == 0.".into());
+                return Err(ProtoError::InvalidChatPayload(
+                    "SendMessage must carry edit_revision == 0",
+                ));
             }
             if blob_hashes.len() > MAX_BLOBS_PER_MESSAGE {
-                return Err("Daftar blob pesan melebihi batas.".into());
+                return Err(ProtoError::InvalidControlFrame(
+                    "message blob reference count exceeds limit",
+                ));
             }
         }
         ControlClientFrame::EditMessage {
@@ -252,11 +295,15 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             ..
         } => {
             if *message_id == 0 {
-                return Err("Target message_id edit tidak valid.".into());
+                return Err(ProtoError::InvalidChatPayload(
+                    "edit target message_id must be >= 1",
+                ));
             }
             validate_chat_payload(envelope)?;
             if envelope.edit_revision == 0 {
-                return Err("EditMessage wajib memiliki edit_revision >= 1.".into());
+                return Err(ProtoError::InvalidChatPayload(
+                    "EditMessage must carry edit_revision >= 1",
+                ));
             }
         }
         ControlClientFrame::CreateGuild { name, motto } => {
@@ -279,7 +326,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
         ControlClientFrame::UpdateStatus { status_line } => {
             check_char_bound(status_line, MAX_STATUS_LINE_LEN, "status_line")?;
         }
-        ControlClientFrame::ProposeGroupEpoch(prop) => validate_v8_epoch_proposal(prop)?,
+        ControlClientFrame::ProposeGroupEpoch(prop) => validate_v9_epoch_proposal(prop)?,
         ControlClientFrame::UploadAttachmentStart {
             filename,
             mime,
@@ -289,23 +336,29 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, String> {
             check_char_bound(filename, 128, "attachment.filename")?;
             check_char_bound(mime, 64, "attachment.mime")?;
             if *total_bytes == 0 || *total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 {
-                return Err("Ukuran lampiran di luar batas 1B..=8MiB.".into());
+                return Err(ProtoError::InvalidControlFrame(
+                    "attachment size out of 1 B..=8 MiB bounds",
+                ));
             }
         }
         ControlClientFrame::UploadAttachmentChunk { data, .. }
             if data.is_empty() || data.len() > ATTACHMENT_CHUNK_SIZE + 64 =>
         {
-            return Err("Ukuran chunk lampiran tidak valid.".into());
+            return Err(ProtoError::InvalidControlFrame(
+                "attachment upload chunk size out of bounds",
+            ));
         }
         ControlClientFrame::LoadOlderMessages { limit, .. } if *limit == 0 || *limit > 200 => {
-            return Err("Batas LoadOlderMessages harus 1..=200.".into());
+            return Err(ProtoError::InvalidControlFrame(
+                "LoadOlderMessages limit must be 1..=200",
+            ));
         }
         _ => {}
     }
     Ok(frame)
 }
 
-pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
+pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, ProtoError> {
     let frame: ControlServerFrame = decode_bounded(bytes, MAX_SERVER_FRAME_LEN)?;
     match &frame {
         ControlServerFrame::AuthOk { snapshot, .. } => {
@@ -322,7 +375,7 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
                 validate_signed_prekey(spk)?;
             }
         }
-        ControlServerFrame::GroupEpochConfirmed(ep) => validate_v8_epoch_proposal(&ep.proposal)?,
+        ControlServerFrame::GroupEpochConfirmed(ep) => validate_v9_epoch_proposal(&ep.proposal)?,
         ControlServerFrame::EpochCollision {
             active_epoch: ep, ..
         } => validate_epoch_proposal(&ep.proposal)?,
@@ -348,7 +401,9 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
             if let MessageBody::E2ee(ref env) = msg.payload {
                 validate_chat_payload(env)?;
                 if env.edit_revision != 0 {
-                    return Err("MessageAdded tidak boleh membawa edit_revision != 0.".into());
+                    return Err(ProtoError::InvalidChatPayload(
+                        "MessageAdded must carry edit_revision == 0",
+                    ));
                 }
             }
         }
@@ -358,11 +413,15 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
             ..
         } => {
             if *message_id == 0 {
-                return Err("Target message_id edit tidak valid.".into());
+                return Err(ProtoError::InvalidChatPayload(
+                    "edit target message_id must be >= 1",
+                ));
             }
             validate_chat_payload(envelope)?;
             if envelope.edit_revision == 0 {
-                return Err("MessageEdited wajib memiliki edit_revision >= 1.".into());
+                return Err(ProtoError::InvalidChatPayload(
+                    "MessageEdited must carry edit_revision >= 1",
+                ));
             }
         }
         ControlServerFrame::ScopedActionError { message, .. } => {
@@ -375,31 +434,37 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, String> {
         ControlServerFrame::AttachmentDownloadStart { total_bytes, .. }
             if *total_bytes == 0 || *total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 =>
         {
-            return Err("Ukuran unduhan lampiran server melebihi batas 8 MiB.".into());
+            return Err(ProtoError::InvalidControlFrame(
+                "server attachment download size exceeds 8 MiB limit",
+            ));
         }
         ControlServerFrame::AttachmentDownloadChunk { data, .. }
             if data.is_empty() || data.len() > ATTACHMENT_DOWNLOAD_CHUNK_SIZE =>
         {
-            return Err("Ukuran chunk unduhan lampiran tidak valid.".into());
+            return Err(ProtoError::InvalidControlFrame(
+                "attachment download chunk size out of bounds",
+            ));
         }
         _ => {}
     }
     Ok(frame)
 }
 
-pub fn decode_voice_wire(bytes: &[u8]) -> Result<UdpVoiceWire, String> {
+pub fn decode_voice_wire(bytes: &[u8]) -> Result<UdpVoiceWire, ProtoError> {
     let wire: UdpVoiceWire = decode_bounded(bytes, MAX_UDP_PACKET_LEN)?;
     if let UdpVoiceWire::E2eeFrame(ref pkt) = wire
         && (pkt.ciphertext.is_empty()
             || pkt.ciphertext.len() > MAX_UDP_PACKET_LEN
             || pkt.ed25519_sig.len() != ED25519_SIG_LEN)
     {
-        return Err("Ukuran atau tanda tangan paket suara E2EE tidak valid.".into());
+        return Err(ProtoError::InvalidVoiceFrame(
+            "invalid E2EE voice packet size or signature length",
+        ));
     }
     Ok(wire)
 }
 
-pub fn decode_voice_payload(bytes: &[u8]) -> Result<VoicePayloadKind, String> {
+pub fn decode_voice_payload(bytes: &[u8]) -> Result<VoicePayloadKind, ProtoError> {
     let payload: VoicePayloadKind = decode_bounded(bytes, MAX_UDP_PACKET_LEN)?;
     if let VoicePayloadKind::AdpcmFrame {
         sample_rate,
@@ -412,7 +477,9 @@ pub fn decode_voice_payload(bytes: &[u8]) -> Result<VoicePayloadKind, String> {
             || data.is_empty()
             || data.len() > MAX_ADPCM_FRAME_BYTES)
     {
-        return Err("Header/ukuran frame audio ADPCM di luar batas aman.".into());
+        return Err(ProtoError::InvalidVoiceFrame(
+            "ADPCM audio header or payload out of safe bounds",
+        ));
     }
     Ok(payload)
 }
@@ -443,8 +510,11 @@ mod tests {
         assert!(decode_client_hello(&encoded).is_ok());
         encoded.push(0xAA);
         assert!(
-            decode_client_hello(&encoded).is_err(),
-            "trailing garbage bytes MUST be rejected"
+            matches!(
+                decode_client_hello(&encoded),
+                Err(ProtoError::TrailingBytes { count: 1 })
+            ),
+            "trailing garbage bytes must return ProtoError::TrailingBytes"
         );
     }
 

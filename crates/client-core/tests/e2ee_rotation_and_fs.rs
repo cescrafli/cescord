@@ -74,13 +74,17 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         let auth1 = app1.build_auth_request().unwrap();
         app1.begin_connect(auth1, false);
         assert!(
-            app1.password_input.is_empty(),
-            "password buffer must be zeroized right on begin_connect"
+            !app1.password_input.is_empty(),
+            "password buffer must be preserved during connect until AuthOk so failures don't clear it"
         );
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
         })
         .await;
+        assert!(
+            app1.password_input.is_empty(),
+            "password buffer must be zeroized right after AuthOk"
+        );
 
         let mut app2 = AppController::new(Arc::clone(&rt_owned), c2_root.clone());
         app2.server_addr_input = addr.clone();
@@ -93,12 +97,12 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         let auth2 = app2.build_auth_request().unwrap();
         app2.begin_connect(auth2, false);
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.me.role == Role::Warga)
+            matches!(a.session, SessionMode::Connected(ref s) if s.me.role == Role::Member)
         })
         .await;
 
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(2).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(2).is_ok())
         })
         .await;
 
@@ -118,11 +122,11 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         .await;
 
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(3).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(3).is_ok())
         })
         .await;
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(3).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(3).is_ok())
         })
         .await;
 
@@ -158,7 +162,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
             };
-            let cur = s1.keyring.active_epoch(2);
+            let cur = s1.e2ee.keyring.active_epoch(2);
             let roster = vec![
                 peer_recipient(s1, 1),
                 peer_recipient(s1, 2),
@@ -178,13 +182,13 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 proposal: forked_prop,
                 confirmed_at_ms: 1,
             };
-            apply_signed_epoch(s1, &bogus);
+            apply_signed_epoch(s1, &bogus, false);
             assert!(
-                !s1.equivocation_alerts.is_empty(),
+                !s1.moderation.equivocation_alerts.is_empty(),
                 "Client must flag server fork/equivocation when prev_epoch_hash disagrees!"
             );
             assert_eq!(
-                s1.keyring.active_epoch(2),
+                s1.e2ee.keyring.active_epoch(2),
                 cur,
                 "Forked epoch must NEVER install into keyring"
             );
@@ -206,10 +210,11 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                     proposal: skip_prop,
                     confirmed_at_ms: 2,
                 },
+                false,
             );
-            assert_eq!(s1.keyring.active_epoch(2), cur);
-            assert!(s1.pending_epochs.contains_key(&(2, cur + 2)));
-            s1.pending_epochs.remove(&(2, cur + 2));
+            assert_eq!(s1.e2ee.keyring.active_epoch(2), cur);
+            assert!(s1.e2ee.pending_epochs.contains_key(&(2, cur + 2)));
+            s1.e2ee.pending_epochs.remove(&(2, cur + 2));
         }
 
         // 2. Ensure both Ketua & Warga have converged on the same active epoch hash before competing rotation.
@@ -217,7 +222,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let SessionMode::Connected(ref s1) = app1.session else {
                 panic!()
             };
-            s1.epoch_rosters
+            s1.e2ee.epoch_rosters
                 .keys()
                 .filter(|(c, _)| *c == 2)
                 .map(|(_, e)| *e)
@@ -225,7 +230,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 .unwrap_or(0)
         };
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.epoch_hashes.contains_key(&(2, s1_cur)))
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.epoch_hashes.contains_key(&(2, s1_cur)))
         })
         .await;
 
@@ -241,12 +246,12 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let prev_hash1 = if cur == 0 {
                 [0u8; 32]
             } else {
-                *s1.epoch_hashes.get(&(2, cur)).expect("epoch hash on s1")
+                *s1.e2ee.epoch_hashes.get(&(2, cur)).expect("epoch hash on s1")
             };
             let prev_hash2 = if cur == 0 {
                 [0u8; 32]
             } else {
-                *s2.epoch_hashes.get(&(2, cur)).expect("epoch hash on s2")
+                *s2.e2ee.epoch_hashes.get(&(2, cur)).expect("epoch hash on s2")
             };
             assert_eq!(prev_hash1, prev_hash2);
             let roster1 = vec![
@@ -274,15 +279,15 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         let target_ep = prev_ep + 1;
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == target_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) == target_ep)
         })
         .await;
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == target_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) == target_ep)
         })
         .await;
         pump_until(&mut app3, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == target_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) == target_ep)
         })
         .await;
 
@@ -292,7 +297,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
             };
-            let real_ep1_hash = *s1.epoch_hashes.get(&(2, 1)).expect("ep1 hash");
+            let real_ep1_hash = *s1.e2ee.epoch_hashes.get(&(2, 1)).expect("ep1 hash");
             let roster = vec![
                 peer_recipient(s1, 1),
                 peer_recipient(s1, 2),
@@ -308,20 +313,21 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 &roster,
             )
             .unwrap();
-            let alerts_before = s1.equivocation_alerts.len();
-            s1.epoch_hashes.remove(&(2, 1));
+            let alerts_before = s1.moderation.equivocation_alerts.len();
+            s1.e2ee.epoch_hashes.remove(&(2, 1));
             apply_signed_epoch(
                 s1,
                 &SignedGroupEpoch {
                     proposal: forged_prev,
                     confirmed_at_ms: 1,
                 },
+                false,
             );
             assert!(
-                s1.equivocation_alerts.len() > alerts_before,
+                s1.moderation.equivocation_alerts.len() > alerts_before,
                 "Bidirectional forward chain check MUST reject forged historical epoch 1!"
             );
-            s1.epoch_hashes.insert((2, 1), real_ep1_hash);
+            s1.e2ee.epoch_hashes.insert((2, 1), real_ep1_hash);
         }
 
         // 3. Test E2EE encrypted attachment + channel/sender binding + full 8 MiB GUI BgOpResult upload + streaming download + ciphertext blindness
@@ -345,16 +351,16 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             (t8, t_small)
         };
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&98) && s.pending_attachment.as_ref().is_some_and(|(_, name, _)| name == "full_8mib.bin"))
+            matches!(a.session, SessionMode::Connected(ref s) if !s.transfers.pending_uploads.contains_key(&98) && s.transfers.pending_attachment.as_ref().is_some_and(|(_, name, _)| name == "full_8mib.bin"))
         })
         .await;
         {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
             };
-            let hash_8m = s1.pending_attachment.as_ref().unwrap().2.meta.hash;
+            let hash_8m = s1.transfers.pending_attachment.as_ref().unwrap().2.meta.hash;
             s1.request_attachment_download(hash_8m, false);
-            s1.pending_attachment = None;
+            s1.transfers.pending_attachment = None;
 
             // Inject unsolicited AttachmentDownloadStart for an unrequested hash -> must be ignored.
             let fake_hash = [0xDEu8; 32];
@@ -367,12 +373,12 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 .unwrap();
         }
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.file_downloads.values().any(|(n, b)| n == "full_8mib.bin" && b == &full_8m_plain))
+            matches!(a.session, SessionMode::Connected(ref s) if s.transfers.file_downloads.values().any(|(n, b)| n == "full_8mib.bin" && b == &full_8m_plain))
         })
         .await;
         if let SessionMode::Connected(ref s1) = app1.session {
             assert!(
-                !s1.inflight_downloads.contains_key(&[0xDEu8; 32]),
+                !s1.transfers.inflight_downloads.contains_key(&[0xDEu8; 32]),
                 "unsolicited AttachmentDownloadStart must never allocate inflight buffer"
             );
         }
@@ -407,11 +413,11 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                     secret_file.clone(),
                 )
                 .unwrap();
-            s1.pending_uploads.insert(tid, t);
+            s1.transfers.pending_uploads.insert(tid, t);
             tid
         };
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&ticket) && s.pending_attachment.is_some())
+            matches!(a.session, SessionMode::Connected(ref s) if !s.transfers.pending_uploads.contains_key(&ticket) && s.transfers.pending_attachment.is_some())
         })
         .await;
 
@@ -444,7 +450,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let SessionMode::Connected(ref s3) = app3.session else {
                 panic!()
             };
-            (s3.user_identity.clone(), s3.prekey_secrets.clone())
+            (s3.user_identity.clone(), s3.e2ee.prekey_secrets.clone())
         };
         let ketua_pub = {
             let SessionMode::Connected(ref s1) = app1.session else {
@@ -466,7 +472,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         pump_until(&mut app3, |a| matches!(a.session, SessionMode::Disconnected)).await;
 
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) > target_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) > target_ep)
         })
         .await;
         let post_kick_ep = {
@@ -474,13 +480,13 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 panic!()
             };
             assert!(
-                !s1.keyring.is_epoch_allowed_live(2, target_ep),
+                !s1.e2ee.keyring.is_epoch_allowed_live(2, target_ep),
                 "Pre-kick epoch MUST be disallowed for live traffic after member kick!"
             );
-            s1.keyring.active_epoch(2)
+            s1.e2ee.keyring.active_epoch(2)
         };
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == post_kick_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) == post_kick_ep)
         })
         .await;
 
@@ -575,17 +581,17 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             join_voice_channel(s1, 5);
         }
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(5) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(5) >= 1)
         })
         .await;
         let voice_ep = {
             let SessionMode::Connected(ref s1) = app1.session else {
                 panic!()
             };
-            s1.keyring.active_epoch(5)
+            s1.e2ee.keyring.active_epoch(5)
         };
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(5) >= voice_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(5) >= voice_ep)
         })
         .await;
         {
@@ -612,7 +618,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 data,
             });
             s1.conn
-                .send_voice(VoicePayloadKind::Soundboard(SoundEffect::LaserKuantum));
+                .send_voice(VoicePayloadKind::Soundboard(SoundEffect::QuantumZap));
         }
 
         let mut got_voice = false;
@@ -653,7 +659,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 panic!()
             };
             let fake_warga = HybridUserIdentity::generate().unwrap();
-            let dec = s1.peer_trust.ingest_bundle(UserPublicBundle {
+            let dec = s1.e2ee.peer_trust.ingest_bundle(UserPublicBundle {
                 user_id: 2,
                 key_version: 99,
                 keys: fake_warga.public_keys(),
@@ -663,21 +669,21 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 dec,
                 cescord_crypto::tofu::TofuDecision::KeyMismatch { .. }
             ));
-            assert!(s1.peer_trust.has_conflict(2));
-            assert!(s1.peer_trust.get_verified_keys(2).is_err());
+            assert!(s1.e2ee.peer_trust.has_conflict(2));
+            assert!(s1.e2ee.peer_trust.get_verified_keys(2).is_err());
 
             let _ = ensure_channel_epoch(s1, 2, true);
         }
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) > post_kick_ep)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) > post_kick_ep)
         })
         .await;
         {
             let SessionMode::Connected(ref s1) = app1.session else {
                 panic!()
             };
-            let newest = s1.keyring.active_epoch(2);
-            let roster = s1.epoch_rosters.get(&(2, newest)).unwrap();
+            let newest = s1.e2ee.keyring.active_epoch(2);
+            let roster = s1.e2ee.epoch_rosters.get(&(2, newest)).unwrap();
             assert!(
                 !roster.contains(&2),
                 "Conflicted Peer TOFU user MUST be excluded from group key wrapping!"
@@ -727,7 +733,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         assert!(got_mismatch_ev);
 
         let _ = PresenceStatus::Online;
-        let _ = ChannelKind::WarungTeks;
+        let _ = ChannelKind::Text;
         let _ = MessageBody::SystemNotice(String::new());
 
         rogue.shutdown_graceful().await;
@@ -795,23 +801,23 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         let warga_b = register("warga_fb_b").await;
 
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.users.len() >= 4 && [2u64,3,4].iter().all(|id| s.peer_trust.get_verified_keys(*id).is_ok()))
+            matches!(a.session, SessionMode::Connected(ref s) if s.users.len() >= 4 && [2u64,3,4].iter().all(|id| s.e2ee.peer_trust.get_verified_keys(*id).is_ok()))
         })
         .await;
 
-        // Owner promotes `hansip_fb` to Role::Hansip.
+        // Owner promotes `hansip_fb` to Role::Moderator.
         if let SessionMode::Connected(ref s) = owner.session {
             s.conn.send(ControlClientFrame::SetUserRole {
                 user_id: 2,
-                role: Role::Hansip,
+                role: Role::Moderator,
             });
         }
         pump_until(&mut hansip, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.me.role == Role::Hansip && s.users.len() >= 4 && [1u64,3,4].iter().all(|id| s.peer_trust.get_verified_keys(*id).is_ok()))
+            matches!(a.session, SessionMode::Connected(ref s) if s.me.role == Role::Moderator && s.users.len() >= 4 && [1u64,3,4].iter().all(|id| s.e2ee.peer_trust.get_verified_keys(*id).is_ok()))
         })
         .await;
         pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.users.iter().any(|u| u.id == 2 && u.role == Role::Hansip))
+            matches!(a.session, SessionMode::Connected(ref s) if s.users.iter().any(|u| u.id == 2 && u.role == Role::Moderator))
         })
         .await;
 
@@ -821,11 +827,11 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
             ensure_channel_epoch(s, 3, true);
         }
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2 && s.keyring.active_epoch(3) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 2 && s.e2ee.keyring.active_epoch(3) >= 1)
         })
         .await;
         pump_until(&mut hansip, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 2)
         })
         .await;
 
@@ -850,8 +856,8 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
                 tokio::time::sleep(Duration::from_millis(205)).await;
             }
             if let SessionMode::Connected(ref mut s) = owner.session {
-                let prev = s.keyring.active_epoch(2);
-                let prev_h = *s.epoch_hashes.get(&(2, prev)).expect("prev hash");
+                let prev = s.e2ee.keyring.active_epoch(2);
+                let prev_h = *s.e2ee.epoch_hashes.get(&(2, prev)).expect("prev hash");
                 let roster = vec![
                     peer_recipient(s, 1),
                     peer_recipient(s, 2),
@@ -871,7 +877,7 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
                 s.conn.send(ControlClientFrame::ProposeGroupEpoch(prop));
             }
             pump_until(&mut owner, |a| {
-                matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= step)
+                matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= step)
             })
             .await;
         }
@@ -888,13 +894,13 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         // Must bridge 3..=66 -> 67..=72 automatically AND decrypt Epoch 2 historical message off-thread!
         pump_until(&mut hansip_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if s.keyring.active_epoch(2) == target_72
+                if s.e2ee.keyring.active_epoch(2) == target_72
                 && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("lompat 90 epoch") && m.locked_notice.is_none())))
         })
         .await;
 
         pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) == target_72)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) == target_72)
         })
         .await;
 
@@ -904,12 +910,12 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
             let SessionMode::Connected(ref s) = owner.session else {
                 panic!()
             };
-            s.keyring.active_epoch(3)
+            s.e2ee.keyring.active_epoch(3)
         };
         if let SessionMode::Connected(ref mut s) = hansip_re.session {
-            s.epoch_rosters.retain(|(cid, _), _| *cid != 3);
-            s.epoch_hashes.retain(|(cid, _), _| *cid != 3);
-            s.epoch_prev_hashes.retain(|(cid, _), _| *cid != 3);
+            s.e2ee.epoch_rosters.retain(|(cid, _), _| *cid != 3);
+            s.e2ee.epoch_hashes.retain(|(cid, _), _| *cid != 3);
+            s.e2ee.epoch_prev_hashes.retain(|(cid, _), _| *cid != 3);
         }
 
         // Owner kicks warga_b (uid=4) and disconnects immediately before proposing replacement epochs.
@@ -921,11 +927,11 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
             });
         }
         pump_until(&mut hansip_re, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.kicked_users.contains(&4))
+            matches!(a.session, SessionMode::Connected(ref s) if s.moderation.kicked_users.contains(&4))
         })
         .await;
         pump_until(&mut warga_a, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.kicked_users.contains(&4))
+            matches!(a.session, SessionMode::Connected(ref s) if s.moderation.kicked_users.contains(&4))
         })
         .await;
         drop(owner);
@@ -934,7 +940,7 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         let started_wait = tokio::time::Instant::now();
         pump_until(&mut hansip_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if s.keyring.active_epoch(2) > target_72 && s.keyring.active_epoch(3) > ch3_pre_ep)
+                if s.e2ee.keyring.active_epoch(2) > target_72 && s.e2ee.keyring.active_epoch(3) > ch3_pre_ep)
         })
         .await;
         // Verify candidate #1 (Hansip) rotated in ~3s (< 5.8s), NOT skipped to the 6s Warga fallback!
@@ -945,7 +951,7 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         );
         pump_until(&mut warga_a, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if s.keyring.active_epoch(2) > target_72 && s.keyring.active_epoch(3) > ch3_pre_ep)
+                if s.e2ee.keyring.active_epoch(2) > target_72 && s.e2ee.keyring.active_epoch(3) > ch3_pre_ep)
         })
         .await;
 
@@ -990,11 +996,14 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
         .await;
 
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1 && s.peer_trust.get_verified_prekey(2).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.peer_trust.get_verified_prekey(2).is_ok())
         })
         .await;
+        if let SessionMode::Connected(ref mut sa) = alice.session {
+            let _ = ensure_channel_epoch(sa, 2, false);
+        }
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1 && s.peer_trust.get_verified_prekey(1).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.peer_trust.get_verified_prekey(1).is_ok())
         })
         .await;
 
@@ -1003,9 +1012,9 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             let SessionMode::Connected(ref mut sb) = bob.session else {
                 panic!()
             };
-            assert_eq!(sb.active_prekey.as_ref().unwrap().prekey_id, 1);
+            assert_eq!(sb.e2ee.active_prekey.as_ref().unwrap().prekey_id, 1);
             let st_leaked = sb.user_identity.clone();
-            let pk1_leaked = sb.prekey_secrets[0].clone();
+            let pk1_leaked = sb.e2ee.prekey_secrets[0].clone();
             rotate_my_signed_prekey_now(sb);
             (
                 st_leaked,
@@ -1017,11 +1026,11 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
         };
 
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.active_prekey.as_ref().is_some_and(|p| p.prekey_id == 2))
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.active_prekey.as_ref().is_some_and(|p| p.prekey_id == 2))
         })
         .await;
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_prekey(2).is_ok_and(|p| p.prekey_id == 2))
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_prekey(2).is_ok_and(|p| p.prekey_id == 2))
         })
         .await;
 
@@ -1052,8 +1061,8 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             let SessionMode::Connected(ref mut sa) = alice.session else {
                 panic!()
             };
-            let prev = sa.keyring.active_epoch(2);
-            let prev_h = *sa.epoch_hashes.get(&(2, prev)).unwrap();
+            let prev = sa.e2ee.keyring.active_epoch(2);
+            let prev_h = *sa.e2ee.epoch_hashes.get(&(2, prev)).unwrap();
             let recips = vec![peer_recipient(sa, 1), peer_recipient(sa, 2)];
             let (_, prop2) = create_epoch_proposal(
                 &sa.user_identity,
@@ -1066,7 +1075,7 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             )
             .unwrap();
             let verified =
-                verify_epoch_proposal_signature(&prop2, &sa.user_identity.public_keys(), false)
+                verify_epoch_proposal_signature(&prop2, &sa.user_identity.public_keys())
                     .unwrap();
             assert!(
                 unwrap_verified_epoch_proposal(
@@ -1074,7 +1083,6 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
                     2,
                     &bob_static_leaked.fingerprint(),
                     &[&bob_prekey1_leaked],
-                    Some(&bob_static_leaked),
                 )
                 .is_err(),
                 "Leaked static identity + retired Prekey #1 MUST NOT unwrap Epoch 2 wrapped to Prekey #2!"
@@ -1083,11 +1091,11 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
         }
 
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 2)
         })
         .await;
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 2)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 2)
         })
         .await;
 
@@ -1096,16 +1104,15 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             let SessionMode::Connected(ref mut sa) = alice.session else {
                 panic!()
             };
-            assert!(sa.keyring.get_key(2, 1).is_some());
+            assert!(sa.e2ee.keyring.has_epoch(2, 1));
             purge_local_epoch_cache_now(sa);
-            assert!(sa.keyring.get_key(2, 1).is_none());
-            assert!(sa.keyring.active_key(2).is_some());
+            assert!(!sa.e2ee.keyring.has_epoch(2, 1));
+            assert!(sa.e2ee.keyring.has_epoch(2, sa.e2ee.keyring.active_epoch(2)));
         }
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if !s.persisted_epoch_secrets.contains_key(&(2, 1)))
-                && a.banner_message
-                    .as_ref()
-                    .is_some_and(|(m, is_err)| !is_err && m.to_ascii_lowercase().contains("cache"))
+            a.banner_message
+                .as_ref()
+                .is_some_and(|(m, is_err)| !is_err && m.to_ascii_lowercase().contains("cache"))
         })
         .await;
         if let SessionMode::Connected(ref sa) = alice.session {
@@ -1121,36 +1128,100 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             );
         }
 
-        // 4. Test ChannelKeyring symmetric ratchet soft-rotation (3840) & hard limit (4096).
+        // 3b. Verify Strict Ephemeral FS Mode disables disk writes, persists setting, and locks history.
+        alice.banner_message = None;
+        if let SessionMode::Connected(ref mut sa) = alice.session {
+            cescord_client_core::core::set_strict_ephemeral_fs_mode(sa, true);
+            assert!(sa.e2ee.strict_ephemeral_fs);
+            assert!(!ensure_channel_epoch(sa, 2, true));
+        }
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 3)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let SessionMode::Connected(ref mut sa) = alice.session {
+            let st = sa.trust_store.as_ref().unwrap();
+            assert!(st.get_strict_ephemeral_fs(&sa.server_scope).unwrap());
+            assert!(
+                st.load_epoch_secrets(&sa.server_scope).unwrap().is_empty(),
+                "Strict Ephemeral FS Mode must never write new epoch secrets to DPAPI disk cache"
+            );
+            let dummy_env = cescord_proto::EncryptedChatPayload {
+                epoch: 1,
+                sender_seq: 0,
+                edit_revision: 0,
+                signed_at_unix_ms: 1000,
+                ciphertext: vec![1; 32],
+                ed25519_sig: vec![2; 64],
+                mldsa65_sig: vec![3; 64],
+            };
+            let hist_row = cescord_proto::EncryptedChatMessage {
+                id: 99999,
+                channel_id: 2,
+                sender_id: 1,
+                sender_name: "Alice FS".into(),
+                sender_color: [1, 2, 3],
+                timestamp_unix_ms: 1000,
+                edited_at_ms: None,
+                pinned: false,
+                payload: MessageBody::E2ee(dummy_env),
+                reactions: vec![],
+            };
+            cescord_client_core::core::history_ctrl::ingest_history_batch(
+                sa,
+                2,
+                vec![hist_row],
+                &std::collections::HashMap::new(),
+            );
+            let locked = sa.messages[&2].iter().find(|m| m.id == 99999).unwrap();
+            assert!(
+                locked
+                    .locked_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Strict Ephemeral FS Mode")),
+                "Historical rows must stay locked in Strict Ephemeral FS Mode"
+            );
+        }
+
+        // 4. Test ChannelKeyring symmetric ratchet soft-rotation (3840) & hard limit (4096) without raw root retention.
         {
             let SessionMode::Connected(ref mut sa) = alice.session else {
                 panic!()
             };
-            let ep = sa.keyring.active_epoch(2);
+            let ep = sa.e2ee.keyring.active_epoch(2);
+            let synthetic_ek = cescord_crypto::group_keys::ChannelEpochKey::from_raw(2, ep, [0x77; 32]);
             let mut local_ring = ChannelKeyring::new().unwrap();
-            local_ring.insert_epoch(sa.keyring.active_key(2).unwrap().clone());
+            let _ = local_ring.install_epoch(synthetic_ek, &[1], Some(1));
             for step in 0..SOFT_ROTATE_RATCHET_THRESHOLD {
-                let (seq, _) = local_ring.next_text_message_key(2, ep, 1).unwrap();
+                let (seq, _) = local_ring.next_text_message_key(2, ep).unwrap();
                 assert_eq!(seq, step);
             }
             assert!(local_ring.needs_proactive_text_rotation(2, ep));
             for step in SOFT_ROTATE_RATCHET_THRESHOLD..MAX_RATCHET_STEPS_PER_EPOCH {
-                let (seq, _) = local_ring.next_text_message_key(2, ep, 1).unwrap();
+                let (seq, _) = local_ring.next_text_message_key(2, ep).unwrap();
                 assert_eq!(seq, step);
             }
             assert!(local_ring.is_text_ratchet_exhausted(2, ep));
-            assert!(local_ring.next_text_message_key(2, ep, 1).is_err());
+            assert!(local_ring.next_text_message_key(2, ep).is_err());
+
+            // Cold-hydrated epoch (my_live_uid = None) lacks live sender chain -> must return Err and trigger rotation.
+            let mut cold_ring = ChannelKeyring::new().unwrap();
+            let cold_ek = cescord_crypto::group_keys::ChannelEpochKey::from_raw(2, ep, [0x88; 32]);
+            let _ = cold_ring.install_epoch(cold_ek, &[1], None);
+            assert!(!cold_ring.has_live_sender_chain(2, ep));
+            assert!(cold_ring.next_text_message_key(2, ep).is_err());
 
             // Drive actual session ratchet past soft threshold and confirm `ensure_channel_epoch` triggers auto-rotation.
             for _ in 0..SOFT_ROTATE_RATCHET_THRESHOLD {
-                if sa.keyring.next_text_message_key(2, ep, 1).is_err() {
+                if sa.e2ee.keyring.next_text_message_key(2, ep).is_err() {
                     break;
                 }
             }
             let _ = ensure_channel_epoch(sa, 2, false);
         }
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 3)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 4)
         })
         .await;
 

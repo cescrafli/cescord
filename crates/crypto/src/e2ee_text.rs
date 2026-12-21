@@ -1,4 +1,5 @@
 use crate::auth::random_bytes;
+use crate::error::CryptoError;
 use crate::group_keys::{ChannelEpochKey, ReceiverChainState, derive_text_message_key_at};
 use crate::identity::{HybridUserIdentity, verify_user_hybrid_signature};
 use blake3::Hasher;
@@ -14,7 +15,7 @@ use chacha20poly1305::{
 };
 use zeroize::Zeroizing;
 
-const DOMAIN_CHAT_SENDER_SIG: &str = "CesCord-v8-ChatSenderSig";
+const DOMAIN_CHAT_SENDER_SIG: &str = "CesCord-v9-ChatSenderSig";
 
 /// Explicit cryptographic context separating newly created messages (`edit_revision == 0`)
 /// from in-place edits (`edit_revision >= 1`), preventing cross-context replay & edit rollback.
@@ -28,7 +29,7 @@ pub enum ChatOpContext {
 }
 
 impl ChatOpContext {
-    fn op_parts(self) -> Result<(u8, MessageId, u32), String> {
+    fn op_parts(self) -> Result<(u8, MessageId, u32), CryptoError> {
         match self {
             Self::New => Ok((0u8, 0u64, 0u32)),
             Self::Edit {
@@ -36,10 +37,14 @@ impl ChatOpContext {
                 edit_revision,
             } => {
                 if message_id == 0 {
-                    return Err("Edit pesan E2EE wajib menarget message_id >= 1.".into());
+                    return Err(CryptoError::InvalidInput(
+                        "E2EE edit requires message_id >= 1".into(),
+                    ));
                 }
                 if edit_revision == 0 {
-                    return Err("Edit pesan E2EE wajib membawa edit_revision >= 1.".into());
+                    return Err(CryptoError::InvalidInput(
+                        "E2EE edit requires edit_revision >= 1".into(),
+                    ));
                 }
                 Ok((1u8, message_id, edit_revision))
             }
@@ -47,18 +52,18 @@ impl ChatOpContext {
     }
 }
 
-fn validate_plain_chat_content(content: &PlainChatContent) -> Result<(), String> {
+fn validate_plain_chat_content(content: &PlainChatContent) -> Result<(), CryptoError> {
     if content.body.chars().count() > MAX_PLAINTEXT_BODY_LEN {
-        return Err(format!(
-            "Panjang pesan teks melebihi batas {MAX_PLAINTEXT_BODY_LEN} karakter."
-        ));
+        return Err(CryptoError::InvalidInput(format!(
+            "message text exceeds {MAX_PLAINTEXT_BODY_LEN} characters"
+        )));
     }
     if let Some(ref preview) = content.reply_preview
         && preview.chars().count() > MAX_REPLY_PREVIEW_LEN
     {
-        return Err(format!(
-            "Panjang ringkasan balasan melebihi batas {MAX_REPLY_PREVIEW_LEN} karakter."
-        ));
+        return Err(CryptoError::InvalidInput(format!(
+            "reply preview exceeds {MAX_REPLY_PREVIEW_LEN} characters"
+        )));
     }
     Ok(())
 }
@@ -79,11 +84,10 @@ fn text_aad(
     channel_id: ChannelId,
     epoch: EpochId,
     sender_id: UserId,
-    sender_instance_id: u64,
     seq: u64,
-) -> [u8; 69] {
-    let mut aad = [0u8; 69];
-    aad[..8].copy_from_slice(b"CCORDT8!");
+) -> [u8; 61] {
+    let mut aad = [0u8; 61];
+    aad[..8].copy_from_slice(b"CCORDT9!");
     aad[8] = op_tag;
     aad[9..17].copy_from_slice(&target_message_id.to_le_bytes());
     aad[17..21].copy_from_slice(&edit_revision.to_le_bytes());
@@ -91,8 +95,7 @@ fn text_aad(
     aad[29..37].copy_from_slice(&channel_id.to_le_bytes());
     aad[37..45].copy_from_slice(&epoch.to_le_bytes());
     aad[45..53].copy_from_slice(&sender_id.to_le_bytes());
-    aad[53..61].copy_from_slice(&sender_instance_id.to_le_bytes());
-    aad[61..69].copy_from_slice(&seq.to_le_bytes());
+    aad[53..61].copy_from_slice(&seq.to_le_bytes());
     aad
 }
 
@@ -105,7 +108,6 @@ fn chat_sig_digest(
     channel_id: ChannelId,
     epoch: EpochId,
     sender_id: UserId,
-    sender_instance_id: u64,
     seq: u64,
     ciphertext: &[u8],
 ) -> [u8; 32] {
@@ -117,21 +119,22 @@ fn chat_sig_digest(
     h.update(&channel_id.to_le_bytes());
     h.update(&epoch.to_le_bytes());
     h.update(&sender_id.to_le_bytes());
-    h.update(&sender_instance_id.to_le_bytes());
     h.update(&seq.to_le_bytes());
     h.update(&(ciphertext.len() as u32).to_le_bytes());
     h.update(ciphertext);
     *h.finalize().as_bytes()
 }
 
-fn pad_to_bucket(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+fn pad_to_bucket(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     let min_len = raw
         .len()
         .checked_add(4)
-        .ok_or_else(|| "Panjang pesan melebihi batas.".to_string())?;
+        .ok_or_else(|| CryptoError::InvalidInput("message length overflow".into()))?;
     let padded_len = min_len.next_multiple_of(CHAT_PADDING_BLOCK_BYTES);
     if padded_len + 16 > MAX_CIPHERTEXT_MSG_LEN {
-        return Err("Panjang pesan ter-pad melebihi batas ciphertext.".into());
+        return Err(CryptoError::InvalidInput(
+            "padded message exceeds ciphertext limit".into(),
+        ));
     }
     let mut buf = Zeroizing::new(vec![0u8; padded_len]);
     buf[..4].copy_from_slice(&(raw.len() as u32).to_le_bytes());
@@ -139,19 +142,23 @@ fn pad_to_bucket(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(buf)
 }
 
-fn unpad_bucket(padded: &[u8]) -> Result<&[u8], String> {
+fn unpad_bucket(padded: &[u8]) -> Result<&[u8], CryptoError> {
     if padded.len() < 4 || !padded.len().is_multiple_of(CHAT_PADDING_BLOCK_BYTES) {
-        return Err("Format padding pesan E2EE tidak valid.".into());
+        return Err(CryptoError::InvalidInput(
+            "invalid E2EE message padding layout".into(),
+        ));
     }
     let raw_len = u32::from_le_bytes(padded[..4].try_into().unwrap()) as usize;
     if raw_len == 0 || 4 + raw_len > padded.len() {
-        return Err("Panjang payload di dalam padding E2EE korup.".into());
+        return Err(CryptoError::InvalidInput(
+            "corrupted payload length inside E2EE padding".into(),
+        ));
     }
     Ok(&padded[4..4 + raw_len])
 }
 
 /// Encrypts plaintext chat content using an already-ratcheted `msg_key` with 128-byte padding,
-/// operation/revision/timestamp-bound AEAD (`CCORDT8!`), and hybrid sender signature.
+/// 61-byte operation/revision/timestamp-bound AEAD (`CCORDT9!`), and hybrid sender signature.
 #[allow(clippy::too_many_arguments)]
 pub fn seal_chat_payload_with_key(
     channel_id: ChannelId,
@@ -159,19 +166,20 @@ pub fn seal_chat_payload_with_key(
     msg_key: &[u8; 32],
     sender_identity: &HybridUserIdentity,
     sender_id: UserId,
-    sender_instance_id: u64,
     sender_seq: u64,
     signed_at_unix_ms: u64,
     ctx: ChatOpContext,
     content: &PlainChatContent,
-) -> Result<EncryptedChatPayload, String> {
+) -> Result<EncryptedChatPayload, CryptoError> {
     if sender_seq >= MAX_RATCHET_STEPS_PER_EPOCH {
-        return Err(format!(
-            "Counter ratchet pesan ({sender_seq}) mencapai batas ({MAX_RATCHET_STEPS_PER_EPOCH})."
+        return Err(CryptoError::RatchetExhausted(
+            "message ratchet counter reached 4096 limit",
         ));
     }
     if signed_at_unix_ms == 0 {
-        return Err("signed_at_unix_ms wajib > 0.".into());
+        return Err(CryptoError::InvalidInput(
+            "signed_at_unix_ms must be > 0".into(),
+        ));
     }
     let (op_tag, target_message_id, edit_revision) = ctx.op_parts()?;
     validate_plain_chat_content(content)?;
@@ -187,7 +195,6 @@ pub fn seal_chat_payload_with_key(
         channel_id,
         epoch,
         sender_id,
-        sender_instance_id,
         sender_seq,
     );
     let ciphertext = cipher
@@ -198,7 +205,7 @@ pub fn seal_chat_payload_with_key(
                 aad: &aad,
             },
         )
-        .map_err(|_| "Enkripsi pesan E2EE ChaCha20-Poly1305 gagal.".to_string())?;
+        .map_err(|_| CryptoError::Aead("E2EE chat encryption failed"))?;
     let sig_digest = chat_sig_digest(
         op_tag,
         target_message_id,
@@ -207,14 +214,12 @@ pub fn seal_chat_payload_with_key(
         channel_id,
         epoch,
         sender_id,
-        sender_instance_id,
         sender_seq,
         &ciphertext,
     );
     let (ed25519_sig, mldsa65_sig) = sender_identity.sign_hybrid(&sig_digest);
     Ok(EncryptedChatPayload {
         epoch,
-        sender_instance_id,
         sender_seq,
         edit_revision,
         signed_at_unix_ms,
@@ -230,20 +235,18 @@ pub fn seal_chat_payload(
     epoch_key: &ChannelEpochKey,
     sender_identity: &HybridUserIdentity,
     sender_id: UserId,
-    sender_instance_id: u64,
     sender_seq: u64,
     signed_at_unix_ms: u64,
     ctx: ChatOpContext,
     content: &PlainChatContent,
-) -> Result<EncryptedChatPayload, String> {
-    let msg_key = derive_text_message_key_at(epoch_key, sender_id, sender_instance_id, sender_seq)?;
+) -> Result<EncryptedChatPayload, CryptoError> {
+    let msg_key = derive_text_message_key_at(epoch_key, sender_id, sender_seq)?;
     seal_chat_payload_with_key(
         epoch_key.channel_id,
         epoch_key.epoch,
         &msg_key,
         sender_identity,
         sender_id,
-        sender_instance_id,
         sender_seq,
         signed_at_unix_ms,
         ctx,
@@ -261,7 +264,7 @@ fn verify_and_open_with_key(
     edit_revision: u32,
     sender_id: UserId,
     payload: &EncryptedChatPayload,
-) -> Result<PlainChatContent, String> {
+) -> Result<PlainChatContent, CryptoError> {
     let cipher = ChaCha20Poly1305::new(msg_key.into());
     let nonce = text_nonce(payload.epoch, payload.sender_seq);
     let aad = text_aad(
@@ -272,7 +275,6 @@ fn verify_and_open_with_key(
         channel_id,
         epoch,
         sender_id,
-        payload.sender_instance_id,
         payload.sender_seq,
     );
     let padded = Zeroizing::new(
@@ -285,7 +287,7 @@ fn verify_and_open_with_key(
                 },
             )
             .map_err(|_| {
-                "Autentikasi/dekripsi pesan E2EE gagal (tampering/kunci salah).".to_string()
+                CryptoError::Aead("E2EE chat decryption failed (tampered or wrong key)")
             })?,
     );
     let raw = unpad_bucket(&padded)?;
@@ -295,34 +297,42 @@ fn verify_and_open_with_key(
 }
 
 fn verify_sender_sig_and_meta(
-    epoch_key: &ChannelEpochKey,
+    channel_id: ChannelId,
+    expected_epoch: EpochId,
     sender_keys: &PublicIdentityKeys,
     sender_id: UserId,
     ctx: ChatOpContext,
     payload: &EncryptedChatPayload,
-) -> Result<(u8, MessageId, u32), String> {
-    if payload.epoch != epoch_key.epoch {
-        return Err("Epoch pesan tidak cocok dengan kunci.".into());
+) -> Result<(u8, MessageId, u32), CryptoError> {
+    if payload.epoch != expected_epoch {
+        return Err(CryptoError::InvalidInput(
+            "message epoch does not match expected key epoch".into(),
+        ));
     }
     if payload.sender_seq >= MAX_RATCHET_STEPS_PER_EPOCH {
-        return Err("Counter ratchet pesan melebihi batas MAX_RATCHET_STEPS_PER_EPOCH.".into());
+        return Err(CryptoError::RatchetExhausted(
+            "message ratchet counter exceeds MAX_RATCHET_STEPS_PER_EPOCH",
+        ));
     }
     if payload.signed_at_unix_ms == 0 {
-        return Err("Timestamp bertanda tangan pesan tidak valid (0).".into());
+        return Err(CryptoError::InvalidInput(
+            "message signed_at_unix_ms cannot be zero".into(),
+        ));
     }
     let (op_tag, target_message_id, expected_rev) = ctx.op_parts()?;
     if payload.edit_revision != expected_rev {
-        return Err("Revisi edit pesan tidak cocok dengan konteks operasi.".into());
+        return Err(CryptoError::InvalidInput(
+            "message edit_revision does not match operation context".into(),
+        ));
     }
     let sig_digest = chat_sig_digest(
         op_tag,
         target_message_id,
         expected_rev,
         payload.signed_at_unix_ms,
-        epoch_key.channel_id,
+        channel_id,
         payload.epoch,
         sender_id,
-        payload.sender_instance_id,
         payload.sender_seq,
         &payload.ciphertext,
     );
@@ -336,22 +346,23 @@ fn verify_sender_sig_and_meta(
 }
 
 /// Verifies the sender's hybrid signature, derives bounded ratcheted message key (`< 4096`),
-/// decrypts operation/revision-bound AEAD (`CCORDT8!`), and unpads stored/historical messages.
+/// decrypts operation/revision-bound AEAD (`CCORDT9!`), and unpads stored/historical messages.
 pub fn open_chat_payload_stateless(
     epoch_key: &ChannelEpochKey,
     sender_keys: &PublicIdentityKeys,
     sender_id: UserId,
     ctx: ChatOpContext,
     payload: &EncryptedChatPayload,
-) -> Result<PlainChatContent, String> {
-    let (op_tag, target_message_id, edit_revision) =
-        verify_sender_sig_and_meta(epoch_key, sender_keys, sender_id, ctx, payload)?;
-    let msg_key = derive_text_message_key_at(
-        epoch_key,
+) -> Result<PlainChatContent, CryptoError> {
+    let (op_tag, target_message_id, edit_revision) = verify_sender_sig_and_meta(
+        epoch_key.channel_id,
+        epoch_key.epoch,
+        sender_keys,
         sender_id,
-        payload.sender_instance_id,
-        payload.sender_seq,
+        ctx,
+        payload,
     )?;
+    let msg_key = derive_text_message_key_at(epoch_key, sender_id, payload.sender_seq)?;
     verify_and_open_with_key(
         epoch_key.channel_id,
         payload.epoch,
@@ -365,21 +376,22 @@ pub fn open_chat_payload_stateless(
 }
 
 /// Verifies sender hybrid signature FIRST, previews ratcheted message key without advancing state,
-/// authenticates AEAD (`CCORDT8!`), and commits the forward ratchet (deleting consumed keys immediately).
+/// authenticates AEAD (`CCORDT9!`), and commits the forward ratchet without holding raw `ChannelEpochKey`.
 pub fn open_chat_payload_ratcheted_live(
-    epoch_key: &ChannelEpochKey,
+    channel_id: ChannelId,
+    epoch: EpochId,
     sender_keys: &PublicIdentityKeys,
     sender_id: UserId,
     ctx: ChatOpContext,
     payload: &EncryptedChatPayload,
     chain: &mut ReceiverChainState,
-) -> Result<PlainChatContent, String> {
+) -> Result<PlainChatContent, CryptoError> {
     let (op_tag, target_message_id, edit_revision) =
-        verify_sender_sig_and_meta(epoch_key, sender_keys, sender_id, ctx, payload)?;
+        verify_sender_sig_and_meta(channel_id, epoch, sender_keys, sender_id, ctx, payload)?;
     let (msg_key, progress) = chain.preview_key(payload.sender_seq)?;
     let plain = verify_and_open_with_key(
-        epoch_key.channel_id,
-        payload.epoch,
+        channel_id,
+        epoch,
         &msg_key,
         op_tag,
         target_message_id,
@@ -406,7 +418,7 @@ pub fn encrypt_attachment_bytes(
     plaintext: &[u8],
     channel_id: ChannelId,
     sender_id: UserId,
-) -> Result<SealedAttachment, String> {
+) -> Result<SealedAttachment, CryptoError> {
     let key = Zeroizing::new(random_bytes::<32>()?);
     let nonce = Zeroizing::new(random_bytes::<12>()?);
     let aad = attachment_aad(channel_id, sender_id);
@@ -418,7 +430,7 @@ pub fn encrypt_attachment_bytes(
                 aad: &aad,
             },
         )
-        .map_err(|_| "Enkripsi lampiran E2EE gagal.".to_string())?;
+        .map_err(|_| CryptoError::Aead("E2EE attachment encryption failed"))?;
     Ok((ct, *key, *nonce))
 }
 
@@ -429,7 +441,7 @@ pub fn decrypt_attachment_bytes(
     file_nonce: &[u8; 12],
     channel_id: ChannelId,
     sender_id: UserId,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CryptoError> {
     let aad = attachment_aad(channel_id, sender_id);
     ChaCha20Poly1305::new(file_key.into())
         .decrypt(
@@ -439,5 +451,7 @@ pub fn decrypt_attachment_bytes(
                 aad: &aad,
             },
         )
-        .map_err(|_| "Dekripsi lampiran E2EE gagal (tampering/cross-channel swap).".to_string())
+        .map_err(|_| {
+            CryptoError::Aead("E2EE attachment decryption failed (tampered or cross-channel swap)")
+        })
 }

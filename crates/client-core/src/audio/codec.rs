@@ -248,12 +248,15 @@ pub struct StreamingResampler {
     pos: f64,
     down_hist: [f32; 31],
     hermite_prev: [f32; 3],
+    hermite_lookahead: [f32; 2],
+    lookahead_len: usize,
     post_hist: [f32; 15],
     cached_src: u32,
     cached_dst: u32,
     taps_down: [f32; 31],
     taps_post: [f32; 15],
     filtered_scratch: Vec<f32>,
+    combined_scratch: Vec<f32>,
     hermite_scratch: Vec<f32>,
 }
 
@@ -263,12 +266,15 @@ impl Default for StreamingResampler {
             pos: 0.0,
             down_hist: [0.0; 31],
             hermite_prev: [0.0; 3],
+            hermite_lookahead: [0.0; 2],
+            lookahead_len: 0,
             post_hist: [0.0; 15],
             cached_src: 0,
             cached_dst: 0,
             taps_down: [0.0; 31],
             taps_post: [0.0; 15],
             filtered_scratch: Vec::new(),
+            combined_scratch: Vec::new(),
             hermite_scratch: Vec::new(),
         }
     }
@@ -279,8 +285,11 @@ impl StreamingResampler {
         self.pos = 0.0;
         self.down_hist = [0.0; 31];
         self.hermite_prev = [0.0; 3];
+        self.hermite_lookahead = [0.0; 2];
+        self.lookahead_len = 0;
         self.post_hist = [0.0; 15];
         self.filtered_scratch.clear();
+        self.combined_scratch.clear();
         self.hermite_scratch.clear();
     }
 
@@ -309,17 +318,29 @@ impl StreamingResampler {
 
     fn run_cubic_hermite_into(&mut self, src: &[f32], ratio: f64, dst: &mut Vec<f32>) {
         dst.clear();
-        let len_i = src.len() as isize;
-        let len_f = src.len() as f64;
+        // Prepend the 2-sample carry-over lookahead so `idx + 1` and `idx + 2` never clamp at chunk edges.
+        let mut combined = std::mem::take(&mut self.combined_scratch);
+        combined.clear();
+        combined.extend_from_slice(&self.hermite_lookahead[..self.lookahead_len]);
+        combined.extend_from_slice(src);
+        let total = combined.len();
+        if total <= 2 {
+            self.lookahead_len = total;
+            self.hermite_lookahead[..total].copy_from_slice(&combined[..total]);
+            self.combined_scratch = combined;
+            return;
+        }
+        let consumable = total - 2;
+        let consumable_f = consumable as f64;
         let sample_at = |idx: isize| -> f32 {
             if idx < 0 {
                 let p = (3 + idx).clamp(0, 2) as usize;
                 self.hermite_prev[p]
             } else {
-                src[(idx as usize).min(src.len() - 1)]
+                combined[idx as usize]
             }
         };
-        while self.pos < len_f {
+        while self.pos < consumable_f {
             let idx = self.pos.floor() as isize;
             let frac = (self.pos - idx as f64) as f32;
             let y0 = sample_at(idx - 1);
@@ -329,16 +350,21 @@ impl StreamingResampler {
             dst.push(Self::cubic_hermite(y0, y1, y2, y3, frac));
             self.pos += ratio;
         }
-        self.pos = (self.pos - len_f).max(0.0);
-        if len_i >= 3 {
-            self.hermite_prev.copy_from_slice(&src[src.len() - 3..]);
+        self.pos = (self.pos - consumable_f).max(0.0);
+        if consumable >= 3 {
+            self.hermite_prev
+                .copy_from_slice(&combined[consumable - 3..consumable]);
         } else {
-            for &s in src {
+            for &s in &combined[..consumable] {
                 self.hermite_prev[0] = self.hermite_prev[1];
                 self.hermite_prev[1] = self.hermite_prev[2];
                 self.hermite_prev[2] = s;
             }
         }
+        self.hermite_lookahead[0] = combined[consumable];
+        self.hermite_lookahead[1] = combined[consumable + 1];
+        self.lookahead_len = 2;
+        self.combined_scratch = combined;
     }
 
     pub fn process_into(
@@ -367,6 +393,7 @@ impl StreamingResampler {
         let near_unity_skew = (clamped_skew - 1.0).abs() < 1e-6;
         if src_rate == dst_rate && near_unity_skew {
             out.extend_from_slice(input);
+            self.lookahead_len = 0;
             if input.len() >= 3 {
                 self.hermite_prev.copy_from_slice(&input[input.len() - 3..]);
             }

@@ -1,3 +1,4 @@
+use crate::error::CryptoError;
 use crate::identity::{format_fingerprint_short, user_bundle_fingerprint, verify_signed_prekey};
 use cescord_proto::{PublicIdentityKeys, SignedPrekeyBundle, UserId, UserPublicBundle};
 use std::collections::HashMap;
@@ -111,28 +112,33 @@ impl PeerTrustDirectory {
         Some(conflict.received_fp)
     }
 
-    pub fn get_verified_keys(&self, user_id: UserId) -> Result<&PublicIdentityKeys, String> {
+    pub fn get_verified_keys(&self, user_id: UserId) -> Result<&PublicIdentityKeys, CryptoError> {
         if let Some(c) = self.conflicts.get(&user_id) {
-            return Err(format!(
-                "PERINGATAN TOFU PEER (UID {}): Kunci berubah {} -> {}, enkripsi ditolak!",
+            return Err(CryptoError::PeerTofuConflict {
                 user_id,
-                format_fingerprint_short(&c.expected_fp),
-                format_fingerprint_short(&c.received_fp)
-            ));
+                expected: format_fingerprint_short(&c.expected_fp),
+                received: format_fingerprint_short(&c.received_fp),
+            });
         }
         self.verified_bundles
             .get(&user_id)
             .map(|b| &b.keys)
-            .ok_or_else(|| format!("Bundle kunci publik user #{user_id} belum tersedia."))
+            .ok_or_else(|| {
+                CryptoError::MissingState(format!("public key bundle for user #{user_id}"))
+            })
     }
 
-    pub fn get_verified_prekey(&self, user_id: UserId) -> Result<&SignedPrekeyBundle, String> {
-        if self.has_conflict(user_id) {
-            return Err(format!("Konflik TOFU peer #{user_id}."));
+    pub fn get_verified_prekey(&self, user_id: UserId) -> Result<&SignedPrekeyBundle, CryptoError> {
+        if let Some(c) = self.conflicts.get(&user_id) {
+            return Err(CryptoError::PeerTofuConflict {
+                user_id,
+                expected: format_fingerprint_short(&c.expected_fp),
+                received: format_fingerprint_short(&c.received_fp),
+            });
         }
-        self.verified_prekeys
-            .get(&user_id)
-            .ok_or_else(|| format!("SignedPrekey aktif untuk user #{user_id} belum tersedia."))
+        self.verified_prekeys.get(&user_id).ok_or_else(|| {
+            CryptoError::MissingState(format!("active signed prekey for user #{user_id}"))
+        })
     }
 
     pub fn get_verified_fp(&self, user_id: UserId) -> Option<[u8; 32]> {

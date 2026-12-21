@@ -1,6 +1,6 @@
 //! Explicit protocol sizing and rate/capacity bounds to defeat memory-exhaustion inputs.
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Hard cap on per-sender symmetric ratchet steps within a single epoch (prevents O(u64::MAX) DoS).
 pub const MAX_RATCHET_STEPS_PER_EPOCH: u64 = 4096;

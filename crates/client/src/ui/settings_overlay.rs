@@ -8,7 +8,7 @@ use crate::ui::theme::{
 use cescord_client_core::core::state::{ActiveSession, SettingsTab};
 use cescord_client_core::core::{
     apply_voice_devices, ensure_channel_epoch, purge_local_epoch_cache_now,
-    rotate_my_signed_prekey_now, set_mic_test_enabled,
+    rotate_my_signed_prekey_now, set_mic_test_enabled, set_strict_ephemeral_fs_mode,
 };
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
 use cescord_proto::{ControlClientFrame, Role};
@@ -21,6 +21,7 @@ pub(crate) fn render_settings_overlay(
     ui: &mut egui::Ui,
     ram_mb: f64,
     fps: f32,
+    hosted_info: Option<&(String, u16, bool)>,
 ) -> bool {
     let Some(mut active_tab) = sess.ui.settings_tab else {
         return false;
@@ -120,17 +121,26 @@ pub(crate) fn render_settings_overlay(
             ui.add_space(14.0);
 
             ScrollArea::vertical().show(ui, |ui| match active_tab {
-                SettingsTab::Account => render_account_tab(sess, ui),
+                SettingsTab::Account => render_account_tab(sess, ui, hosted_info),
                 SettingsTab::VoiceAudio => render_audio_tab(sess, ui),
-                SettingsTab::QuantumSecurity => render_quantum_tab(sess, ui, ram_mb, fps),
+                SettingsTab::QuantumSecurity => {
+                    render_quantum_tab(sess, ui, ram_mb, fps, hosted_info)
+                }
             });
         });
 
+    if want_close {
+        sess.ui.clear_backup_export_pw();
+    }
     sess.ui.settings_tab = if want_close { None } else { Some(active_tab) };
     want_logout
 }
 
-fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
+fn render_account_tab(
+    sess: &mut ActiveSession,
+    ui: &mut egui::Ui,
+    hosted_info: Option<&(String, u16, bool)>,
+) {
     Frame::NONE
         .fill(BG_DOCK)
         .corner_radius(10.0)
@@ -169,6 +179,16 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         .size(12.0)
                         .color(TEXT_MUTED),
                     );
+                    if let Some((tcp_bind, udp_port, allow_lan)) = hosted_info {
+                        let scope_label = if *allow_lan { "LAN" } else { "Localhost" };
+                        ui.label(
+                            RichText::new(format!(
+                                "Local Host ({scope_label}): TCP {tcp_bind} | UDP {udp_port}"
+                            ))
+                            .size(11.5)
+                            .color(ACCENT_QUANTUM),
+                        );
+                    }
                 });
             });
             ui.add_space(14.0);
@@ -192,7 +212,83 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                 }
             });
 
-            if sess.me.role == Role::KetuaTongkrongan {
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("ENCRYPTED IDENTITY BACKUP (.CESCORD-ID)")
+                    .size(11.0)
+                    .strong()
+                    .color(ACCENT_QUANTUM),
+            );
+            ui.label(
+                RichText::new(
+                    "Export your identity and active signed prekey encrypted with Argon2id to move this account to another PC.",
+                )
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut sess.ui.backup_export_pw)
+                        .password(true)
+                        .hint_text("Account password")
+                        .desired_width(220.0),
+                );
+                let can_export = !sess.ui.backup_export_pw.is_empty() && sess.trust_store.is_some();
+                if ui
+                    .add_enabled(
+                        can_export,
+                        Button::new("Export Encrypted Identity Backup (.cescord-id)")
+                            .fill(ACCENT_BLURPLE),
+                    )
+                    .clicked()
+                    && let Some(ref st) = sess.trust_store
+                {
+                    let pw = std::mem::take(&mut sess.ui.backup_export_pw);
+                    let res = st.export_identity_backup_from_store(
+                        &sess.server_addr,
+                        Some(&sess.conn.server_fingerprint),
+                        &sess.me.username,
+                        &pw,
+                    );
+                    drop(pw);
+                    match res {
+                        Ok(blob) => {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("CesCord Identity Backup", &["cescord-id"])
+                                .set_file_name(format!("{}.cescord-id", sess.me.username))
+                                .save_file()
+                            {
+                                match std::fs::write(&path, blob.as_slice()) {
+                                    Ok(()) => {
+                                        sess.pending_banner_notice = Some(format!(
+                                            "Encrypted identity backup saved to {}",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let _ = sess.bg_tx.send(
+                                            cescord_client_core::core::BgOpResult::Error(format!(
+                                                "Failed to save backup file: {e}"
+                                            )),
+                                        );
+                                        sess.notify_wakeup();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = sess
+                                .bg_tx
+                                .send(cescord_client_core::core::BgOpResult::Error(e));
+                            sess.notify_wakeup();
+                        }
+                    }
+                }
+            });
+
+            if sess.me.role == Role::Owner {
                 ui.add_space(14.0);
                 ui.separator();
                 ui.add_space(10.0);
@@ -203,7 +299,7 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         .color(ACCENT_QUANTUM),
                 );
                 ui.horizontal(|ui| {
-                    if let Some(ref code) = sess.invite_code {
+                    if let Some(ref code) = sess.moderation.invite_code {
                         ui.label(RichText::new(code).monospace().strong().color(TEXT_PRIMARY));
                         if ui.small_button("Copy").clicked() {
                             ui.ctx().copy_text(code.clone());
@@ -226,15 +322,15 @@ fn render_account_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                         .strong()
                         .color(TEXT_MUTED),
                 );
-                if sess.banned_users.is_empty() {
+                if sess.moderation.banned_users.is_empty() {
                     ui.label(
-                        RichText::new("Belum ada akun yang diblokir.")
+                        RichText::new("No banned accounts.")
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );
                 } else {
                     let mut unban_uid = None;
-                    for b in &sess.banned_users {
+                    for b in &sess.moderation.banned_users {
                         ui.horizontal(|ui| {
                             ui.label(format!(
                                 "@{} ({}) - {}",
@@ -436,11 +532,17 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
         });
 }
 
-fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, fps: f32) {
+fn render_quantum_tab(
+    sess: &mut ActiveSession,
+    ui: &mut egui::Ui,
+    ram_mb: f64,
+    fps: f32,
+    hosted_info: Option<&(String, u16, bool)>,
+) {
     let short_fp = format_fingerprint_short(&sess.conn.server_fingerprint);
     let hex_fp = format_fingerprint_hex(&sess.conn.server_fingerprint);
     let my_fp = format_fingerprint_short(&sess.user_identity.fingerprint());
-    let group_epoch = sess.keyring.active_epoch(sess.selected_channel);
+    let group_epoch = sess.e2ee.keyring.active_epoch(sess.selected_channel);
 
     Frame::NONE
         .fill(BG_DOCK)
@@ -459,30 +561,47 @@ fn render_quantum_tab(sess: &mut ActiveSession, ui: &mut egui::Ui, ram_mb: f64, 
                 "Key Exchange (KEM)   : X25519 + NIST FIPS 203 ML-KEM-768 via Rotating SignedPrekey",
             );
             ui.label(
-                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth, Epoch & EditRev Bind v8)",
+                "Signatures & Auth     : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth, Epoch & EditRev Bind v9)",
             );
             ui.label(
-                "E2EE Text & Voice     : Bounded BLAKE3 Ratchet + 128B Padding (ChaCha20-Poly1305)",
+                "E2EE Text & Voice     : True RAM FS Ratchet + 128B Padding (ChaCha20-Poly1305)",
             );
             ui.label(
-                "Dual-Level TOFU       : Server & Peer Bundles + DPAPI Prekey Ring & Cache Vault",
+                "Dual-Level TOFU       : Server & Peer Bundles + DPAPI Prekey Ring & Dual-Mode FS",
             );
+            if let Some((tcp_bind, udp_port, allow_lan)) = hosted_info {
+                let scope_label = if *allow_lan { "LAN" } else { "Localhost" };
+                ui.label(format!(
+                    "Hosted Server ({scope_label}) : TCP {tcp_bind} | UDP {udp_port}"
+                ));
+            }
             ui.add_space(10.0);
             ui.label(RichText::new(format!("My User TOFU FP      : {my_fp}")).strong());
             ui.label(RichText::new(format!("Server TOFU FP       : {short_fp}")).strong());
             ui.label(RichText::new(hex_fp).monospace().size(11.0).color(TEXT_MUTED));
             ui.add_space(10.0);
             let active_pk_id = sess
+                .e2ee
                 .active_prekey
                 .as_ref()
                 .map(|p| format!("#{}", p.prekey_id))
                 .unwrap_or_else(|| "-".into());
             ui.label(format!(
-                "Signed Prekey Status    : {active_pk_id} ({} grace key aktif)",
-                sess.prekey_grace_count
+                "Signed Prekey Status    : {active_pk_id} ({} grace key active)",
+                sess.e2ee.prekey_grace_count
             ));
             ui.label(format!("Transport Ratchet Epoch : #{}", sess.rekey_epoch));
             ui.label(format!("Channel Group Epoch     : #{group_epoch}"));
+            let mut strict_fs = sess.e2ee.strict_ephemeral_fs;
+            if ui
+                .checkbox(
+                    &mut strict_fs,
+                    "Strict Ephemeral FS Mode (No Disk Epoch Cache)",
+                )
+                .changed()
+            {
+                set_strict_ephemeral_fs_mode(sess, strict_fs);
+            }
             ui.horizontal(|ui| {
                 if ui
                     .add(Button::new("Rotate Transport Keys").fill(ACCENT_BLURPLE))

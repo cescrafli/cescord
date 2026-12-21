@@ -1,4 +1,5 @@
-use crate::group_keys::{ChannelEpochKey, ReplayWindow};
+use crate::error::CryptoError;
+use crate::group_keys::{ReplayWindow, VoiceEpochKey};
 use crate::identity::{HybridUserIdentity, verify_user_ed25519_signature};
 use blake3::Hasher;
 use cescord_proto::codec::{decode_voice_payload, encode_bounded};
@@ -57,11 +58,17 @@ impl UdpVoiceSender {
     }
 
     /// Encodes `session_id (8B) || counter (8B) || AEAD(payload)` authenticated with `dir_tag`.
-    pub fn seal_packet(&mut self, session_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn seal_packet(
+        &mut self,
+        session_id: u64,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
         let next_seq = self
             .send_counter
             .checked_add(1)
-            .ok_or_else(|| "Counter UDP transport mencapai batas u64.".to_string())?;
+            .ok_or(CryptoError::RatchetExhausted(
+                "UDP transport counter exhausted",
+            ))?;
         let seq = self.send_counter;
 
         let aad = udp_aad(&self.dir_tag, session_id, seq);
@@ -76,10 +83,12 @@ impl UdpVoiceSender {
                     aad: &aad,
                 },
             )
-            .map_err(|_| "Enkripsi UDP transport gagal.".to_string())?;
+            .map_err(|_| CryptoError::Aead("UDP transport encryption failed"))?;
 
         if UDP_HEADER_LEN + ct.len() > MAX_UDP_PACKET_LEN {
-            return Err("Paket suara UDP melebihi batas MTU 1200 byte.".into());
+            return Err(CryptoError::InvalidInput(
+                "UDP voice packet exceeds 1200-byte MTU".into(),
+            ));
         }
 
         self.send_counter = next_seq;
@@ -110,18 +119,22 @@ impl UdpVoiceReceiver {
         &mut self,
         expected_session_id: u64,
         packet: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, CryptoError> {
         if packet.len() < 32 || packet.len() > MAX_UDP_PACKET_LEN {
-            return Err("Ukuran paket UDP di luar batas valid.".into());
+            return Err(CryptoError::InvalidInput(
+                "UDP packet size out of valid bounds".into(),
+            ));
         }
         let session_id = u64::from_le_bytes(packet[..8].try_into().unwrap());
         if session_id != expected_session_id {
-            return Err("Session ID paket UDP tidak cocok.".into());
+            return Err(CryptoError::InvalidInput(
+                "UDP packet session ID mismatch".into(),
+            ));
         }
         let seq = u64::from_le_bytes(packet[8..16].try_into().unwrap());
 
         if !self.replay.check_candidate(seq) {
-            return Err("Paket UDP duplikat atau kedaluwarsa ditolak (anti-replay).".into());
+            return Err(CryptoError::Replay("duplicate or stale UDP packet"));
         }
 
         let aad = udp_aad(&self.dir_tag, session_id, seq);
@@ -136,7 +149,11 @@ impl UdpVoiceReceiver {
                     aad: &aad,
                 },
             )
-            .map_err(|_| "Autentikasi paket AEAD UDP gagal (wrong dir/tampered).".to_string())?;
+            .map_err(|_| {
+                CryptoError::Aead(
+                    "UDP transport authentication failed (wrong direction or tampered)",
+                )
+            })?;
 
         self.replay.commit(seq);
         Ok(plaintext)
@@ -186,23 +203,23 @@ fn voice_sig_digest(
     *h.finalize().as_bytes()
 }
 
-/// Encrypts a voice frame end-to-end and signs it with the sender's Ed25519 key (anti-impersonation).
+/// Encrypts a voice frame end-to-end using an isolated `VoiceEpochKey` and signs with Ed25519.
 pub fn seal_voice_e2ee(
-    epoch_key: &ChannelEpochKey,
+    voice_key: &VoiceEpochKey,
     sender_identity: &HybridUserIdentity,
     sender_id: UserId,
     sender_instance_id: u64,
     seq: u64,
     kind: &VoicePayloadKind,
-) -> Result<VoiceE2eePacket, String> {
+) -> Result<VoiceE2eePacket, CryptoError> {
     let sender_key =
-        epoch_key.derive_sender_key(DOMAIN_GROUP_VOICE_KEY, sender_id, sender_instance_id);
+        voice_key.derive_sender_key(DOMAIN_GROUP_VOICE_KEY, sender_id, sender_instance_id);
     let cipher = ChaCha20Poly1305::new((&*sender_key).into());
     let plain = Zeroizing::new(encode_bounded(kind, MAX_UDP_PACKET_LEN - 160)?);
-    let nonce = voice_nonce(epoch_key.epoch, seq);
+    let nonce = voice_nonce(voice_key.epoch, seq);
     let aad = voice_aad(
-        epoch_key.channel_id,
-        epoch_key.epoch,
+        voice_key.channel_id,
+        voice_key.epoch,
         sender_id,
         sender_instance_id,
         seq,
@@ -215,10 +232,10 @@ pub fn seal_voice_e2ee(
                 aad: &aad,
             },
         )
-        .map_err(|_| "Enkripsi audio E2EE gagal.".to_string())?;
+        .map_err(|_| CryptoError::Aead("E2EE voice encryption failed"))?;
     let sig_digest = voice_sig_digest(
-        epoch_key.channel_id,
-        epoch_key.epoch,
+        voice_key.channel_id,
+        voice_key.epoch,
         sender_id,
         sender_instance_id,
         seq,
@@ -226,9 +243,9 @@ pub fn seal_voice_e2ee(
     );
     let ed25519_sig = sender_identity.sign_ed25519(&sig_digest);
     Ok(VoiceE2eePacket {
-        channel_id: epoch_key.channel_id,
+        channel_id: voice_key.channel_id,
         sender_id,
-        epoch: epoch_key.epoch,
+        epoch: voice_key.epoch,
         sender_instance_id,
         seq,
         ciphertext,
@@ -239,12 +256,14 @@ pub fn seal_voice_e2ee(
 /// Verifies sender Ed25519 signature, decrypts AEAD (`CCORDV6!`), and validates voice payload bounds
 /// without advancing `replay_guard` on failure.
 pub fn open_voice_e2ee_stateless(
-    epoch_key: &ChannelEpochKey,
+    voice_key: &VoiceEpochKey,
     sender_ed25519_vk: &[u8; 32],
     packet: &VoiceE2eePacket,
-) -> Result<VoicePayloadKind, String> {
-    if packet.channel_id != epoch_key.channel_id || packet.epoch != epoch_key.epoch {
-        return Err("Channel atau epoch paket suara E2EE tidak cocok.".into());
+) -> Result<VoicePayloadKind, CryptoError> {
+    if packet.channel_id != voice_key.channel_id || packet.epoch != voice_key.epoch {
+        return Err(CryptoError::InvalidInput(
+            "voice packet channel or epoch mismatch".into(),
+        ));
     }
     let sig_digest = voice_sig_digest(
         packet.channel_id,
@@ -256,7 +275,7 @@ pub fn open_voice_e2ee_stateless(
     );
     verify_user_ed25519_signature(sender_ed25519_vk, &sig_digest, &packet.ed25519_sig)?;
 
-    let sender_key = epoch_key.derive_sender_key(
+    let sender_key = voice_key.derive_sender_key(
         DOMAIN_GROUP_VOICE_KEY,
         packet.sender_id,
         packet.sender_instance_id,
@@ -279,22 +298,24 @@ pub fn open_voice_e2ee_stateless(
                     aad: &aad,
                 },
             )
-            .map_err(|_| "Dekripsi paket suara E2EE gagal (tampering/kunci salah).".to_string())?,
+            .map_err(|_| {
+                CryptoError::Aead("E2EE voice decryption failed (tampered or wrong key)")
+            })?,
     );
-    decode_voice_payload(&plain)
+    Ok(decode_voice_payload(&plain)?)
 }
 
 /// Decrypts an incoming E2EE audio frame and advances `replay_guard` ONLY after signature, AEAD, & payload bounds pass.
 pub fn open_voice_e2ee(
-    epoch_key: &ChannelEpochKey,
+    voice_key: &VoiceEpochKey,
     sender_ed25519_vk: &[u8; 32],
     packet: &VoiceE2eePacket,
     replay_guard: &mut ReplayWindow,
-) -> Result<VoicePayloadKind, String> {
+) -> Result<VoicePayloadKind, CryptoError> {
     if !replay_guard.check_candidate(packet.seq) {
-        return Err("Paket suara E2EE duplikat/kedaluwarsa ditolak.".into());
+        return Err(CryptoError::Replay("duplicate or stale E2EE voice packet"));
     }
-    let payload = open_voice_e2ee_stateless(epoch_key, sender_ed25519_vk, packet)?;
+    let payload = open_voice_e2ee_stateless(voice_key, sender_ed25519_vk, packet)?;
     replay_guard.commit(packet.seq);
     Ok(payload)
 }

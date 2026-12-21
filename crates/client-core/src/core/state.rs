@@ -21,7 +21,12 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use zeroize::Zeroizing;
+use zeroize::Zeroize;
+
+pub const MAX_ATTACHMENT_KEY_CACHE: usize = 512;
+pub const MAX_HISTORY_LEDGER_KEYS: usize = 128;
+pub const MAX_EDIT_REVISION_ENTRIES: usize = 4096;
+pub const MAX_EQUIVOCATION_ALERTS: usize = 64;
 
 #[derive(PartialEq, Eq)]
 pub enum AuthTab {
@@ -72,15 +77,22 @@ pub struct DecryptedChatMessage {
 
 pub struct DecryptedHistoryItem {
     pub msg: DecryptedChatMessage,
-    /// `(epoch, sender_instance_id, sender_seq)` proof checked against `history_seq_ledger` for unedited `New` rows.
-    pub new_seq_proof: Option<(EpochId, u64, u64)>,
-    /// `(edit_revision, signed_at_unix_ms)` persisted to `MESSAGE_EDIT_LEDGER_TABLE` to prevent edit rollback.
+    /// `(epoch, sender_seq)` proof checked against `history_seq_ledger` for unedited `New` rows.
+    pub new_seq_proof: Option<(EpochId, u64)>,
+    /// `(edit_revision, signed_at_unix_ms)` persisted to `MESSAGE_EDIT_LEDGER_TABLE`.
     pub edit_proof: Option<(u32, u64)>,
+}
+
+pub struct ComposerBackup {
+    pub raw_draft: String,
+    pub reply_to: Option<MessageId>,
+    pub attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
 }
 
 pub enum QueuedE2eeWrite {
     New {
         content: PlainChatContent,
+        backup: Option<Box<ComposerBackup>>,
     },
     Edit {
         message_id: MessageId,
@@ -160,6 +172,206 @@ pub struct PendingKickRotation {
     pub hard_deadline: Instant,
 }
 
+/// Zeroizes key material when evicted from `TransferState::attachment_keys`.
+#[derive(Clone)]
+pub struct CachedAttachmentKey {
+    pub inner: EncryptedAttachmentRef,
+}
+
+impl Drop for CachedAttachmentKey {
+    fn drop(&mut self) {
+        self.inner.file_key.zeroize();
+        self.inner.file_nonce.zeroize();
+    }
+}
+
+pub struct E2eeSessionState {
+    pub keyring: ChannelKeyring,
+    pub peer_trust: PeerTrustDirectory,
+    pub verified_safety_peers: HashSet<UserId>,
+    pub prekey_secrets: Vec<HybridSignedPrekeySecret>,
+    pub active_prekey: Option<SignedPrekeyBundle>,
+    pub prekey_grace_count: usize,
+    pub prekey_publish_confirmed: bool,
+    pub last_prekey_publish_attempt: Option<Instant>,
+    pub strict_ephemeral_fs: bool,
+    pub epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
+    pub epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
+    pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
+    pub known_server_epochs: HashMap<ChannelId, EpochId>,
+    pub proposed_epoch_keys: HashMap<(ChannelId, EpochId, [u8; 32]), ChannelEpochKey>,
+    pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
+    pub epoch_bridge_step: HashMap<ChannelId, u64>,
+    pub stalled_epoch_bridges: HashMap<ChannelId, (EpochId, u8)>,
+    pub last_epoch_sync_req: HashMap<ChannelId, (EpochId, Instant)>,
+    pub queued_epoch_syncs: VecDeque<(ChannelId, EpochId)>,
+    pub last_paced_sync_at: Instant,
+    pub pending_kick_rotations: HashMap<ChannelId, PendingKickRotation>,
+    pub queued_kick_rotations: VecDeque<(ChannelId, UserId)>,
+    pub last_paced_rotation_at: Instant,
+    pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
+    pub pending_epoch_rechecks: HashMap<ChannelId, bool>,
+    pub persist_gen: u64,
+    pub persist_done_tx: tokio::sync::watch::Sender<u64>,
+    pub persist_done_rx: tokio::sync::watch::Receiver<u64>,
+}
+
+pub struct HistorySyncState {
+    pub loaded_history_channels: HashSet<ChannelId>,
+    pub history_exhausted_channels: HashSet<ChannelId>,
+    pub history_load_inflight: HashMap<ChannelId, Instant>,
+    pub history_seq_ledger: HashMap<(ChannelId, EpochId, UserId), BTreeMap<MessageId, u64>>,
+    pub history_seq_order: VecDeque<(ChannelId, EpochId, UserId)>,
+    pub edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
+    pub edit_revision_order: VecDeque<(ChannelId, MessageId)>,
+    pub pending_outgoing: HashMap<ChannelId, Vec<QueuedE2eeWrite>>,
+    pub pending_decrypt_raw: Vec<EncryptedChatMessage>,
+    pub pending_history_raw: HashMap<ChannelId, Vec<EncryptedChatMessage>>,
+    pub pending_edit_retries: Vec<PendingEditRetry>,
+}
+
+impl HistorySyncState {
+    pub fn record_edit_revision(&mut self, cid: ChannelId, mid: MessageId, rev: u32, ts: u64) {
+        let key = (cid, mid);
+        if !self.edit_revisions.contains_key(&key) {
+            while self.edit_revision_order.len() >= MAX_EDIT_REVISION_ENTRIES {
+                if let Some(oldest) = self.edit_revision_order.pop_front() {
+                    self.edit_revisions.remove(&oldest);
+                }
+            }
+            self.edit_revision_order.push_back(key);
+        }
+        self.edit_revisions.insert(key, (rev, ts));
+    }
+
+    pub fn verify_and_record_seq(
+        &mut self,
+        cid: ChannelId,
+        ep: EpochId,
+        uid: UserId,
+        msg_id: MessageId,
+        seq: u64,
+    ) -> Result<(), String> {
+        let key = (cid, ep, uid);
+        if !self.history_seq_ledger.contains_key(&key) {
+            while self.history_seq_order.len() >= MAX_HISTORY_LEDGER_KEYS {
+                if let Some(oldest) = self.history_seq_order.pop_front() {
+                    self.history_seq_ledger.remove(&oldest);
+                }
+            }
+            self.history_seq_order.push_back(key);
+        }
+        let map = self.history_seq_ledger.entry(key).or_default();
+        if let Some(&existing_seq) = map.get(&msg_id) {
+            return if existing_seq == seq {
+                Ok(())
+            } else {
+                Err("REJECTED: Server swapped payload sequence on an existing MessageId.".into())
+            };
+        }
+        if let Some((&_, &prev_seq)) = map.range(..msg_id).next_back()
+            && seq <= prev_seq
+        {
+            return Err("REJECTED: Server manipulated E2EE message sequence ordering.".into());
+        }
+        if let Some((&_, &next_seq)) = map
+            .range((Bound::Excluded(msg_id), Bound::Unbounded))
+            .next()
+            && seq >= next_seq
+        {
+            return Err("REJECTED: Server manipulated E2EE message sequence ordering.".into());
+        }
+        if map.len() < 4096 {
+            map.insert(msg_id, seq);
+        }
+        Ok(())
+    }
+
+    pub fn retain_channel_only_not(&mut self, cid: ChannelId) {
+        self.loaded_history_channels.remove(&cid);
+        self.history_exhausted_channels.remove(&cid);
+        self.history_load_inflight.remove(&cid);
+        self.pending_outgoing.remove(&cid);
+        self.pending_history_raw.remove(&cid);
+        self.pending_decrypt_raw.retain(|m| m.channel_id != cid);
+        self.pending_edit_retries.retain(|e| e.channel_id != cid);
+        self.history_seq_ledger.retain(|&(c, _, _), _| c != cid);
+        self.history_seq_order.retain(|&(c, _, _)| c != cid);
+        self.edit_revisions.retain(|&(c, _), _| c != cid);
+        self.edit_revision_order.retain(|&(c, _)| c != cid);
+    }
+}
+
+pub struct TransferState {
+    pub next_transfer_id: u64,
+    pub pending_attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
+    pub pending_uploads: HashMap<u64, EncryptedUploadTicket>,
+    pub attachment_keys: HashMap<[u8; 32], CachedAttachmentKey>,
+    pub attachment_key_order: VecDeque<[u8; 32]>,
+    pub requested_attachments: HashSet<[u8; 32]>,
+    pub wire_downloads_inflight: HashMap<[u8; 32], Instant>,
+    pub download_queue: VecDeque<[u8; 32]>,
+    pub failed_attachments: HashMap<[u8; 32], Instant>,
+    pub decrypting_attachments: HashSet<[u8; 32]>,
+    pub decoding_images: HashSet<[u8; 32]>,
+    pub undecodable_images: HashSet<[u8; 32]>,
+    pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>, Instant)>,
+    pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
+    pub file_download_order: VecDeque<[u8; 32]>,
+    pub pending_save_dialogs: HashSet<[u8; 32]>,
+}
+
+impl TransferState {
+    pub fn insert_attachment_key(&mut self, hash: [u8; 32], att: EncryptedAttachmentRef) {
+        if !self.attachment_keys.contains_key(&hash) {
+            while self.attachment_key_order.len() >= MAX_ATTACHMENT_KEY_CACHE {
+                if let Some(oldest) = self.attachment_key_order.pop_front() {
+                    self.attachment_keys.remove(&oldest);
+                }
+            }
+            self.attachment_key_order.push_back(hash);
+        }
+        self.attachment_keys
+            .insert(hash, CachedAttachmentKey { inner: att });
+    }
+
+    pub fn get_attachment_key(&self, hash: &[u8; 32]) -> Option<&EncryptedAttachmentRef> {
+        self.attachment_keys.get(hash).map(|w| &w.inner)
+    }
+
+    pub fn insert_downloaded_file(&mut self, hash: [u8; 32], filename: String, data: Vec<u8>) {
+        const MAX_CACHED_DOWNLOADS: usize = 32;
+        if !self.file_downloads.contains_key(&hash) {
+            while self.file_download_order.len() >= MAX_CACHED_DOWNLOADS {
+                if let Some(oldest) = self.file_download_order.pop_front() {
+                    self.file_downloads.remove(&oldest);
+                }
+            }
+            self.file_download_order.push_back(hash);
+        }
+        self.file_downloads.insert(hash, (filename, data));
+    }
+}
+
+pub struct ModerationState {
+    pub invite_code: Option<String>,
+    pub banned_users: Vec<BannedUserInfo>,
+    pub kicked_users: HashSet<UserId>,
+    pub equivocation_alerts: Vec<String>,
+}
+
+impl ModerationState {
+    pub fn record_alert(&mut self, msg: String) {
+        if self.equivocation_alerts.contains(&msg) {
+            return;
+        }
+        if self.equivocation_alerts.len() >= MAX_EQUIVOCATION_ALERTS {
+            self.equivocation_alerts.remove(0);
+        }
+        self.equivocation_alerts.push(msg);
+    }
+}
+
 /// Pure GUI presentation/modal/draft state cleanly isolated from domain E2EE & network session state.
 pub struct UiViewState {
     pub show_voice_stage: bool,
@@ -192,6 +404,19 @@ pub struct UiViewState {
     pub new_channel_name: String,
     pub new_channel_kind: ChannelKind,
     pub new_channel_topic: String,
+    pub backup_export_pw: String,
+}
+
+impl UiViewState {
+    pub fn clear_backup_export_pw(&mut self) {
+        self.backup_export_pw.zeroize();
+    }
+}
+
+impl Drop for UiViewState {
+    fn drop(&mut self) {
+        self.clear_backup_export_pw();
+    }
 }
 
 impl UiViewState {
@@ -222,8 +447,9 @@ impl UiViewState {
             show_create_channel: false,
             new_channel_category: "TEXT CHANNELS".into(),
             new_channel_name: String::new(),
-            new_channel_kind: ChannelKind::WarungTeks,
+            new_channel_kind: ChannelKind::Text,
             new_channel_topic: String::new(),
+            backup_export_pw: String::new(),
         }
     }
 }
@@ -243,45 +469,13 @@ pub struct ActiveSession {
     pub server_name: String,
     pub me: UserProfile,
     pub user_identity: HybridUserIdentity,
-    pub invite_code: Option<String>,
-    pub banned_users: Vec<BannedUserInfo>,
-    pub prekey_secrets: Vec<HybridSignedPrekeySecret>,
-    pub active_prekey: Option<SignedPrekeyBundle>,
-    pub prekey_grace_count: usize,
-    pub keyring: ChannelKeyring,
-    pub peer_trust: PeerTrustDirectory,
-    pub verified_safety_peers: HashSet<UserId>,
-    pub epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
-    pub epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
-    pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
-    pub known_server_epochs: HashMap<ChannelId, EpochId>,
-    pub persisted_epoch_secrets: HashMap<(ChannelId, EpochId), Zeroizing<[u8; 32]>>,
-    pub proposed_epoch_keys: HashMap<(ChannelId, EpochId, [u8; 32]), ChannelEpochKey>,
-    pub edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
     pub pending_banner_notice: Option<String>,
-    pub loaded_history_channels: HashSet<ChannelId>,
-    pub history_exhausted_channels: HashSet<ChannelId>,
-    pub history_load_inflight: HashMap<ChannelId, Instant>,
-    pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
-    pub epoch_bridge_step: HashMap<ChannelId, u64>,
-    pub stalled_epoch_bridges: HashMap<ChannelId, (EpochId, u8)>,
-    pub last_epoch_sync_req: HashMap<ChannelId, (EpochId, Instant)>,
-    pub queued_epoch_syncs: VecDeque<(ChannelId, EpochId)>,
-    pub last_paced_sync_at: Instant,
-    pub equivocation_alerts: Vec<String>,
-    pub kicked_users: HashSet<UserId>,
-    pub pending_kick_rotations: HashMap<ChannelId, PendingKickRotation>,
-    pub queued_kick_rotations: VecDeque<(ChannelId, UserId)>,
-    pub last_paced_rotation_at: Instant,
-    pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
-    pub pending_epoch_rechecks: HashMap<ChannelId, bool>,
-    pub pending_outgoing: HashMap<ChannelId, Vec<QueuedE2eeWrite>>,
-    pub pending_decrypt_raw: Vec<EncryptedChatMessage>,
-    pub pending_history_raw: HashMap<ChannelId, Vec<EncryptedChatMessage>>,
-    pub pending_edit_retries: Vec<PendingEditRetry>,
-    pub history_seq_ledger: HashMap<(ChannelId, EpochId, UserId, u64), BTreeMap<MessageId, u64>>,
-    pub pending_uploads: HashMap<u64, EncryptedUploadTicket>,
-    pub attachment_keys: HashMap<[u8; 32], EncryptedAttachmentRef>,
+
+    pub e2ee: E2eeSessionState,
+    pub history: HistorySyncState,
+    pub transfers: TransferState,
+    pub moderation: ModerationState,
+    pub ui: UiViewState,
 
     pub guilds: Vec<GuildInfo>,
     pub channels: Vec<ChannelInfo>,
@@ -308,20 +502,6 @@ pub struct ActiveSession {
     pub latency_ms: u64,
     pub rekey_epoch: u32,
     pub voice: Option<VoiceEngine>,
-
-    pub next_transfer_id: u64,
-    pub pending_attachment: Option<(ChannelId, String, EncryptedAttachmentRef)>,
-    pub requested_attachments: HashSet<[u8; 32]>,
-    pub wire_downloads_inflight: HashMap<[u8; 32], Instant>,
-    pub download_queue: VecDeque<[u8; 32]>,
-    pub failed_attachments: HashMap<[u8; 32], Instant>,
-    pub decrypting_attachments: HashSet<[u8; 32]>,
-    pub decoding_images: HashSet<[u8; 32]>,
-    pub undecodable_images: HashSet<[u8; 32]>,
-    pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>, Instant)>,
-    pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
-    pub file_download_order: VecDeque<[u8; 32]>,
-    pub pending_save_dialogs: HashSet<[u8; 32]>,
     pub next_paced_wakeup_at: Option<Instant>,
 
     pub self_initiated_dm: Option<UserId>,
@@ -331,8 +511,6 @@ pub struct ActiveSession {
     pub bg_tx: mpsc::UnboundedSender<BgOpResult>,
     pub bg_rx: mpsc::UnboundedReceiver<BgOpResult>,
     pub wakeup: WakeupSlot,
-
-    pub ui: UiViewState,
 }
 
 pub struct AppController {
@@ -351,6 +529,7 @@ pub struct AppController {
     pub password_input: String,
     pub password_confirm_input: String,
     pub invite_code_input: String,
+    pub host_allow_lan: bool,
     pub duck_color_rgb: [u8; 3],
     pub saved_session: Option<(crate::store::SavedClientSession, SecretToken)>,
     pub banner_message: Option<(String, bool)>,
@@ -363,8 +542,8 @@ pub struct AppController {
     pub pending_verified_safety: HashSet<UserId>,
     pub pending_epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub pending_epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
-    pub pending_epoch_secrets: HashMap<(ChannelId, EpochId), Zeroizing<[u8; 32]>>,
     pub pending_edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
+    pub pending_strict_ephemeral_fs: bool,
     pub pending_conn: Option<ClientConnection>,
     pub pending_auth: Option<AuthRequest>,
     pub pending_connect_task: Option<JoinHandle<()>>,
@@ -376,9 +555,15 @@ pub struct AppController {
     pub session: SessionMode,
 }
 
+impl Drop for AppController {
+    fn drop(&mut self) {
+        self.clear_password_buffers();
+    }
+}
+
 impl ActiveSession {
     pub fn can_moderate(&self) -> bool {
-        matches!(self.me.role, Role::KetuaTongkrongan | Role::Hansip)
+        matches!(self.me.role, Role::Owner | Role::Moderator)
     }
 
     pub fn notify_wakeup(&self) {
@@ -402,55 +587,16 @@ impl ActiveSession {
         });
     }
 
-    /// Ensures unedited `New` E2EE message IDs map strictly monotonically to `sender_seq`,
-    /// defeating server-side historical row swaps or sequence cloning within an `(epoch, instance)`.
-    pub fn verify_and_record_history_seq(
-        &mut self,
-        cid: ChannelId,
-        ep: EpochId,
-        uid: UserId,
-        inst: u64,
-        msg_id: MessageId,
-        seq: u64,
-    ) -> Result<(), String> {
-        let map = self
-            .history_seq_ledger
-            .entry((cid, ep, uid, inst))
-            .or_default();
-        if let Some(&existing_seq) = map.get(&msg_id) {
-            return if existing_seq == seq {
-                Ok(())
-            } else {
-                Err("DITOLAK: Server mengganti payload/sequence pada MessageId yang sama!".into())
-            };
-        }
-        if let Some((&_, &prev_seq)) = map.range(..msg_id).next_back()
-            && seq <= prev_seq
-        {
-            return Err("DITOLAK: Urutan sequence pesan E2EE dimanipulasi server!".into());
-        }
-        if let Some((&_, &next_seq)) = map
-            .range((Bound::Excluded(msg_id), Bound::Unbounded))
-            .next()
-            && seq >= next_seq
-        {
-            return Err("DITOLAK: Urutan sequence pesan E2EE dimanipulasi server!".into());
-        }
-        if map.len() < 4096 {
-            map.insert(msg_id, seq);
-        }
-        Ok(())
-    }
-
     pub fn pending_attachment_for_active(&self) -> Option<(&str, &EncryptedAttachmentRef)> {
-        self.pending_attachment
+        self.transfers
+            .pending_attachment
             .as_ref()
             .filter(|(cid, _, _)| *cid == self.selected_channel)
             .map(|(_, name, att)| (name.as_str(), att))
     }
 
     pub fn clear_pending_attachment(&mut self) {
-        self.pending_attachment = None;
+        self.transfers.pending_attachment = None;
     }
 
     pub fn trim_channel_messages(&mut self, channel_id: ChannelId, max_len: usize) {
@@ -459,30 +605,14 @@ impl ActiveSession {
         {
             let overflow = list.len() - max_len;
             list.drain(..overflow);
-            self.history_exhausted_channels.remove(&channel_id);
+            self.history.history_exhausted_channels.remove(&channel_id);
         }
     }
 
-    pub fn insert_downloaded_file(&mut self, hash: [u8; 32], filename: String, data: Vec<u8>) {
-        const MAX_CACHED_DOWNLOADS: usize = 32;
-        if !self.file_downloads.contains_key(&hash) {
-            while self.file_download_order.len() >= MAX_CACHED_DOWNLOADS {
-                if let Some(oldest) = self.file_download_order.pop_front() {
-                    self.file_downloads.remove(&oldest);
-                }
-            }
-            self.file_download_order.push_back(hash);
-        }
-        self.file_downloads.insert(hash, (filename, data));
-    }
-
-    /// Enqueues or triggers a bounded attachment download (max 2 wire transfers concurrently).
     pub fn request_attachment_download(&mut self, hash: [u8; 32], save_dialog: bool) {
         crate::core::transfer_ctrl::enqueue_attachment_download(self, hash, save_dialog);
     }
 
-    /// Re-decodes an evicted inline image directly from local RAM (`file_downloads`) when available,
-    /// otherwise queues a bounded network download respecting retry cooldowns.
     pub fn ensure_inline_image_ready(&mut self, hash: [u8; 32]) {
         crate::core::transfer_ctrl::ensure_inline_image_ready(self, hash);
     }

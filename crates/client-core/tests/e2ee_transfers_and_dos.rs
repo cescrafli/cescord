@@ -42,7 +42,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         for i in 1..=30 {
             storage
                 .topology()
-                .create_channel(1, "SCALE", &format!("room-{i}"), ChannelKind::WarungTeks, "")
+                .create_channel(1, "SCALE", &format!("room-{i}"), ChannelKind::Text, "")
                 .unwrap();
         }
         drop(storage);
@@ -81,7 +81,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         member.begin_connect(auth_m, false);
         pump_until(&mut member, |a| matches!(a.session, SessionMode::Connected(_))).await;
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(2).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(2).is_ok())
         })
         .await;
 
@@ -97,11 +97,11 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         troll.begin_connect(auth_t, false);
         pump_until(&mut troll, |a| matches!(a.session, SessionMode::Connected(ref s) if s.me.id == 3)).await;
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(3).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(3).is_ok())
         })
         .await;
         pump_until(&mut member, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.peer_trust.get_verified_keys(3).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(3).is_ok())
         })
         .await;
 
@@ -112,7 +112,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
                 panic!()
             };
             for ch in &s.channels {
-                if ch.kind == ChannelKind::WarungTeks && ch.guild_id == 1 {
+                if ch.kind == ChannelKind::Text && ch.guild_id == 1 {
                     active_cids.push(ch.id);
                 }
             }
@@ -131,14 +131,14 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
             let _ = owner.process_events();
             let _ = member.process_events();
             let done = matches!(member.session, SessionMode::Connected(ref s)
-                if active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 1));
+                if active_cids.iter().take(18).all(|cid| s.e2ee.keyring.active_epoch(*cid) >= 1));
             if done {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(matches!(member.session, SessionMode::Connected(ref s)
-            if active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 1)));
+            if active_cids.iter().take(18).all(|cid| s.e2ee.keyring.active_epoch(*cid) >= 1)));
 
         // Re-login `member` onto the 36-channel server: AuthOk must load #general without hitting burst rate limit!
         member.logout();
@@ -155,7 +155,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
             let _ = member_re.process_events();
             let _ = owner.process_events();
             if let SessionMode::Connected(ref s) = member_re.session
-                && active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 1)
+                && active_cids.iter().take(18).all(|cid| s.e2ee.keyring.active_epoch(*cid) >= 1)
                 && s.messages.get(&2).is_some_and(|v| !v.is_empty())
             {
                 break;
@@ -181,7 +181,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
             let _ = member_re.process_events();
             let _ = troll.process_events();
             if let SessionMode::Connected(ref s) = member_re.session
-                && active_cids.iter().take(18).all(|cid| s.keyring.active_epoch(*cid) >= 2)
+                && active_cids.iter().take(18).all(|cid| s.e2ee.keyring.active_epoch(*cid) >= 2)
             {
                 break;
             }
@@ -190,7 +190,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         if let SessionMode::Connected(ref s) = member_re.session {
             for &cid in active_cids.iter().take(18) {
                 assert!(
-                    s.keyring.active_epoch(cid) >= 2,
+                    s.e2ee.keyring.active_epoch(cid) >= 2,
                     "Channel {cid} must finish post-kick rotation cleanly without rate-limit drop"
                 );
             }
@@ -230,15 +230,15 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
                         tiny_png.clone(),
                     )
                     .unwrap();
-                s.pending_uploads.insert(tid, t);
+                s.transfers.pending_uploads.insert(tid, t);
                 tid
             };
             pump_until(&mut owner, |a| {
-                matches!(a.session, SessionMode::Connected(ref s) if !s.pending_uploads.contains_key(&ticket) && s.pending_attachment.is_some())
+                matches!(a.session, SessionMode::Connected(ref s) if !s.transfers.pending_uploads.contains_key(&ticket) && s.transfers.pending_attachment.is_some())
             })
             .await;
             if let SessionMode::Connected(ref mut s) = owner.session {
-                let att = s.pending_attachment.as_ref().unwrap().2.clone();
+                let att = s.transfers.pending_attachment.as_ref().unwrap().2.clone();
                 hashes.push(att.meta.hash);
                 s.ui.draft = format!("img #{idx}");
                 send_active_message(s);
@@ -246,7 +246,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         }
         pump_until(&mut member_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if hashes.iter().all(|h| s.attachment_keys.contains_key(h)))
+                if hashes.iter().all(|h| s.transfers.attachment_keys.contains_key(h)))
         })
         .await;
 
@@ -256,7 +256,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
                 s.ensure_inline_image_ready(h);
             }
             assert!(
-                s.wire_downloads_inflight.len() <= 2,
+                s.transfers.wire_downloads_inflight.len() <= 2,
                 "Client download scheduler must never send >2 simultaneous DownloadAttachment requests"
             );
         }
@@ -266,7 +266,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
             let (imgs, _) = member_re.process_events();
             decoded_count += imgs.len();
             if let SessionMode::Connected(ref s) = member_re.session
-                && hashes.iter().all(|h| s.file_downloads.contains_key(h))
+                && hashes.iter().all(|h| s.transfers.file_downloads.contains_key(h))
                 && decoded_count >= 6
             {
                 break;
@@ -284,7 +284,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         if let SessionMode::Connected(ref mut s) = member_re.session {
             s.ensure_inline_image_ready(first_h);
             assert!(
-                s.wire_downloads_inflight.is_empty(),
+                s.transfers.wire_downloads_inflight.is_empty(),
                 "Re-decoding an evicted texture still in file_downloads MUST NOT hit the network"
             );
         }
@@ -328,7 +328,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         let ab_req = alice_b.build_auth_request().unwrap();
         alice_b.begin_connect(ab_req, false);
         pump_until(&mut alice_b, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(old_ch) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(old_ch) >= 1)
         })
         .await;
 
@@ -339,10 +339,10 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
             let SessionMode::Connected(ref s) = alice_b.session else {
                 panic!()
             };
-            let ep1_h = *s.epoch_hashes.get(&(old_ch, 1)).unwrap();
+            let ep1_h = *s.e2ee.epoch_hashes.get(&(old_ch, 1)).unwrap();
             (
                 s.user_identity.clone(),
-                s.active_prekey.clone().unwrap(),
+                s.e2ee.active_prekey.clone().unwrap(),
                 ep1_h,
             )
         };
@@ -378,7 +378,6 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
                 &ek5,
                 &alice_id_obj,
                 1,
-                9090,
                 1,
                 500,
                 ChatOpContext::New,
@@ -434,9 +433,9 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
                         .any(|m| m.body == "Sejarah Epoch 5 dari celah 300 epoch!" && m.locked_notice.is_none())
                 }),
                 "Top-down backward bridge MUST cross 300-epoch gap cleanly and decrypt Epoch 5 message (ep_hashes={})",
-                s.epoch_hashes.len()
+                s.e2ee.epoch_hashes.len()
             );
-            assert!(s.equivocation_alerts.is_empty());
+            assert!(s.moderation.equivocation_alerts.is_empty());
         } else {
             panic!();
         }
@@ -505,8 +504,8 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
                 a.session,
                 SessionMode::Connected(ref s)
                     if s.users.len() >= 3
-                        && s.peer_trust.get_verified_keys(2).is_ok()
-                        && s.peer_trust.get_verified_keys(3).is_ok()
+                        && s.e2ee.peer_trust.get_verified_keys(2).is_ok()
+                        && s.e2ee.peer_trust.get_verified_keys(3).is_ok()
             )
         })
         .await;
@@ -514,7 +513,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.users.len() >= 3 && s.peer_trust.get_verified_keys(1).is_ok()
+                    if s.users.len() >= 3 && s.e2ee.peer_trust.get_verified_keys(1).is_ok()
             )
         })
         .await;
@@ -527,21 +526,21 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(ch3) >= 1
-                        && s.epoch_rosters
-                            .get(&(ch3, s.keyring.active_epoch(ch3)))
+                    if s.e2ee.keyring.active_epoch(ch3) >= 1
+                        && s.e2ee.epoch_rosters
+                            .get(&(ch3, s.e2ee.keyring.active_epoch(ch3)))
                             .is_some_and(|r| r.contains(&2) && r.contains(&3))
             )
         })
         .await;
         let ch3_ep1 = match &owner.session {
-            SessionMode::Connected(s) => s.keyring.active_epoch(ch3),
+            SessionMode::Connected(s) => s.e2ee.keyring.active_epoch(ch3),
             _ => unreachable!(),
         };
         pump_until(&mut peer, |a| {
             matches!(
                 a.session,
-                SessionMode::Connected(ref s) if s.keyring.active_epoch(ch3) >= ch3_ep1
+                SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(ch3) >= ch3_ep1
             )
         })
         .await;
@@ -550,18 +549,18 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         //    and Peer rotates `ch3` FIRST excluding uid=3 (`GroupEpochConfirmed`).
         //    Owner MUST prune `(ch3, 3)` and flush `pending_outgoing[ch3]` without stalling or double-rotating!
         if let SessionMode::Connected(ref mut so) = owner.session {
-            so.kicked_users.insert(3);
-            so.keyring.raise_min_live_epoch(ch3, ch3_ep1 + 1);
-            so.queued_kick_rotations.push_back((ch3, 3));
+            so.moderation.kicked_users.insert(3);
+            so.e2ee.keyring.raise_min_live_epoch(ch3, ch3_ep1 + 1);
+            so.e2ee.queued_kick_rotations.push_back((ch3, 3));
             so.selected_channel = ch3;
             so.ui.draft = "Pesan tertahan lalu ter-flush pasca preempt peer".into();
             send_active_message(so);
-            assert_eq!(so.pending_outgoing.get(&ch3).map(|v| v.len()).unwrap_or(0), 1);
+            assert_eq!(so.history.pending_outgoing.get(&ch3).map(|v| v.len()).unwrap_or(0), 1);
         }
         if let SessionMode::Connected(ref mut sp) = peer.session {
-            sp.kicked_users.insert(3);
+            sp.moderation.kicked_users.insert(3);
             let recips = vec![peer_recipient(sp, sp.me.id), peer_recipient(sp, 1)];
-            let prev_h = *sp.epoch_hashes.get(&(ch3, ch3_ep1)).unwrap();
+            let prev_h = *sp.e2ee.epoch_hashes.get(&(ch3, ch3_ep1)).unwrap();
             let (_, prop) = create_epoch_proposal(
                 &sp.user_identity,
                 sp.me.id,
@@ -579,9 +578,9 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(ch3) == ch3_ep1 + 1
-                        && !s.queued_kick_rotations.iter().any(|&(c, _)| c == ch3)
-                        && s.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty())
+                    if s.e2ee.keyring.active_epoch(ch3) == ch3_ep1 + 1
+                        && !s.e2ee.queued_kick_rotations.iter().any(|&(c, _)| c == ch3)
+                        && s.history.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty())
                         && s.messages
                             .get(&ch3)
                             .is_some_and(|v| v.iter().any(|m| m.body == "Pesan tertahan lalu ter-flush pasca preempt peer" && m.locked_notice.is_none()))
@@ -601,8 +600,8 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
 
         // Also verify safety net in `drive_paced_e2ee_queues`: popping a satisfied `(ch3, 3)` flushes pending_outgoing.
         if let SessionMode::Connected(ref mut so) = owner.session {
-            so.queued_kick_rotations.push_back((ch3, 3));
-            so.pending_outgoing.entry(ch3).or_default().push(
+            so.e2ee.queued_kick_rotations.push_back((ch3, 3));
+            so.history.pending_outgoing.entry(ch3).or_default().push(
                 cescord_client_core::core::state::QueuedE2eeWrite::New {
                     content: PlainChatContent {
                         body: "Safety net flush OK".into(),
@@ -610,15 +609,16 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
                         reply_preview: None,
                         attachment: None,
                     },
+                    backup: None,
                 },
             );
-            so.last_paced_rotation_at = std::time::Instant::now() - Duration::from_secs(1);
+            so.e2ee.last_paced_rotation_at = std::time::Instant::now() - Duration::from_secs(1);
             drive_paced_e2ee_queues(so);
             assert!(
-                so.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty()),
+                so.history.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty()),
                 "drive_paced_e2ee_queues safety net must flush pending_outgoing if kick rotation was unnecessary"
             );
-            assert_eq!(so.keyring.active_epoch(ch3), ch3_ep1 + 1);
+            assert_eq!(so.e2ee.keyring.active_epoch(ch3), ch3_ep1 + 1);
         }
 
         // 2. LOW-MEDIUM guards + LOW `trim_channel_messages` reset:
@@ -627,10 +627,10 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         //    (c) `trim_channel_messages` resets `history_exhausted_channels`.
         if let SessionMode::Connected(ref mut so) = owner.session {
             let ch_hist = 444u64;
-            so.known_server_epochs.insert(ch_hist, 5);
-            so.queued_epoch_syncs.push_front((ch_hist, 5));
+            so.e2ee.known_server_epochs.insert(ch_hist, 5);
+            so.e2ee.queued_epoch_syncs.push_front((ch_hist, 5));
             let past = std::time::Instant::now() - Duration::from_secs(1);
-            so.pending_kick_rotations.insert(
+            so.e2ee.pending_kick_rotations.insert(
                 ch_hist,
                 cescord_client_core::core::state::PendingKickRotation {
                     kicked_uid: 3,
@@ -641,7 +641,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             );
             cescord_client_core::core::e2ee_ctrl::process_pending_kick_rotations(so);
             assert!(
-                so.pending_kick_rotations.contains_key(&ch_hist),
+                so.e2ee.pending_kick_rotations.contains_key(&ch_hist),
                 "Active queued sync MUST NOT drop pending_kick_rotations when deadline passes"
             );
 
@@ -661,13 +661,14 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
                     proposal: hist_prop1,
                     confirmed_at_ms: 1,
                 },
+                false,
             );
             assert!(
-                so.pending_kick_rotations.contains_key(&ch_hist),
+                so.e2ee.pending_kick_rotations.contains_key(&ch_hist),
                 "Historical epoch (1 < known 5) without kicked user MUST NOT clear pending_kick_rotations"
             );
 
-            so.history_exhausted_channels.insert(ch_hist);
+            so.history.history_exhausted_channels.insert(ch_hist);
             so.messages.insert(
                 ch_hist,
                 (1..=5u64)
@@ -692,7 +693,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             );
             so.trim_channel_messages(ch_hist, 3);
             assert!(
-                !so.history_exhausted_channels.contains(&ch_hist),
+                !so.history.history_exhausted_channels.contains(&ch_hist),
                 "trim_channel_messages draining oldest messages must reset history_exhausted_channels"
             );
         }
@@ -705,10 +706,10 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
 
         let (tid_bad, tid_ok) = if let SessionMode::Connected(ref mut so) = owner.session {
             so.selected_channel = 99999; // non-existent channel -> server rejects UploadAttachmentStart!
-            let tid1 = so.next_transfer_id;
+            let tid1 = so.transfers.next_transfer_id;
             cescord_client_core::core::upload_file_for_session(so, &bad_file);
             so.selected_channel = 2;
-            let tid2 = so.next_transfer_id;
+            let tid2 = so.transfers.next_transfer_id;
             cescord_client_core::core::upload_file_for_session(so, &good_file);
             (tid1, tid2)
         } else {
@@ -720,9 +721,9 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if !s.pending_uploads.contains_key(&tid_bad)
+                    if !s.transfers.pending_uploads.contains_key(&tid_bad)
                         && s.pending_attachment_for_active().is_some()
-                        && s.pending_uploads.is_empty()
+                        && s.transfers.pending_uploads.is_empty()
             )
         })
         .await;
@@ -730,12 +731,12 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             owner
                 .banner_message
                 .as_ref()
-                .is_some_and(|(m, is_err)| *is_err && m.contains("Tidak punya akses upload")),
+                .is_some_and(|(m, is_err)| *is_err && m.contains("Not authorized to upload")),
             "Rejected upload must display explicit AttachmentUploadFailed reason banner while healthy concurrent upload completes"
         );
         // Verify an unrelated ActionError containing the word "lampiran" never wipes healthy pending_uploads.
         if let SessionMode::Connected(ref mut so) = owner.session {
-            so.pending_uploads.insert(
+            so.transfers.pending_uploads.insert(
                 tid_ok,
                 cescord_client_core::net::EncryptedUploadTicket {
                     transfer_id: tid_ok,
@@ -756,7 +757,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         );
         if let SessionMode::Connected(ref so) = owner.session {
             assert!(
-                so.pending_uploads.contains_key(&tid_ok),
+                so.transfers.pending_uploads.contains_key(&tid_ok),
                 "Unrelated ActionError mentioning 'lampiran' MUST NOT wipe active upload tickets"
             );
         }
@@ -807,7 +808,7 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
             so.conn.send(ControlClientFrame::GetInviteCode);
         }
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.invite_code.as_deref() == Some(old_invite.as_str()))
+            matches!(a.session, SessionMode::Connected(ref s) if s.moderation.invite_code.as_deref() == Some(old_invite.as_str()))
         })
         .await;
 
@@ -819,7 +820,7 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
         })
         .await;
         if let SessionMode::Connected(ref sb) = bob.session {
-            assert!(sb.invite_code.is_none());
+            assert!(sb.moderation.invite_code.is_none());
         }
 
         if let SessionMode::Connected(ref so) = owner.session {
@@ -827,11 +828,11 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
         }
         pump_until(&mut owner, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if s.invite_code.as_ref().is_some_and(|c| c != &old_invite))
+                if s.moderation.invite_code.as_ref().is_some_and(|c| c != &old_invite))
         })
         .await;
         let new_invite = match &owner.session {
-            SessionMode::Connected(s) => s.invite_code.clone().unwrap(),
+            SessionMode::Connected(s) => s.moderation.invite_code.clone().unwrap(),
             _ => panic!(),
         };
 
@@ -850,7 +851,7 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
             matches!(a.session, SessionMode::Disconnected)
                 && a.banner_message
                     .as_ref()
-                    .is_some_and(|(m, is_err)| *is_err && m.contains("Kode undangan"))
+                    .is_some_and(|(m, is_err)| *is_err && m.contains("invite code"))
         })
         .await;
 
@@ -867,10 +868,10 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
 
         // 2. ScopedActionError::EpochProposal(2) MUST clear ch=2 inflight ONLY without wiping ch=3 inflight or unrelated history flags.
         if let SessionMode::Connected(ref mut so) = owner.session {
-            so.epoch_proposal_inflight.insert(2, Instant::now());
-            so.epoch_proposal_inflight.insert(3, Instant::now());
-            so.history_load_inflight.insert(2, Instant::now());
-            so.history_load_inflight.insert(3, Instant::now());
+            so.e2ee.epoch_proposal_inflight.insert(2, Instant::now());
+            so.e2ee.epoch_proposal_inflight.insert(3, Instant::now());
+            so.history.history_load_inflight.insert(2, Instant::now());
+            so.history.history_load_inflight.insert(3, Instant::now());
         }
         handle_server_frame(
             &mut owner,
@@ -880,14 +881,14 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
             },
         );
         if let SessionMode::Connected(ref so) = owner.session {
-            assert!(!so.epoch_proposal_inflight.contains_key(&2));
+            assert!(!so.e2ee.epoch_proposal_inflight.contains_key(&2));
             assert!(
-                so.epoch_proposal_inflight.contains_key(&3),
+                so.e2ee.epoch_proposal_inflight.contains_key(&3),
                 "ScopedActionError(EpochProposal(2)) MUST NOT wipe channel 3 inflight proposal!"
             );
             assert!(
-                so.history_load_inflight.contains_key(&2)
-                    && so.history_load_inflight.contains_key(&3),
+                so.history.history_load_inflight.contains_key(&2)
+                    && so.history.history_load_inflight.contains_key(&3),
                 "ScopedActionError(EpochProposal(2)) MUST NOT reset unrelated history queues!"
             );
         }

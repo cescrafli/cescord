@@ -292,10 +292,10 @@ pub fn render_message_row(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for (short_label, kind) in [
-                                ("Qk", ReactionKind::Kwek),
-                                ("Haha", ReactionKind::Ngakak),
-                                ("Zzz", ReactionKind::Turu),
-                                ("Fire", ReactionKind::Api),
+                                ("Qk", ReactionKind::Quack),
+                                ("Haha", ReactionKind::Laugh),
+                                ("Zzz", ReactionKind::Sleep),
+                                ("Fire", ReactionKind::Fire),
                             ] {
                                 if ui
                                     .small_button(short_label)
@@ -421,20 +421,40 @@ fn local_calendar(unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
     ))
 }
 
-fn format_local_hhmm(unix_ms: u64) -> String {
-    if let Some((_, _, _, h, m)) = local_calendar(unix_ms) {
-        format!("{h:02}:{m:02}")
-    } else {
-        let secs = (unix_ms / 1000) % 86_400;
-        format!("{:02}:{:02} UTC", secs / 3_600, (secs % 3_600) / 60)
+fn cached_local_timestamps(unix_ms: u64) -> (String, String) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static TS_CACHE: RefCell<HashMap<u64, (String, String)>> = RefCell::new(HashMap::new());
     }
+    let minute_bucket = unix_ms / 60_000;
+    TS_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(hit) = map.get(&minute_bucket) {
+            return hit.clone();
+        }
+        if map.len() >= 512 {
+            map.clear();
+        }
+        let pair = if let Some((y, mo, d, h, m)) = local_calendar(unix_ms) {
+            (
+                format!("{h:02}:{m:02}"),
+                format!("{d:02}/{mo:02}/{y:04} {h:02}:{m:02}"),
+            )
+        } else {
+            let secs = (unix_ms / 1000) % 86_400;
+            let utc = format!("{:02}:{:02} UTC", secs / 3_600, (secs % 3_600) / 60);
+            (utc.clone(), utc)
+        };
+        map.insert(minute_bucket, pair.clone());
+        pair
+    })
+}
+
+fn format_local_hhmm(unix_ms: u64) -> String {
+    cached_local_timestamps(unix_ms).0
 }
 
 fn format_local_timestamp(unix_ms: u64) -> String {
-    if let Some((y, mo, d, h, m)) = local_calendar(unix_ms) {
-        format!("{d:02}/{mo:02}/{y:04} {h:02}:{m:02}")
-    } else {
-        let secs = (unix_ms / 1000) % 86_400;
-        format!("{:02}:{:02} UTC", secs / 3_600, (secs % 3_600) / 60)
-    }
+    cached_local_timestamps(unix_ms).1
 }

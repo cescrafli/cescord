@@ -137,7 +137,7 @@ impl CesCordSmokeApp {
         let _ = sb
             .conn
             .voice_tx
-            .try_send(VoicePayloadKind::Soundboard(SoundEffect::Kwek));
+            .try_send(VoicePayloadKind::Soundboard(SoundEffect::Quack));
         Ok(())
     }
 }
@@ -174,7 +174,7 @@ impl eframe::App for CesCordSmokeApp {
             SmokePhase::WaitConnectAndEpoch => {
                 if !self.invite_requested
                     && let SessionMode::Connected(ref sa) = self.inner.controller().session
-                    && sa.invite_code.is_none()
+                    && sa.moderation.invite_code.is_none()
                 {
                     self.invite_requested = true;
                     sa.conn.send(ControlClientFrame::GetInviteCode);
@@ -182,7 +182,7 @@ impl eframe::App for CesCordSmokeApp {
                 let bob_connect_info = if self.bob_id == 0
                     && matches!(self.bob.session, SessionMode::Disconnected)
                     && let SessionMode::Connected(ref sa) = self.inner.controller().session
-                    && let Some(ref inv) = sa.invite_code
+                    && let Some(ref inv) = sa.moderation.invite_code
                     && let Some(ref srv) = self.inner.controller().local_server
                 {
                     Some((srv.tcp_addr.clone(), inv.clone()))
@@ -220,7 +220,7 @@ impl eframe::App for CesCordSmokeApp {
                     let ch = sa
                         .channels
                         .iter()
-                        .find(|c| c.kind == ChannelKind::WarungSuara)
+                        .find(|c| c.kind == ChannelKind::Voice)
                         .map(|c| c.id)
                         .unwrap_or(4);
                     join_voice_channel(sa, ch);
@@ -285,7 +285,8 @@ impl eframe::App for CesCordSmokeApp {
                         (&self.inner.controller().session, &self.bob.session)
                     {
                         let ch = sa.me.voice_channel.unwrap_or(4);
-                        sa.keyring.active_epoch(ch) >= 1 && sb.keyring.active_epoch(ch) >= 1
+                        sa.e2ee.keyring.active_epoch(ch) >= 1
+                            && sb.e2ee.keyring.active_epoch(ch) >= 1
                     } else {
                         false
                     };

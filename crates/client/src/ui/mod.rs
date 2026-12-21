@@ -113,6 +113,11 @@ impl CesCordApp {
 
         let mut banner = self.controller.banner_message.clone();
         let data_root = self.controller.data_root.clone();
+        let hosted_info = self
+            .controller
+            .local_server
+            .as_ref()
+            .map(|p| (p.bind_tcp_addr.clone(), p.udp_port, p.allow_lan));
         let ram_mb = self.cached_ram_mb;
         let fps = self.fps_smooth;
 
@@ -124,7 +129,13 @@ impl CesCordApp {
                 handle_global_shortcuts(sess, &ctx);
 
                 if sess.ui.settings_tab.is_some() {
-                    if settings_overlay::render_settings_overlay(sess, ui, ram_mb, fps) {
+                    if settings_overlay::render_settings_overlay(
+                        sess,
+                        ui,
+                        ram_mb,
+                        fps,
+                        hosted_info.as_ref(),
+                    ) {
                         self.controller.logout();
                     }
                 } else {
@@ -152,7 +163,7 @@ impl CesCordApp {
                         self.controller.banner_message = None;
                     }
 
-                    modals::render_workspace_modals(sess, &ctx, &data_root);
+                    modals::render_workspace_modals(sess, &ctx, &data_root, hosted_info.as_ref());
                 }
             }
         }

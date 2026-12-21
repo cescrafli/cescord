@@ -35,9 +35,9 @@ pub fn render_message_feed(
             if let Some(first_id) = oldest_id
                 && first_id > 1
                 && query.is_empty()
-                && !sess.history_exhausted_channels.contains(&ch_id)
+                && !sess.history.history_exhausted_channels.contains(&ch_id)
             {
-                let loading = sess.history_load_inflight.contains_key(&ch_id);
+                let loading = sess.history.history_load_inflight.contains_key(&ch_id);
                 ui.horizontal(|ui| {
                     ui.add_space(18.0);
                     ui.add_enabled_ui(!loading, |ui| {
@@ -47,7 +47,8 @@ pub fn render_message_feed(
                             "Load Older Messages"
                         };
                         if ui.small_button(label).clicked() {
-                            sess.history_load_inflight
+                            sess.history
+                                .history_load_inflight
                                 .insert(ch_id, std::time::Instant::now());
                             sess.conn.send(ControlClientFrame::LoadOlderMessages {
                                 channel_id: ch_id,
@@ -147,7 +148,7 @@ pub fn render_message_feed(
                         render_message_row(
                             &sess.me,
                             sender_role,
-                            &sess.file_downloads,
+                            &sess.transfers.file_downloads,
                             &mut sess.ui.editing_message,
                             &mut sess.ui.editing_draft,
                             caches,
@@ -180,7 +181,7 @@ pub fn render_message_feed(
         sess.ui.editing_draft.clear();
     }
     for req_hash in actions.download_hashes {
-        if !sess.undecodable_images.contains(&req_hash) {
+        if !sess.transfers.undecodable_images.contains(&req_hash) {
             sess.ensure_inline_image_ready(req_hash);
         }
     }

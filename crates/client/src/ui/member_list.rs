@@ -27,17 +27,17 @@ pub(crate) fn render_member_list(sess: &mut ActiveSession, ui: &mut egui::Ui, da
                     let owners: Vec<&UserProfile> = sess
                         .users
                         .iter()
-                        .filter(|u| u.online && u.role == Role::KetuaTongkrongan)
+                        .filter(|u| u.online && u.role == Role::Owner)
                         .collect();
                     let mods: Vec<&UserProfile> = sess
                         .users
                         .iter()
-                        .filter(|u| u.online && u.role == Role::Hansip)
+                        .filter(|u| u.online && u.role == Role::Moderator)
                         .collect();
                     let members: Vec<&UserProfile> = sess
                         .users
                         .iter()
-                        .filter(|u| u.online && u.role == Role::Warga)
+                        .filter(|u| u.online && u.role == Role::Member)
                         .collect();
                     let offline: Vec<&UserProfile> =
                         sess.users.iter().filter(|u| !u.online).collect();
@@ -76,8 +76,8 @@ pub(crate) fn render_profile_popover(
     };
 
     let mut open = true;
-    let peer_fp = sess.peer_trust.get_verified_fp(uid);
-    let peer_conflict = sess.peer_trust.has_conflict(uid);
+    let peer_fp = sess.e2ee.peer_trust.get_verified_fp(uid);
+    let peer_conflict = sess.e2ee.peer_trust.has_conflict(uid);
 
     egui::Window::new(format!("Profile — {}", user.display_name))
         .open(&mut open)
@@ -205,23 +205,23 @@ pub(crate) fn render_profile_popover(
                                 sess.ui.selected_profile_popover = None;
                             }
                         });
-                        if sess.me.role == Role::KetuaTongkrongan {
+                        if sess.me.role == Role::Owner {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if user.role == Role::Warga
+                                if user.role == Role::Member
                                     && ui.small_button("Promote Moderator").clicked()
                                 {
                                     sess.conn.send(ControlClientFrame::SetUserRole {
                                         user_id: user.id,
-                                        role: Role::Hansip,
+                                        role: Role::Moderator,
                                     });
                                     sess.ui.selected_profile_popover = None;
-                                } else if user.role == Role::Hansip
+                                } else if user.role == Role::Moderator
                                     && ui.small_button("Demote to Member").clicked()
                                 {
                                     sess.conn.send(ControlClientFrame::SetUserRole {
                                         user_id: user.id,
-                                        role: Role::Warga,
+                                        role: Role::Member,
                                     });
                                     sess.ui.selected_profile_popover = None;
                                 }
@@ -284,7 +284,7 @@ fn render_role_group(
                 Some((u.visible_presence(), BG_SECONDARY)),
             );
             let name_col = if online {
-                if u.role == Role::KetuaTongkrongan {
+                if u.role == Role::Owner {
                     ACCENT_DUCK_GOLD
                 } else {
                     TEXT_PRIMARY

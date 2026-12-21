@@ -56,7 +56,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         let auth_a = alice.build_auth_request().unwrap();
         alice.begin_connect(auth_a, false);
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
         })
         .await;
 
@@ -87,12 +87,25 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
             let list = s.messages.get(&2).unwrap();
             let m1 = list.iter().find(|m| m.body == "Jangan transfer uangnya!").unwrap();
             let m2 = list.iter().find(|m| m.body == "Gas, setuju banget!").unwrap();
-            let ek = s.keyring.active_key(2).unwrap().clone();
+            let ep = s.e2ee.keyring.active_epoch(2);
+            let mut done_rx = s.e2ee.persist_done_rx.clone();
+            let target_gen = s.e2ee.persist_gen;
+            if target_gen > 0 {
+                let _ = done_rx.wait_for(|&g| g >= target_gen).await;
+            }
+            let secret = s
+                .trust_store
+                .as_ref()
+                .unwrap()
+                .load_epoch_secrets_for_ids(&s.server_scope, &[(2, ep)])
+                .unwrap()
+                .remove(&(2, ep))
+                .expect("epoch secret persisted in Archive Mode");
+            let ek = cescord_crypto::group_keys::ChannelEpochKey::from_zeroizing(2, ep, secret);
             let fake_new_seq99 = seal_chat_payload(
                 &ek,
                 &s.user_identity,
                 s.me.id,
-                s.keyring.sender_instance_id(),
                 99,
                 999_999,
                 ChatOpContext::New,
@@ -108,7 +121,6 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
                 &ek,
                 &s.user_identity,
                 s.me.id,
-                s.keyring.sender_instance_id(),
                 50,
                 1000,
                 ChatOpContext::New,
@@ -124,7 +136,6 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
                 &ek,
                 &s.user_identity,
                 s.me.id,
-                s.keyring.sender_instance_id(),
                 49,
                 1001,
                 ChatOpContext::New,
@@ -139,25 +150,36 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
             (m1.id, m2.id, fake_new_seq99, env_seq50, env_seq49)
         };
 
-        // Inject malicious server `MessageEdited { message_id: msg1_id }` carrying a valid `New` payload!
+        // Inject malicious server `MessageEdited { message_id: msg1_id }` carrying a valid `New` payload
+        // plus an unauthenticated future `edited_at_ms = u64::MAX`: valid message MUST stay untouched!
         alice
             .event_tx
             .send(ClientEvent::Server(ControlServerFrame::MessageEdited {
                 channel_id: 2,
                 message_id: msg1_id,
-                edited_at_ms: 999_999,
+                edited_at_ms: u64::MAX,
                 envelope: forged_from_new,
             }))
             .unwrap();
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s)
-                if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == msg1_id && m.locked_notice.is_some())))
+            matches!(a.session, SessionMode::Connected(ref s) if !s.moderation.equivocation_alerts.is_empty())
         })
         .await;
         if let SessionMode::Connected(ref s) = alice.session {
             let m1 = s.messages[&2].iter().find(|m| m.id == msg1_id).unwrap();
-            assert_ne!(m1.body, "Gas, setuju banget!");
+            assert_eq!(m1.body, "Jangan transfer uangnya!");
+            assert!(m1.locked_notice.is_none());
+            assert!(m1.edited_at_ms.is_none());
         }
+        // Subsequent legitimate edit from Alice MUST still succeed cleanly after forged u64::MAX frame!
+        if let SessionMode::Connected(ref mut s) = alice.session {
+            save_edited_message(s, 2, msg1_id, "Edited legitimately!".into());
+        }
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s)
+                if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == msg1_id && m.body == "Edited legitimately!" && m.locked_notice.is_none())))
+        })
+        .await;
 
         // Inject unedited row swap via `OlderMessages`: id 5000 gets seq 50, id 5001 gets seq 49 -> 5001 rejected!
         let row_first = EncryptedChatMessage {
@@ -194,7 +216,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
             .unwrap();
         pump_until(&mut alice, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == msg2_id + 5001 && m.locked_notice.as_deref().is_some_and(|n| n.contains("Urutan sequence")))))
+                if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == msg2_id + 5001 && m.locked_notice.as_deref().is_some_and(|n| n.contains("sequence ordering")))))
         })
         .await;
 
@@ -263,8 +285,8 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
                 a.session,
                 SessionMode::Connected(ref s)
                     if s.users.len() >= 3
-                        && s.peer_trust.get_verified_keys(2).is_ok()
-                        && s.peer_trust.get_verified_keys(3).is_ok()
+                        && s.e2ee.peer_trust.get_verified_keys(2).is_ok()
+                        && s.e2ee.peer_trust.get_verified_keys(3).is_ok()
             )
         })
         .await;
@@ -277,27 +299,27 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(2) >= 1
-                        && s.keyring.active_epoch(ch3) >= 1
-                        && s.epoch_rosters
-                            .get(&(2, s.keyring.active_epoch(2)))
+                    if s.e2ee.keyring.active_epoch(2) >= 1
+                        && s.e2ee.keyring.active_epoch(ch3) >= 1
+                        && s.e2ee.epoch_rosters
+                            .get(&(2, s.e2ee.keyring.active_epoch(2)))
                             .is_some_and(|r| r.contains(&3))
-                        && s.epoch_rosters
-                            .get(&(ch3, s.keyring.active_epoch(ch3)))
+                        && s.e2ee.epoch_rosters
+                            .get(&(ch3, s.e2ee.keyring.active_epoch(ch3)))
                             .is_some_and(|r| r.contains(&3))
             )
         })
         .await;
         let (ep2_pre_kick, ep3_pre_kick) = match &owner.session {
-            SessionMode::Connected(s) => (s.keyring.active_epoch(2), s.keyring.active_epoch(ch3)),
+            SessionMode::Connected(s) => (s.e2ee.keyring.active_epoch(2), s.e2ee.keyring.active_epoch(ch3)),
             _ => unreachable!(),
         };
         pump_until(&mut peer, |a| {
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.epoch_rosters.contains_key(&(ch3, ep3_pre_kick))
-                        && s.epoch_rosters.contains_key(&(2, ep2_pre_kick))
+                    if s.e2ee.epoch_rosters.contains_key(&(ch3, ep3_pre_kick))
+                        && s.e2ee.epoch_rosters.contains_key(&(2, ep2_pre_kick))
             )
         })
         .await;
@@ -318,16 +340,16 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.epoch_rosters.contains_key(&(ch3, ep3_pre_kick))
-                        && s.keyring.active_epoch(ch3) >= ep3_pre_kick
-                        && s.keyring.active_epoch(2) >= ep2_pre_kick
+                    if s.e2ee.epoch_rosters.contains_key(&(ch3, ep3_pre_kick))
+                        && s.e2ee.keyring.active_epoch(ch3) >= ep3_pre_kick
+                        && s.e2ee.keyring.active_epoch(2) >= ep2_pre_kick
             )
         })
         .await;
 
         if let SessionMode::Connected(ref s) = owner_re.session {
             assert!(
-                s.epoch_rosters.contains_key(&(ch3, ep3_pre_kick)),
+                s.e2ee.epoch_rosters.contains_key(&(ch3, ep3_pre_kick)),
                 "Post-restart client MUST hydrate non-active channel epoch_rosters even when epoch_hashes already persisted it"
             );
         } else {
@@ -345,8 +367,8 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
             matches!(
                 a.session,
                 SessionMode::Connected(ref s)
-                    if s.keyring.active_epoch(ch3) > ep3_pre_kick
-                        && s.keyring.active_epoch(2) > ep2_pre_kick
+                    if s.e2ee.keyring.active_epoch(ch3) > ep3_pre_kick
+                        && s.e2ee.keyring.active_epoch(2) > ep2_pre_kick
             )
         })
         .await;
@@ -376,19 +398,19 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
                 });
             }
             for item in chain.iter().skip(1) {
-                apply_signed_epoch(s, item);
+                apply_signed_epoch(s, item, false);
             }
-            assert!(s.pending_epochs.len() >= 400);
-            apply_signed_epoch(s, &chain[0]);
+            assert!(s.e2ee.pending_epochs.len() >= 400);
+            apply_signed_epoch(s, &chain[0], false);
             assert_eq!(
-                s.keyring.active_epoch(synthetic_ch),
+                s.e2ee.keyring.active_epoch(synthetic_ch),
                 420,
                 "All 420 chained pending epochs must drain iteratively without stack overflow"
             );
 
             // Empty `ChannelEpochs` for an unresolved channel marks `stalled_epoch_bridges` so `drive_paced_e2ee_queues` stops retrying.
             let stalled_ch = 888u64;
-            s.pending_epochs.insert((stalled_ch, 5), chain[4].clone());
+            s.e2ee.pending_epochs.insert((stalled_ch, 5), chain[4].clone());
         }
         handle_server_frame(
             &mut owner_re,
@@ -398,11 +420,11 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
             },
         );
         if let SessionMode::Connected(ref mut s) = owner_re.session {
-            s.last_epoch_sync_req.clear();
-            s.queued_epoch_syncs.clear();
+            s.e2ee.last_epoch_sync_req.clear();
+            s.e2ee.queued_epoch_syncs.clear();
             drive_paced_e2ee_queues(s);
             assert!(
-                !s.queued_epoch_syncs.iter().any(|&(c, _)| c == 888),
+                !s.e2ee.queued_epoch_syncs.iter().any(|&(c, _)| c == 888),
                 "Empty ChannelEpochs bridge must not keep queueing infinite 1 Hz retries"
             );
         }
@@ -449,18 +471,18 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         .await;
 
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.users.len() >= 2 && s.peer_trust.get_verified_prekey(2).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.users.len() >= 2 && s.e2ee.peer_trust.get_verified_prekey(2).is_ok())
         })
         .await;
         if let SessionMode::Connected(ref mut sa) = alice.session {
             ensure_channel_epoch(sa, 2, false);
         }
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1 && s.epoch_rosters.get(&(2, s.keyring.active_epoch(2))).is_some_and(|r| r.contains(&2)))
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.epoch_rosters.get(&(2, s.e2ee.keyring.active_epoch(2))).is_some_and(|r| r.contains(&2)))
         })
         .await;
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.keyring.active_epoch(2) >= 1)
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
         })
         .await;
 
@@ -499,21 +521,33 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         .await;
 
         // Build older/tampered edit envelopes for the same `mid` before Bob restarts.
-        let (ek, alice_id, alice_inst, ts_v2, env_orig_new, env_rev1, env_tampered_ts, epoch_50) = {
+        let (ek, alice_id, ts_v2, env_orig_new, env_rev1, env_tampered_ts, epoch_50) = {
             let SessionMode::Connected(ref sa) = alice.session else {
                 panic!()
             };
-            let ek = sa.keyring.active_key(2).unwrap().clone();
-            let inst = sa.keyring.sender_instance_id();
+            let ep = sa.e2ee.keyring.active_epoch(2);
+            let mut done_rx = sa.e2ee.persist_done_rx.clone();
+            let target_gen = sa.e2ee.persist_gen;
+            if target_gen > 0 {
+                let _ = done_rx.wait_for(|&g| g >= target_gen).await;
+            }
+            let secret = sa
+                .trust_store
+                .as_ref()
+                .unwrap()
+                .load_epoch_secrets_for_ids(&sa.server_scope, &[(2, ep)])
+                .unwrap()
+                .remove(&(2, ep))
+                .expect("epoch secret persisted in Archive Mode");
+            let ek = cescord_crypto::group_keys::ChannelEpochKey::from_zeroizing(2, ep, secret);
             let ts_v2 = match &bob.session {
-                SessionMode::Connected(sb) => sb.edit_revisions[&(2, mid)].1,
+                SessionMode::Connected(sb) => sb.history.edit_revisions[&(2, mid)].1,
                 _ => panic!(),
             };
             let env_orig_new = seal_chat_payload(
                 &ek,
                 &sa.user_identity,
                 1,
-                inst,
                 90,
                 500,
                 ChatOpContext::New,
@@ -529,7 +563,6 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
                 &ek,
                 &sa.user_identity,
                 1,
-                inst,
                 91,
                 ts_v2.saturating_sub(1),
                 ChatOpContext::Edit {
@@ -548,7 +581,6 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
                 &ek,
                 &sa.user_identity,
                 1,
-                inst,
                 92,
                 ts_v2.saturating_add(77_777),
                 ChatOpContext::Edit {
@@ -576,7 +608,6 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
             (
                 ek,
                 sa.me.id,
-                inst,
                 ts_v2,
                 env_orig_new,
                 env_rev1,
@@ -587,7 +618,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
                 },
             )
         };
-        let _ = (ek, alice_id, alice_inst);
+        let _ = (ek, alice_id);
 
         // Restart Bob so `MESSAGE_EDIT_LEDGER_TABLE` must defend across cold sessions.
         drop(bob);
@@ -601,7 +632,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         bob_re.begin_connect(req_re, false);
         pump_until(&mut bob_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
-                if s.edit_revisions.get(&(2, mid)) == Some(&(2, ts_v2))
+                if s.history.edit_revisions.get(&(2, mid)) == Some(&(2, ts_v2))
                 && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Edit Kedua Final")))
         })
         .await;
@@ -646,7 +677,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
             assert_eq!(final_m.edit_revision, 2);
 
             // Also verify malicious `last.proposal.new_epoch (50) < start (100)` does NOT underflow/panic!
-            sb.epoch_hashes.insert((777, 200), [0x88; 32]);
+            sb.e2ee.epoch_hashes.insert((777, 200), [0x88; 32]);
             ingest_epoch_batch_smart(sb, 777, &[epoch_50], false, Some(100));
         } else {
             panic!();

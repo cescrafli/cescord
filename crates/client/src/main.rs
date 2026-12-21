@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
-compile_error!("CesCord saat ini dikhususkan untuk platform Windows.");
+compile_error!("CesCord desktop client currently targets Windows exclusively.");
 
 #[cfg(feature = "smoke-test")]
 mod smoke_test;

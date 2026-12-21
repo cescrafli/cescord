@@ -1,5 +1,5 @@
 use crate::core::history_ctrl::merge_decrypted_history_batch;
-use crate::core::state::{ActiveSession, BgOpResult, DecodedImageReady};
+use crate::core::state::{ActiveSession, BgOpResult, DecodedImageReady, QueuedE2eeWrite};
 use cescord_crypto::e2ee_text::{decrypt_attachment_bytes, encrypt_attachment_bytes};
 use cescord_proto::{
     ChannelId, ControlClientFrame, EncryptedAttachmentRef, MAX_ATTACHMENT_BYTES, UserId,
@@ -32,16 +32,37 @@ pub fn detect_mime(fname: &str) -> String {
 
 /// Opens and reads up to `max_bytes` without TOCTOU metadata races against growing files.
 pub fn read_bounded_attachment_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Gagal mengakses file: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
     let mut limited = file.take(max_bytes as u64 + 1);
     let mut bytes = Vec::new();
     limited
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Gagal baca file: {e}"))?;
+        .map_err(|e| format!("Failed to read file: {e}"))?;
     if bytes.is_empty() || bytes.len() > max_bytes {
-        return Err("Ukuran file harus antara 1 byte sampai 8 MiB.".into());
+        return Err("File size must be between 1 byte and 8 MiB.".into());
     }
     Ok(bytes)
+}
+
+/// Drains queued outgoing messages after epoch creation fails and restores the latest draft backup
+/// if the composer is currently empty so user text is never silently lost.
+pub fn fail_pending_outgoing_for_channel(sess: &mut ActiveSession, cid: ChannelId) {
+    let Some(queued) = sess.history.pending_outgoing.remove(&cid) else {
+        return;
+    };
+    if sess.ui.draft.is_empty() && sess.transfers.pending_attachment.is_none() {
+        for item in queued.into_iter().rev() {
+            if let QueuedE2eeWrite::New {
+                backup: Some(b), ..
+            } = item
+            {
+                sess.ui.draft = b.raw_draft;
+                sess.ui.reply_to = b.reply_to;
+                sess.transfers.pending_attachment = b.attachment;
+                break;
+            }
+        }
+    }
 }
 
 /// Seals `bytes` via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT4`) and posts
@@ -57,12 +78,12 @@ pub fn seal_and_send_upload_op(
 ) {
     let op = (|| -> Result<BgOpResult, String> {
         if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
-            return Err("Ukuran file harus antara 1 byte sampai 8 MiB.".into());
+            return Err("File size must be between 1 byte and 8 MiB.".into());
         }
         let mime = detect_mime(&fname);
         let original_size_bytes = bytes.len() as u64;
         let (cipher_bytes, file_key, file_nonce) =
-            encrypt_attachment_bytes(bytes, channel_id, sender_id)?;
+            encrypt_attachment_bytes(bytes, channel_id, sender_id).map_err(|e| e.to_string())?;
         let expected_blake3 = *blake3::hash(&cipher_bytes).as_bytes();
         let ticket = crate::net::EncryptedUploadTicket {
             transfer_id: tid,
@@ -93,8 +114,8 @@ pub fn seal_and_send_upload_op(
 pub fn upload_file_for_session(sess: &mut ActiveSession, path: &Path) {
     let channel_id = sess.selected_channel;
     let sender_id = sess.me.id;
-    let tid = sess.next_transfer_id;
-    sess.next_transfer_id += 1;
+    let tid = sess.transfers.next_transfer_id;
+    sess.transfers.next_transfer_id += 1;
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -123,7 +144,7 @@ pub fn handle_attachment_uploaded(
     transfer_id: u64,
     mut meta: cescord_proto::AttachmentMeta,
 ) {
-    if let Some(ticket) = sess.pending_uploads.remove(&transfer_id) {
+    if let Some(ticket) = sess.transfers.pending_uploads.remove(&transfer_id) {
         meta.size_bytes = ticket.original_size_bytes;
         meta.filename = ticket.original_filename.clone();
         meta.mime = ticket.mime.clone();
@@ -134,36 +155,40 @@ pub fn handle_attachment_uploaded(
             file_key: ticket.file_key,
             file_nonce: ticket.file_nonce,
         };
-        sess.attachment_keys
-            .insert(att_ref.meta.hash, att_ref.clone());
-        sess.pending_attachment =
+        sess.transfers
+            .insert_attachment_key(att_ref.meta.hash, att_ref.clone());
+        sess.transfers.pending_attachment =
             Some((ticket.channel_id, ticket.original_filename.clone(), att_ref));
     }
 }
 
 pub fn prune_stale_downloads(sess: &mut ActiveSession) {
     let mut expired = Vec::new();
-    sess.inflight_downloads.retain(|hash, (_, _, ts)| {
-        let keep = ts.elapsed() < DOWNLOAD_TTL;
-        if !keep {
-            expired.push(*hash);
-        }
-        keep
-    });
-    sess.wire_downloads_inflight.retain(|hash, ts| {
+    sess.transfers
+        .inflight_downloads
+        .retain(|hash, (_, _, ts)| {
+            let keep = ts.elapsed() < DOWNLOAD_TTL;
+            if !keep {
+                expired.push(*hash);
+            }
+            keep
+        });
+    sess.transfers.wire_downloads_inflight.retain(|hash, ts| {
         let keep = ts.elapsed() < DOWNLOAD_TTL;
         if !keep && !expired.contains(hash) {
             expired.push(*hash);
         }
         keep
     });
-    sess.failed_attachments
+    sess.transfers
+        .failed_attachments
         .retain(|_, ts| ts.elapsed() < DOWNLOAD_RETRY_COOLDOWN);
-    sess.pending_uploads
+    sess.transfers
+        .pending_uploads
         .retain(|_, t| t.started_at.elapsed() < DOWNLOAD_TTL * 2);
     for h in &expired {
-        sess.requested_attachments.remove(h);
-        sess.pending_save_dialogs.remove(h);
+        sess.transfers.requested_attachments.remove(h);
+        sess.transfers.pending_save_dialogs.remove(h);
     }
     if !expired.is_empty() {
         pump_download_queue(sess);
@@ -172,9 +197,10 @@ pub fn prune_stale_downloads(sess: &mut ActiveSession) {
 
 pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], save_dialog: bool) {
     if save_dialog {
-        sess.pending_save_dialogs.insert(hash);
-        sess.failed_attachments.remove(&hash);
+        sess.transfers.pending_save_dialogs.insert(hash);
+        sess.transfers.failed_attachments.remove(&hash);
     } else if sess
+        .transfers
         .failed_attachments
         .get(&hash)
         .is_some_and(|ts| ts.elapsed() < DOWNLOAD_RETRY_COOLDOWN)
@@ -182,33 +208,33 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
         return;
     }
 
-    let already_active = sess.wire_downloads_inflight.contains_key(&hash)
-        || sess.inflight_downloads.contains_key(&hash)
-        || sess.decrypting_attachments.contains(&hash);
-    let newly_requested = sess.requested_attachments.insert(hash);
+    let already_active = sess.transfers.wire_downloads_inflight.contains_key(&hash)
+        || sess.transfers.inflight_downloads.contains_key(&hash)
+        || sess.transfers.decrypting_attachments.contains(&hash);
+    let newly_requested = sess.transfers.requested_attachments.insert(hash);
     if !already_active {
         if save_dialog {
-            sess.download_queue.retain(|&h| h != hash);
-            sess.download_queue.push_front(hash);
+            sess.transfers.download_queue.retain(|&h| h != hash);
+            sess.transfers.download_queue.push_front(hash);
         } else if newly_requested {
-            sess.download_queue.push_back(hash);
+            sess.transfers.download_queue.push_back(hash);
         }
     }
     pump_download_queue(sess);
 }
 
 pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
-    if sess.decrypting_attachments.contains(&hash)
-        || sess.decoding_images.contains(&hash)
-        || sess.undecodable_images.contains(&hash)
+    if sess.transfers.decrypting_attachments.contains(&hash)
+        || sess.transfers.decoding_images.contains(&hash)
+        || sess.transfers.undecodable_images.contains(&hash)
     {
         return;
     }
-    if let Some((_, plain_bytes)) = sess.file_downloads.get(&hash) {
+    if let Some((_, plain_bytes)) = sess.transfers.file_downloads.get(&hash) {
         let data = plain_bytes.clone();
         let tx = sess.bg_tx.clone();
         let wakeup = Arc::clone(&sess.wakeup);
-        sess.decoding_images.insert(hash);
+        sess.transfers.decoding_images.insert(hash);
         sess.rt_handle.spawn_blocking(move || {
             if let Some(decoded) = decode_guarded_image(hash, &data) {
                 let _ = tx.send(BgOpResult::ImageDecoded(decoded));
@@ -219,10 +245,11 @@ pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
         });
         return;
     }
-    if sess.requested_attachments.contains(&hash)
-        || sess.wire_downloads_inflight.contains_key(&hash)
-        || sess.inflight_downloads.contains_key(&hash)
+    if sess.transfers.requested_attachments.contains(&hash)
+        || sess.transfers.wire_downloads_inflight.contains_key(&hash)
+        || sess.transfers.inflight_downloads.contains_key(&hash)
         || sess
+            .transfers
             .failed_attachments
             .get(&hash)
             .is_some_and(|ts| ts.elapsed() < DOWNLOAD_RETRY_COOLDOWN)
@@ -233,16 +260,20 @@ pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
 }
 
 pub fn pump_download_queue(sess: &mut ActiveSession) {
-    while sess.wire_downloads_inflight.len() < MAX_WIRE_CONCURRENT_DOWNLOADS {
-        let Some(next_hash) = sess.download_queue.pop_front() else {
+    while sess.transfers.wire_downloads_inflight.len() < MAX_WIRE_CONCURRENT_DOWNLOADS {
+        let Some(next_hash) = sess.transfers.download_queue.pop_front() else {
             break;
         };
-        if !sess.requested_attachments.contains(&next_hash)
-            || sess.wire_downloads_inflight.contains_key(&next_hash)
+        if !sess.transfers.requested_attachments.contains(&next_hash)
+            || sess
+                .transfers
+                .wire_downloads_inflight
+                .contains_key(&next_hash)
         {
             continue;
         }
-        sess.wire_downloads_inflight
+        sess.transfers
+            .wire_downloads_inflight
             .insert(next_hash, Instant::now());
         sess.conn
             .send(ControlClientFrame::DownloadAttachment { hash: next_hash });
@@ -251,30 +282,32 @@ pub fn pump_download_queue(sess: &mut ActiveSession) {
 
 pub fn handle_download_start(sess: &mut ActiveSession, hash: [u8; 32], total_bytes: u64) {
     prune_stale_downloads(sess);
-    let authorized =
-        sess.requested_attachments.contains(&hash) || sess.pending_save_dialogs.contains(&hash);
+    let authorized = sess.transfers.requested_attachments.contains(&hash)
+        || sess.transfers.pending_save_dialogs.contains(&hash);
     if !authorized {
         return;
     }
-    if sess.inflight_downloads.len() >= MAX_INFLIGHT_DOWNLOADS
-        && !sess.inflight_downloads.contains_key(&hash)
+    if sess.transfers.inflight_downloads.len() >= MAX_INFLIGHT_DOWNLOADS
+        && !sess.transfers.inflight_downloads.contains_key(&hash)
     {
-        sess.wire_downloads_inflight.remove(&hash);
-        sess.requested_attachments.remove(&hash);
-        sess.pending_save_dialogs.remove(&hash);
+        sess.transfers.wire_downloads_inflight.remove(&hash);
+        sess.transfers.requested_attachments.remove(&hash);
+        sess.transfers.pending_save_dialogs.remove(&hash);
         pump_download_queue(sess);
         return;
     }
     if total_bytes == 0 || (total_bytes as usize) > MAX_ATTACHMENT_BYTES + 64 {
-        sess.wire_downloads_inflight.remove(&hash);
-        sess.requested_attachments.remove(&hash);
-        sess.failed_attachments.insert(hash, Instant::now());
-        sess.pending_save_dialogs.remove(&hash);
+        sess.transfers.wire_downloads_inflight.remove(&hash);
+        sess.transfers.requested_attachments.remove(&hash);
+        sess.transfers
+            .failed_attachments
+            .insert(hash, Instant::now());
+        sess.transfers.pending_save_dialogs.remove(&hash);
         pump_download_queue(sess);
         return;
     }
     let cap = (total_bytes as usize).min(cescord_proto::ATTACHMENT_DOWNLOAD_CHUNK_SIZE);
-    sess.inflight_downloads.insert(
+    sess.transfers.inflight_downloads.insert(
         hash,
         (
             total_bytes as usize,
@@ -285,19 +318,21 @@ pub fn handle_download_start(sess: &mut ActiveSession, hash: [u8; 32], total_byt
 }
 
 pub fn handle_download_chunk(sess: &mut ActiveSession, hash: [u8; 32], data: Vec<u8>) {
-    if let Some((expected, buf, last_active)) = sess.inflight_downloads.get_mut(&hash) {
-        if let Some(t) = sess.wire_downloads_inflight.get_mut(&hash) {
+    if let Some((expected, buf, last_active)) = sess.transfers.inflight_downloads.get_mut(&hash) {
+        if let Some(t) = sess.transfers.wire_downloads_inflight.get_mut(&hash) {
             *t = Instant::now();
         }
         if buf.len().saturating_add(data.len()) <= *expected {
             buf.extend_from_slice(&data);
             *last_active = Instant::now();
         } else {
-            sess.inflight_downloads.remove(&hash);
-            sess.wire_downloads_inflight.remove(&hash);
-            sess.requested_attachments.remove(&hash);
-            sess.failed_attachments.insert(hash, Instant::now());
-            sess.pending_save_dialogs.remove(&hash);
+            sess.transfers.inflight_downloads.remove(&hash);
+            sess.transfers.wire_downloads_inflight.remove(&hash);
+            sess.transfers.requested_attachments.remove(&hash);
+            sess.transfers
+                .failed_attachments
+                .insert(hash, Instant::now());
+            sess.transfers.pending_save_dialogs.remove(&hash);
             pump_download_queue(sess);
         }
     }
@@ -309,37 +344,43 @@ pub fn handle_download_failed(
     reason: String,
     banner: &mut Option<(String, bool)>,
 ) {
-    sess.inflight_downloads.remove(&hash);
-    sess.wire_downloads_inflight.remove(&hash);
-    sess.requested_attachments.remove(&hash);
-    sess.decoding_images.remove(&hash);
-    sess.failed_attachments.insert(hash, Instant::now());
+    sess.transfers.inflight_downloads.remove(&hash);
+    sess.transfers.wire_downloads_inflight.remove(&hash);
+    sess.transfers.requested_attachments.remove(&hash);
+    sess.transfers.decoding_images.remove(&hash);
+    sess.transfers
+        .failed_attachments
+        .insert(hash, Instant::now());
     sess.schedule_paced_wakeup(DOWNLOAD_RETRY_COOLDOWN);
-    sess.pending_save_dialogs.remove(&hash);
+    sess.transfers.pending_save_dialogs.remove(&hash);
     *banner = Some((reason, true));
     pump_download_queue(sess);
 }
 
 pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
-    sess.wire_downloads_inflight.remove(&hash);
-    let want_save = sess.pending_save_dialogs.remove(&hash);
+    sess.transfers.wire_downloads_inflight.remove(&hash);
+    let want_save = sess.transfers.pending_save_dialogs.remove(&hash);
 
-    let Some((expected, cipher_bytes, _)) = sess.inflight_downloads.remove(&hash) else {
-        sess.requested_attachments.remove(&hash);
+    let Some((expected, cipher_bytes, _)) = sess.transfers.inflight_downloads.remove(&hash) else {
+        sess.transfers.requested_attachments.remove(&hash);
         pump_download_queue(sess);
         return;
     };
 
     if cipher_bytes.len() != expected {
-        sess.requested_attachments.remove(&hash);
-        sess.failed_attachments.insert(hash, Instant::now());
+        sess.transfers.requested_attachments.remove(&hash);
+        sess.transfers
+            .failed_attachments
+            .insert(hash, Instant::now());
         pump_download_queue(sess);
         return;
     }
 
-    let Some(att_ref) = sess.attachment_keys.get(&hash).cloned() else {
-        sess.requested_attachments.remove(&hash);
-        sess.failed_attachments.insert(hash, Instant::now());
+    let Some(att_ref) = sess.transfers.get_attachment_key(&hash).cloned() else {
+        sess.transfers.requested_attachments.remove(&hash);
+        sess.transfers
+            .failed_attachments
+            .insert(hash, Instant::now());
         pump_download_queue(sess);
         return;
     };
@@ -347,9 +388,9 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
     let tx = sess.bg_tx.clone();
     let wakeup = Arc::clone(&sess.wakeup);
     let is_image = att_ref.meta.mime.starts_with("image/");
-    sess.decrypting_attachments.insert(hash);
+    sess.transfers.decrypting_attachments.insert(hash);
     if is_image {
-        sess.decoding_images.insert(hash);
+        sess.transfers.decoding_images.insert(hash);
     }
 
     sess.rt_handle.spawn_blocking(move || {
@@ -374,8 +415,11 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
                     open_save_dialog: want_save,
                 });
             }
-            Err(reason) => {
-                let _ = tx.send(BgOpResult::AttachmentDecryptFailed { hash, reason });
+            Err(e) => {
+                let _ = tx.send(BgOpResult::AttachmentDecryptFailed {
+                    hash,
+                    reason: e.to_string(),
+                });
             }
         }
         crate::notify_wakeup_slot(&wakeup);
@@ -424,7 +468,7 @@ pub fn handle_bg_op_result(
             if let Err(err) = conn.stream_prepared_upload(&ticket, cipher_bytes, expected_blake3) {
                 bg_errors.push(err);
             } else {
-                sess.pending_uploads.insert(tid, ticket);
+                sess.transfers.pending_uploads.insert(tid, ticket);
             }
         }
         BgOpResult::HistoryBatchDecrypted {
@@ -441,37 +485,40 @@ pub fn handle_bg_op_result(
             decoded_image,
             open_save_dialog,
         } => {
-            sess.decrypting_attachments.remove(&hash);
-            sess.requested_attachments.remove(&hash);
-            sess.decoding_images.remove(&hash);
-            if open_save_dialog || sess.pending_save_dialogs.remove(&hash) {
+            sess.transfers.decrypting_attachments.remove(&hash);
+            sess.transfers.requested_attachments.remove(&hash);
+            sess.transfers.decoding_images.remove(&hash);
+            if open_save_dialog || sess.transfers.pending_save_dialogs.remove(&hash) {
                 save_dialogs.push((filename.clone(), plain_bytes.clone()));
             }
-            sess.insert_downloaded_file(hash, filename, plain_bytes);
+            sess.transfers
+                .insert_downloaded_file(hash, filename, plain_bytes);
             if let Some(img) = decoded_image {
                 images.push(img);
             } else if sess
-                .attachment_keys
-                .get(&hash)
+                .transfers
+                .get_attachment_key(&hash)
                 .is_some_and(|att| att.meta.mime.starts_with("image/"))
             {
-                sess.undecodable_images.insert(hash);
+                sess.transfers.undecodable_images.insert(hash);
             }
         }
         BgOpResult::AttachmentDecryptFailed { hash, reason } => {
-            sess.decrypting_attachments.remove(&hash);
-            sess.pending_save_dialogs.remove(&hash);
-            sess.requested_attachments.remove(&hash);
-            sess.decoding_images.remove(&hash);
-            sess.failed_attachments.insert(hash, Instant::now());
+            sess.transfers.decrypting_attachments.remove(&hash);
+            sess.transfers.pending_save_dialogs.remove(&hash);
+            sess.transfers.requested_attachments.remove(&hash);
+            sess.transfers.decoding_images.remove(&hash);
+            sess.transfers
+                .failed_attachments
+                .insert(hash, Instant::now());
             bg_errors.push(reason);
         }
         BgOpResult::ImageDecodeFailed { hash } => {
-            sess.decoding_images.remove(&hash);
-            sess.undecodable_images.insert(hash);
+            sess.transfers.decoding_images.remove(&hash);
+            sess.transfers.undecodable_images.insert(hash);
         }
         BgOpResult::ImageDecoded(img) => {
-            sess.decoding_images.remove(&img.hash);
+            sess.transfers.decoding_images.remove(&img.hash);
             images.push(img);
         }
         BgOpResult::AudioDevicesListed { inputs, outputs } => {
@@ -486,25 +533,26 @@ pub fn handle_bg_op_result(
             epoch_key,
         } => {
             let ph = cescord_crypto::group_keys::group_proposal_hash(&proposal);
-            if sess.proposed_epoch_keys.len() >= 64
-                && let Some(old_k) = sess.proposed_epoch_keys.keys().next().copied()
+            if sess.e2ee.proposed_epoch_keys.len() >= 64
+                && let Some(old_k) = sess.e2ee.proposed_epoch_keys.keys().next().copied()
             {
-                sess.proposed_epoch_keys.remove(&old_k);
+                sess.e2ee.proposed_epoch_keys.remove(&old_k);
             }
-            sess.proposed_epoch_keys
+            sess.e2ee
+                .proposed_epoch_keys
                 .insert((channel_id, proposal.new_epoch, ph), epoch_key);
-            if let Err(err) =
-                sess.conn
-                    .try_send_checked(cescord_proto::ControlClientFrame::ProposeGroupEpoch(
-                        *proposal,
-                    ))
+            if let Err(err) = sess
+                .conn
+                .try_send_checked(ControlClientFrame::ProposeGroupEpoch(*proposal))
             {
-                sess.epoch_proposal_inflight.remove(&channel_id);
+                sess.e2ee.epoch_proposal_inflight.remove(&channel_id);
+                fail_pending_outgoing_for_channel(sess, channel_id);
                 bg_errors.push(err);
             }
         }
         BgOpResult::EpochProposalFailed { channel_id, reason } => {
-            sess.epoch_proposal_inflight.remove(&channel_id);
+            sess.e2ee.epoch_proposal_inflight.remove(&channel_id);
+            fail_pending_outgoing_for_channel(sess, channel_id);
             bg_errors.push(reason);
         }
         BgOpResult::PrekeyRotated {
@@ -512,26 +560,26 @@ pub fn handle_bg_op_result(
             active_bundle,
             grace_count,
         } => {
-            sess.prekey_secrets = secrets;
-            sess.active_prekey = Some(active_bundle.clone());
-            sess.prekey_grace_count = grace_count;
-            if let Err(err) =
-                sess.conn
-                    .try_send_checked(cescord_proto::ControlClientFrame::PublishSignedPrekey(
-                        active_bundle,
-                    ))
+            sess.e2ee.prekey_secrets = secrets;
+            sess.e2ee.active_prekey = Some(active_bundle.clone());
+            sess.e2ee.prekey_grace_count = grace_count;
+            sess.e2ee.prekey_publish_confirmed = false;
+            sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
+            if let Err(err) = sess
+                .conn
+                .try_send_checked(ControlClientFrame::PublishSignedPrekey(active_bundle))
             {
                 bg_errors.push(err);
             } else {
                 sess.pending_banner_notice = Some(
-                    "Signed prekey dirotasi dan dipublikasikan ke server (1 grace key aktif 24 jam)."
+                    "Signed prekey rotated and published to the server (1 grace key kept for 24 hours)."
                         .into(),
                 );
             }
         }
         BgOpResult::EpochCachePurged { removed } => {
             sess.pending_banner_notice = Some(format!(
-                "Cache kunci epoch lokal dibersihkan ({removed} entri DPAPI dihapus)."
+                "Local epoch key cache cleared ({removed} DPAPI entries removed)."
             ));
         }
         BgOpResult::Error(err) => bg_errors.push(err),

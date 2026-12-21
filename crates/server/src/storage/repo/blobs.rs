@@ -1,6 +1,7 @@
 use crate::storage::schema::{
-    ATTACHMENTS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNELS_TABLE, StoredBlobRecord,
-    encode_row, hex_blake3, now_unix_ms,
+    ATTACHMENTS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_BLOBS_TABLE, CHANNELS_TABLE,
+    META_TABLE, ORPHAN_BLOBS_BY_USER_TABLE, StoredBlobRecord, encode_row, hex_blake3, now_unix_ms,
+    read_total_blob_bytes, write_total_blob_bytes,
 };
 use cescord_proto::{AttachmentMeta, ChannelId, ChannelInfo, MAX_ATTACHMENT_BYTES, UserId};
 use redb::{Database, ReadableDatabase, ReadableTable};
@@ -16,11 +17,13 @@ static TMP_BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct BlobsRepo<'a> {
     pub(crate) db: &'a Database,
     pub(crate) attachments_dir: &'a PathBuf,
+    pub(crate) max_orphan_blob_bytes_per_user: u64,
+    pub(crate) max_total_blob_disk_bytes: u64,
 }
 
 impl<'a> BlobsRepo<'a> {
-    /// Stores a channel-scoped encrypted attachment blob atomically by its verified BLAKE3 digest,
-    /// recording multi-channel ACL membership without clobbering existing channels.
+    /// Stores a channel-scoped encrypted attachment blob atomically by verified BLAKE3 digest,
+    /// enforcing per-user orphan and total disk quotas and maintaining secondary indexes.
     pub fn store_blob(
         &self,
         channel_id: ChannelId,
@@ -31,35 +34,68 @@ impl<'a> BlobsRepo<'a> {
         bytes: &[u8],
     ) -> Result<AttachmentMeta, String> {
         if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES + 64 {
-            return Err("Ukuran lampiran harus 1 B - 8 MiB.".into());
+            return Err("Attachment size must be between 1 B and 8 MiB.".into());
         }
         let actual = *blake3::hash(bytes).as_bytes();
         if actual != expected_blake3 {
-            return Err("Verifikasi digest BLAKE3 blob lampiran gagal (korup/tampered).".into());
+            return Err("Attachment BLAKE3 digest verification failed.".into());
         }
         let safe_name: String = Path::new(filename)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("lampiran.bin")
+            .unwrap_or("attachment.bin")
             .chars()
             .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
             .take(64)
             .collect();
+        let size_bytes = bytes.len() as u64;
         let meta = AttachmentMeta {
             hash: actual,
             filename: if safe_name.is_empty() {
-                "lampiran.bin".into()
+                "attachment.bin".into()
             } else {
                 safe_name
             },
             mime: mime.chars().filter(|c| !c.is_control()).take(64).collect(),
-            size_bytes: bytes.len() as u64,
+            size_bytes,
+        };
+
+        // Pre-check quotas before writing bytes to disk.
+        let already_exists = {
+            let rtx = self.db.begin_read().map_err(|e| e.to_string())?;
+            let att_tbl = rtx
+                .open_table(ATTACHMENTS_TABLE)
+                .map_err(|e| e.to_string())?;
+            if att_tbl.get(&actual).map_err(|e| e.to_string())?.is_some() {
+                true
+            } else {
+                let orphans = rtx
+                    .open_table(ORPHAN_BLOBS_BY_USER_TABLE)
+                    .map_err(|e| e.to_string())?;
+                let user_orphan_bytes: u64 = orphans
+                    .range((uploader_id, &[0u8; 32])..=(uploader_id, &[0xFFu8; 32]))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|e| e.ok().map(|(_, v)| v.value()))
+                    .sum();
+                if user_orphan_bytes.saturating_add(size_bytes)
+                    > self.max_orphan_blob_bytes_per_user
+                {
+                    return Err("Per-user unattached upload quota exceeded.".into());
+                }
+                let meta_tbl = rtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+                let total_bytes = read_total_blob_bytes(&meta_tbl);
+                if total_bytes.saturating_add(size_bytes) > self.max_total_blob_disk_bytes {
+                    return Err("Server attachment disk quota exceeded.".into());
+                }
+                false
+            }
         };
 
         let hex = hex_blake3(&actual);
         let disk_path = self.attachments_dir.join(format!("{hex}.bin"));
+        let mut wrote_new_file = false;
         let needs_write = match fs::metadata(&disk_path) {
-            Ok(md) => md.len() != bytes.len() as u64,
+            Ok(md) => md.len() != size_bytes,
             Err(_) => true,
         };
         if needs_write {
@@ -76,8 +112,9 @@ impl<'a> BlobsRepo<'a> {
             })();
             if let Err(e) = write_res {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Gagal tulis blob atomik: {e}"));
+                return Err(format!("Failed to write attachment blob atomically: {e}"));
             }
+            wrote_new_file = !already_exists;
         }
 
         let now = now_unix_ms();
@@ -89,25 +126,67 @@ impl<'a> BlobsRepo<'a> {
         };
         let encoded = encode_row(&rec)?;
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut tbl = write_txn
-                .open_table(ATTACHMENTS_TABLE)
-                .map_err(|e| e.to_string())?;
-            if tbl.get(&actual).map_err(|e| e.to_string())?.is_none() {
-                tbl.insert(&actual, encoded.as_slice())
+        let commit_res = (|| -> Result<(), String> {
+            let mut total_delta: Option<u64> = None;
+            {
+                let mut tbl = write_txn
+                    .open_table(ATTACHMENTS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                if tbl.get(&actual).map_err(|e| e.to_string())?.is_none() {
+                    let mut orphans = write_txn
+                        .open_table(ORPHAN_BLOBS_BY_USER_TABLE)
+                        .map_err(|e| e.to_string())?;
+                    let user_orphan_bytes: u64 = orphans
+                        .range((uploader_id, &[0u8; 32])..=(uploader_id, &[0xFFu8; 32]))
+                        .map_err(|e| e.to_string())?
+                        .filter_map(|e| e.ok().map(|(_, v)| v.value()))
+                        .sum();
+                    if user_orphan_bytes.saturating_add(size_bytes)
+                        > self.max_orphan_blob_bytes_per_user
+                    {
+                        return Err("Per-user unattached upload quota exceeded.".into());
+                    }
+                    let meta_tbl = write_txn
+                        .open_table(META_TABLE)
+                        .map_err(|e| e.to_string())?;
+                    let total_bytes = read_total_blob_bytes(&meta_tbl);
+                    if total_bytes.saturating_add(size_bytes) > self.max_total_blob_disk_bytes {
+                        return Err("Server attachment disk quota exceeded.".into());
+                    }
+                    total_delta = Some(total_bytes.saturating_add(size_bytes));
+                    tbl.insert(&actual, encoded.as_slice())
+                        .map_err(|e| e.to_string())?;
+                    orphans
+                        .insert((uploader_id, &actual), size_bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+                let mut bch = write_txn
+                    .open_table(BLOB_CHANNELS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                bch.insert((&actual, channel_id), now)
+                    .map_err(|e| e.to_string())?;
+                let mut cblobs = write_txn
+                    .open_table(CHANNEL_BLOBS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                cblobs
+                    .insert((channel_id, &actual), ())
                     .map_err(|e| e.to_string())?;
             }
-            let mut bch = write_txn
-                .open_table(BLOB_CHANNELS_TABLE)
-                .map_err(|e| e.to_string())?;
-            bch.insert((&actual, channel_id), now)
-                .map_err(|e| e.to_string())?;
+            if let Some(new_total) = total_delta {
+                write_total_blob_bytes(&write_txn, new_total)?;
+            }
+            write_txn.commit().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = commit_res {
+            if wrote_new_file {
+                let _ = fs::remove_file(&disk_path);
+            }
+            return Err(e);
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
         Ok(meta)
     }
 
-    /// Loads blob verifying digest without channel user check (for internal/test callers).
     pub fn load_blob(&self, hash: &[u8; 32]) -> Result<(StoredBlobRecord, Vec<u8>), String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let tbl = read_txn
@@ -116,7 +195,7 @@ impl<'a> BlobsRepo<'a> {
         let raw = tbl
             .get(hash)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Lampiran tidak ditemukan.".to_string())?;
+            .ok_or_else(|| "Attachment not found.".to_string())?;
         let rec: StoredBlobRecord = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
         drop(read_txn);
 
@@ -136,7 +215,7 @@ impl<'a> BlobsRepo<'a> {
         let raw = tbl
             .get(hash)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Lampiran tidak ditemukan.".to_string())?;
+            .ok_or_else(|| "Attachment not found.".to_string())?;
         let rec: StoredBlobRecord = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
 
         let bch = read_txn
@@ -169,12 +248,11 @@ impl<'a> BlobsRepo<'a> {
             }
         }
         if !permitted {
-            return Err("Tidak diizinkan mengunduh lampiran dari channel ini.".into());
+            return Err("Not authorized to download attachments from this channel.".into());
         }
         Ok(rec)
     }
 
-    /// Checks multi-channel ACLs and opens the blob file handle for single-pass verified chunk streaming.
     pub fn open_blob_for_streaming_user(
         &self,
         hash: &[u8; 32],
@@ -184,18 +262,17 @@ impl<'a> BlobsRepo<'a> {
         let disk_path = self
             .attachments_dir
             .join(format!("{}.bin", hex_blake3(hash)));
-        let f = fs::File::open(&disk_path).map_err(|e| format!("Gagal buka blob lampiran: {e}"))?;
+        let f = fs::File::open(&disk_path)
+            .map_err(|e| format!("Failed to open attachment blob: {e}"))?;
         let md = f
             .metadata()
-            .map_err(|e| format!("Gagal cek ukuran blob lampiran: {e}"))?;
+            .map_err(|e| format!("Failed to read attachment metadata: {e}"))?;
         if md.len() != rec.meta.size_bytes {
-            return Err("Ukuran file lampiran di disk tidak cocok dengan metadata.".into());
+            return Err("Attachment file size on disk does not match metadata.".into());
         }
         Ok((rec.meta, f))
     }
 
-    /// Checks multi-channel ACLs, verifies BLAKE3 digest in 64 KiB streaming reads,
-    /// and returns an open rewound file handle without buffering 8 MiB in heap.
     pub fn open_verified_blob_for_user(
         &self,
         hash: &[u8; 32],
@@ -207,21 +284,20 @@ impl<'a> BlobsRepo<'a> {
         loop {
             let n = f
                 .read(&mut buf)
-                .map_err(|e| format!("Gagal baca blob lampiran: {e}"))?;
+                .map_err(|e| format!("Failed to read attachment blob: {e}"))?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
         }
         if *hasher.finalize().as_bytes() != *hash {
-            return Err("Integritas blob lampiran di disk rusak.".into());
+            return Err("Attachment blob integrity check failed on disk.".into());
         }
         f.seek(SeekFrom::Start(0))
-            .map_err(|e| format!("Gagal rewind blob lampiran: {e}"))?;
+            .map_err(|e| format!("Failed to rewind attachment blob: {e}"))?;
         Ok((meta, f))
     }
 
-    /// Checks multi-channel ACLs BEFORE reading up to 8 MiB from disk.
     pub fn load_blob_for_user(
         &self,
         hash: &[u8; 32],
@@ -236,14 +312,16 @@ impl<'a> BlobsRepo<'a> {
         let disk_path = self
             .attachments_dir
             .join(format!("{}.bin", hex_blake3(hash)));
-        let bytes = fs::read(&disk_path).map_err(|e| format!("Gagal baca blob lampiran: {e}"))?;
+        let bytes =
+            fs::read(&disk_path).map_err(|e| format!("Failed to read attachment blob: {e}"))?;
         if *blake3::hash(&bytes).as_bytes() != *hash {
-            return Err("Integritas blob lampiran di disk rusak.".into());
+            return Err("Attachment blob integrity check failed on disk.".into());
         }
         Ok(bytes)
     }
 
-    /// Removes unreferenced blobs older than `max_age_ms`, plus any untracked `.bin`/`.tmp` files on disk.
+    /// Removes unreferenced blobs older than `max_age_ms`, maintains disk usage counters and indexes,
+    /// and sweeps untracked `.bin`/`.tmp` files on disk.
     pub fn gc_orphan_blobs(&self, max_age_ms: u64) -> Result<usize, String> {
         let now = now_unix_ms();
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -260,18 +338,30 @@ impl<'a> BlobsRepo<'a> {
             let mut bch_tbl = write_txn
                 .open_table(BLOB_CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
+            let mut cblobs_tbl = write_txn
+                .open_table(CHANNEL_BLOBS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut orphans_tbl = write_txn
+                .open_table(ORPHAN_BLOBS_BY_USER_TABLE)
+                .map_err(|e| e.to_string())?;
 
-            let all_entries: Vec<([u8; 32], u64)> = att_tbl
+            let all_entries: Vec<([u8; 32], u64, u64, u64)> = att_tbl
                 .iter()
                 .map_err(|e| e.to_string())?
                 .filter_map(|entry| {
                     let (k, v) = entry.ok()?;
                     let rec: StoredBlobRecord = postcard::from_bytes(v.value()).ok()?;
-                    Some((*k.value(), rec.created_unix_ms))
+                    Some((
+                        *k.value(),
+                        rec.created_unix_ms,
+                        rec.uploader_id,
+                        rec.meta.size_bytes,
+                    ))
                 })
                 .collect();
 
-            for (h, created_ms) in all_entries {
+            let mut freed_bytes = 0u64;
+            for (h, created_ms, uploader_id, size_bytes) in all_entries {
                 let is_ref = brefs
                     .range((&h, 0, 0)..=(&h, u64::MAX, u64::MAX))
                     .map_err(|e| e.to_string())?
@@ -279,6 +369,7 @@ impl<'a> BlobsRepo<'a> {
                     .is_some();
                 if !is_ref && now.saturating_sub(created_ms) >= max_age_ms {
                     let _ = att_tbl.remove(&h);
+                    let _ = orphans_tbl.remove((uploader_id, &h));
                     let ch_keys: Vec<u64> = bch_tbl
                         .range((&h, 0)..=(&h, u64::MAX))
                         .map_err(|e| e.to_string())?
@@ -286,11 +377,22 @@ impl<'a> BlobsRepo<'a> {
                         .collect();
                     for cid in ch_keys {
                         let _ = bch_tbl.remove((&h, cid));
+                        let _ = cblobs_tbl.remove((cid, &h));
                     }
+                    freed_bytes = freed_bytes.saturating_add(size_bytes);
                     removed.push(h);
                 } else {
                     active_hexes.insert(format!("{}.bin", hex_blake3(&h)));
                 }
+            }
+            if freed_bytes > 0 {
+                let cur = {
+                    let m = write_txn
+                        .open_table(META_TABLE)
+                        .map_err(|e| e.to_string())?;
+                    read_total_blob_bytes(&m)
+                };
+                write_total_blob_bytes(&write_txn, cur.saturating_sub(freed_bytes))?;
             }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
@@ -300,7 +402,6 @@ impl<'a> BlobsRepo<'a> {
             let _ = fs::remove_file(self.attachments_dir.join(format!("{}.bin", hex_blake3(h))));
         }
 
-        // Sweep untracked `.bin` or stale `.tmp` files on disk not registered in `ATTACHMENTS_TABLE`.
         let cutoff = Duration::from_millis(max_age_ms);
         let sys_now = SystemTime::now();
         if let Ok(entries) = fs::read_dir(self.attachments_dir) {
@@ -326,7 +427,6 @@ impl<'a> BlobsRepo<'a> {
         Ok(unlinked_count)
     }
 
-    /// O(log N) indexed deletion of candidate blob hashes immediately after message/channel deletion.
     pub fn delete_if_unreferenced(&self, candidates: &[[u8; 32]]) -> Result<(), String> {
         if candidates.is_empty() {
             return Ok(());
@@ -343,7 +443,14 @@ impl<'a> BlobsRepo<'a> {
             let mut bch_tbl = write_txn
                 .open_table(BLOB_CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
+            let mut cblobs_tbl = write_txn
+                .open_table(CHANNEL_BLOBS_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut orphans_tbl = write_txn
+                .open_table(ORPHAN_BLOBS_BY_USER_TABLE)
+                .map_err(|e| e.to_string())?;
 
+            let mut freed_bytes = 0u64;
             for h in candidates {
                 let still_referenced = brefs
                     .range((h, 0, 0)..=(h, u64::MAX, u64::MAX))
@@ -351,7 +458,12 @@ impl<'a> BlobsRepo<'a> {
                     .next()
                     .is_some();
                 if !still_referenced {
-                    let _ = att_tbl.remove(h);
+                    if let Some(raw) = att_tbl.remove(h).map_err(|e| e.to_string())?
+                        && let Ok(rec) = postcard::from_bytes::<StoredBlobRecord>(raw.value())
+                    {
+                        let _ = orphans_tbl.remove((rec.uploader_id, h));
+                        freed_bytes = freed_bytes.saturating_add(rec.meta.size_bytes);
+                    }
                     let ch_keys: Vec<u64> = bch_tbl
                         .range((h, 0)..=(h, u64::MAX))
                         .map_err(|e| e.to_string())?
@@ -359,9 +471,19 @@ impl<'a> BlobsRepo<'a> {
                         .collect();
                     for cid in ch_keys {
                         let _ = bch_tbl.remove((h, cid));
+                        let _ = cblobs_tbl.remove((cid, h));
                     }
                     deleted.push(*h);
                 }
+            }
+            if freed_bytes > 0 {
+                let cur = {
+                    let m = write_txn
+                        .open_table(META_TABLE)
+                        .map_err(|e| e.to_string())?;
+                    read_total_blob_bytes(&m)
+                };
+                write_total_blob_bytes(&write_txn, cur.saturating_sub(freed_bytes))?;
             }
         }
         write_txn.commit().map_err(|e| e.to_string())?;

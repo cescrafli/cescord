@@ -290,7 +290,8 @@ impl ClientConnection {
         }
         let original_size_bytes = plaintext_bytes.len() as u64;
         let (cipher_bytes, file_key, file_nonce) =
-            encrypt_attachment_bytes(&plaintext_bytes, channel_id, sender_id)?;
+            encrypt_attachment_bytes(&plaintext_bytes, channel_id, sender_id)
+                .map_err(|e| e.to_string())?;
         let expected_blake3 = *blake3::hash(&cipher_bytes).as_bytes();
         let ticket = EncryptedUploadTicket {
             transfer_id,
@@ -332,16 +333,18 @@ pub async fn connect_client(
     let _ = stream.set_nodelay(true);
     let (mut raw_read, mut raw_write) = stream.into_split();
 
-    let (hs_state, client_hello) = client_begin_handshake()?;
+    let (hs_state, client_hello) = client_begin_handshake().map_err(|e| e.to_string())?;
     tokio::time::timeout(
         connect_timeout,
         write_preauth_frame(&mut raw_write, &client_hello),
     )
     .await
-    .map_err(|_| "Timeout mengirim ClientHello.".to_string())??;
+    .map_err(|_| "Timed out sending ClientHello.".to_string())?
+    .map_err(|e| e.to_string())?;
     let server_hello = tokio::time::timeout(connect_timeout, read_server_hello(&mut raw_read))
         .await
-        .map_err(|_| "Timeout menunggu ServerHello.".to_string())??;
+        .map_err(|_| "Timed out waiting for ServerHello.".to_string())?
+        .map_err(|e| e.to_string())?;
 
     let received_fp =
         composite_identity_fingerprint(&server_hello.ed25519_vk, &server_hello.mldsa65_vk);
@@ -365,12 +368,13 @@ pub async fn connect_client(
             &wakeup,
             ClientEvent::TofuMismatch { expected, received },
         );
-        return Err(format!(
-            "PERINGATAN KEAMANAN TOFU: Kunci server {} berubah dari {} menjadi {}!",
+        let mut g_err = format!(
+            "SECURITY WARNING (TOFU): Server key for {} changed from {} to {}!",
             addr_str,
             format_fingerprint_short(&expected),
             format_fingerprint_short(&received)
-        ));
+        );
+        return Err(std::mem::take(&mut g_err));
     }
 
     let expected_opt = if accept_changed_tofu {
@@ -378,7 +382,8 @@ pub async fn connect_client(
     } else {
         pinned.as_ref()
     };
-    let keys = client_finish_handshake(hs_state, &server_hello, expected_opt)?;
+    let keys = client_finish_handshake(hs_state, &server_hello, expected_opt)
+        .map_err(|e| e.to_string())?;
     if let Some(ref store) = tofu_store {
         let st = Arc::clone(store);
         let addr_own = addr_str.to_string();
@@ -421,8 +426,9 @@ pub async fn connect_client(
             invite_code,
             duck_color,
         } => {
-            let id = HybridUserIdentity::generate()?;
-            let (first_spk_sec, first_spk_bundle) = generate_signed_prekey(&id, 1, now_ms)?;
+            let id = HybridUserIdentity::generate().map_err(|e| e.to_string())?;
+            let (first_spk_sec, first_spk_bundle) =
+                generate_signed_prekey(&id, 1, now_ms).map_err(|e| e.to_string())?;
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("register:{lower}"));
             let public_keys = id.public_keys();
@@ -492,13 +498,15 @@ pub async fn connect_client(
 
     tokio::time::timeout(connect_timeout, tcp_tx.send(&auth_frame))
         .await
-        .map_err(|_| "Timeout mengirim frame autentikasi.".to_string())??;
+        .map_err(|_| "Timed out sending authentication frame.".to_string())?
+        .map_err(|e| e.to_string())?;
     drop(auth_frame);
 
     let first_raw = tokio::time::timeout(Duration::from_secs(12), tcp_rx.recv_raw())
         .await
-        .map_err(|_| "Timeout menunggu respon autentikasi dari server.".to_string())??;
-    let first_reply = decode_server_frame(&first_raw)?;
+        .map_err(|_| "Timed out waiting for authentication response.".to_string())?
+        .map_err(|e| e.to_string())?;
+    let first_reply = decode_server_frame(&first_raw).map_err(|e| e.to_string())?;
     let scope = fp_scope_key(&keys.server_fingerprint);
     let (
         my_user_id,
@@ -512,8 +520,8 @@ pub async fn connect_client(
         verified_safety_peers,
         persisted_epoch_hashes,
         persisted_epoch_prev_hashes,
-        persisted_epoch_secrets,
         persisted_edit_revisions,
+        strict_ephemeral_fs,
     ) = match &first_reply {
         ControlServerFrame::AuthOk {
             user,
@@ -560,16 +568,16 @@ pub async fn connect_client(
                         .unwrap_or_default();
                     let (ep_hashes, ep_prev_hashes) =
                         st.load_epoch_chains(&scope_own).unwrap_or_default();
-                    let ep_secrets = st.load_epoch_secrets(&scope_own).unwrap_or_default();
                     let edit_revs = st.load_edit_revisions(&scope_own).unwrap_or_default();
+                    let strict_fs = st.get_strict_ephemeral_fs(&scope_own).unwrap_or(false);
                     Ok((
                         pk_state,
                         peers,
                         verified,
                         ep_hashes,
                         ep_prev_hashes,
-                        ep_secrets,
                         edit_revs,
+                        strict_fs,
                     ))
                 })
                 .await
@@ -614,12 +622,12 @@ pub async fn connect_client(
                     Default::default(),
                     Default::default(),
                     Default::default(),
-                    Default::default(),
+                    false,
                 )
             }
         }
         ControlServerFrame::AuthError(err) => return Err(err.clone()),
-        other => return Err(format!("Respon login tidak terduga: {other:?}")),
+        other => return Err(format!("Unexpected login response: {other:?}")),
     };
 
     let udp_remote = SocketAddr::new(tcp_addr.ip(), udp_port);
@@ -775,7 +783,11 @@ pub async fn connect_client(
             let raw = match recv_res {
                 Ok(Ok(r)) => r,
                 Ok(Err(err)) => {
-                    send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Disconnected(err));
+                    send_event_and_wake(
+                        &rx_event,
+                        &rx_wake,
+                        ClientEvent::Disconnected(err.to_string()),
+                    );
                     break;
                 }
                 Err(_) => {
@@ -783,7 +795,7 @@ pub async fn connect_client(
                         &rx_event,
                         &rx_wake,
                         ClientEvent::Disconnected(
-                            "Koneksi TCP terputus diam-diam (idle timeout).".into(),
+                            "TCP connection dropped silently (idle timeout).".into(),
                         ),
                     );
                     break;
@@ -828,7 +840,11 @@ pub async fn connect_client(
                     }
                 }
                 Err(e) => {
-                    send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Disconnected(e));
+                    send_event_and_wake(
+                        &rx_event,
+                        &rx_wake,
+                        ClientEvent::Disconnected(e.to_string()),
+                    );
                     break;
                 }
             }
@@ -879,8 +895,8 @@ pub async fn connect_client(
             verified_safety_peers,
             persisted_epoch_hashes,
             persisted_epoch_prev_hashes,
-            persisted_epoch_secrets,
             persisted_edit_revisions,
+            strict_ephemeral_fs,
             server_addr: addr_str.to_string(),
         },
     );

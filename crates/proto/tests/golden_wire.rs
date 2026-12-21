@@ -6,24 +6,24 @@ use cescord_proto::{
     ActionErrorScope, AuthProof, ClientHello, ControlClientFrame, ControlServerFrame,
     EncryptedChatPayload, GroupEpochProposal, MAX_AUTH_FRAME_LEN, MAX_PREAUTH_FRAME_LEN,
     MAX_RATCHET_STEPS_PER_EPOCH, MAX_SERVER_FRAME_LEN, MAX_UDP_PACKET_LEN, PROTOCOL_VERSION,
-    PlainChatContent, PresenceStatus, PublicIdentityKeys, Role, SecretString, SecretToken,
-    ServerHello, ServerSnapshot, SignedPrekeyBundle, UdpVoiceWire, UserProfile, VoiceE2eePacket,
-    VoicePayloadKind, WrappedMemberKey,
+    PlainChatContent, PresenceStatus, ProtoError, PublicIdentityKeys, Role, SecretString,
+    SecretToken, ServerHello, ServerSnapshot, SignedPrekeyBundle, UdpVoiceWire, UserProfile,
+    VoiceE2eePacket, VoicePayloadKind, WrappedMemberKey,
 };
 
 #[test]
-fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
-    assert_eq!(PROTOCOL_VERSION, 8);
+fn golden_wire_roundtrip_v9_frames_vectors_and_bounds() {
+    assert_eq!(PROTOCOL_VERSION, 9);
 
-    // 1. Real binary golden byte-vector check for ClientHello (version=8, compact zero keys)
+    // 1. Real binary golden byte-vector check for ClientHello (version=9, compact keys)
     let min_hello = ClientHello {
-        version: 8,
+        version: 9,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 4],
     };
     let enc_min = encode_bounded(&min_hello, MAX_PREAUTH_FRAME_LEN).unwrap();
-    let mut expected_bytes = vec![8u8]; // postcard varint u16=8
+    let mut expected_bytes = vec![9u8]; // postcard varint u16=9
     expected_bytes.extend_from_slice(&[1u8; 32]);
     expected_bytes.extend_from_slice(&[2u8; 32]);
     expected_bytes.push(4u8); // vec len varint
@@ -34,20 +34,23 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
     );
 
     let hello = ClientHello {
-        version: 8,
+        version: 9,
         client_random: [1u8; 32],
         x25519_pk: [2u8; 32],
         mlkem768_ek: vec![3u8; 1184],
     };
     let enc_hello = encode_bounded(&hello, MAX_PREAUTH_FRAME_LEN).unwrap();
     let dec_hello = decode_client_hello(&enc_hello).unwrap();
-    assert_eq!(dec_hello.version, 8);
+    assert_eq!(dec_hello.version, 9);
     assert_eq!(dec_hello.mlkem768_ek.len(), 1184);
 
     // Trailing garbage rejection
     let mut with_tail = enc_hello.clone();
     with_tail.push(0x00);
-    assert!(decode_client_hello(&with_tail).is_err());
+    assert!(matches!(
+        decode_client_hello(&with_tail),
+        Err(ProtoError::TrailingBytes { .. })
+    ));
 
     // Length-prefixed preauth header must reject forged lengths without OOM
     let mut framed = (enc_hello.len() as u32).to_le_bytes().to_vec();
@@ -60,7 +63,7 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
     );
 
     // Huge postcard Vec length varint inside payload is rejected before allocation runs wild
-    let mut malicious_vec_len = vec![8]; // postcard u16 varint for version = 8
+    let mut malicious_vec_len = vec![9]; // postcard u16 varint for version = 9
     malicious_vec_len.extend_from_slice(&[1u8; 64]); // client_random + x25519_pk
     malicious_vec_len.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x07]); // varint u32::MAX
     assert!(decode_client_hello(&malicious_vec_len).is_err());
@@ -95,17 +98,16 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
 
     let mut zero_pk_prop = prop.clone();
     zero_pk_prop.envelopes[0].recipient_prekey_id = 0;
-    assert!(
+    assert!(matches!(
         decode_client_frame(
             &encode_bounded(
                 &ControlClientFrame::ProposeGroupEpoch(zero_pk_prop),
                 MAX_AUTH_FRAME_LEN
             )
             .unwrap()
-        )
-        .is_err(),
-        "Live v8 ProposeGroupEpoch with recipient_prekey_id == 0 must be rejected"
-    );
+        ),
+        Err(ProtoError::InvalidEpochProposal(_))
+    ));
 
     let mut dup_prop = prop.clone();
     dup_prop.envelopes.push(prop.envelopes[0].clone());
@@ -142,7 +144,6 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         channel_id: 2,
         envelope: EncryptedChatPayload {
             epoch: 1,
-            sender_instance_id: 1,
             sender_seq: 0,
             edit_revision: 0,
             signed_at_unix_ms: 1_700_000_000_000,
@@ -159,7 +160,6 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         channel_id: 2,
         envelope: EncryptedChatPayload {
             epoch: 1,
-            sender_instance_id: 1,
             sender_seq: MAX_RATCHET_STEPS_PER_EPOCH,
             edit_revision: 0,
             signed_at_unix_ms: 1_700_000_000_000,
@@ -179,7 +179,6 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         message_id: 5,
         envelope: EncryptedChatPayload {
             epoch: 1,
-            sender_instance_id: 1,
             sender_seq: 1,
             edit_revision: 0,
             signed_at_unix_ms: 1_700_000_000_000,
@@ -188,10 +187,10 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
             mldsa65_sig: vec![2u8; 64],
         },
     };
-    assert!(
-        decode_client_frame(&encode_bounded(&bad_rev_edit, MAX_AUTH_FRAME_LEN).unwrap()).is_err(),
-        "EditMessage with edit_revision == 0 must be rejected"
-    );
+    assert!(matches!(
+        decode_client_frame(&encode_bounded(&bad_rev_edit, MAX_AUTH_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidChatPayload(_))
+    ));
 
     // Raw whitespace padding before .trim() must also be rejected cleanly
     let bad_space_login = ControlClientFrame::Login {
@@ -231,7 +230,7 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
     );
 
     let sh = ServerHello {
-        version: 8,
+        version: 9,
         server_random: [1; 32],
         x25519_pk: [2; 32],
         mlkem768_ct: vec![3; 1088],
@@ -241,11 +240,14 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         mldsa65_sig: vec![7; 3309],
     };
     let enc_sh = encode_bounded(&sh, MAX_PREAUTH_FRAME_LEN).unwrap();
-    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 8);
+    assert_eq!(decode_server_hello(&enc_sh).unwrap().version, 9);
 
     let mut bad_sh = sh;
     bad_sh.ed25519_sig = vec![6; 65];
-    assert!(decode_server_hello(&encode_bounded(&bad_sh, MAX_PREAUTH_FRAME_LEN).unwrap()).is_err());
+    assert!(matches!(
+        decode_server_hello(&encode_bounded(&bad_sh, MAX_PREAUTH_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidCryptoField(_))
+    ));
 
     let tok = SecretToken::new([7u8; 32]);
     assert!(format!("{tok:?}").contains("REDACTED_TOKEN"));
@@ -254,7 +256,7 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
             id: 1,
             username: "cescr".into(),
             display_name: "Cescr".into(),
-            role: Role::KetuaTongkrongan,
+            role: Role::Owner,
             duck_color: [245, 195, 65],
             status_line: "ok".into(),
             presence: PresenceStatus::Online,
@@ -284,7 +286,7 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
 
     let scoped_err = ControlServerFrame::ScopedActionError {
         scope: ActionErrorScope::EpochProposal(3),
-        message: "Ditolak.".into(),
+        message: "Rejected.".into(),
     };
     assert!(matches!(
         decode_server_frame(&encode_bounded(&scoped_err, MAX_SERVER_FRAME_LEN).unwrap()).unwrap(),
@@ -336,7 +338,10 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         data: vec![0x12; 240],
     };
     let enc_bad_rate = encode_bounded(&malicious_rate, MAX_UDP_PACKET_LEN).unwrap();
-    assert!(decode_voice_payload(&enc_bad_rate).is_err());
+    assert!(matches!(
+        decode_voice_payload(&enc_bad_rate),
+        Err(ProtoError::InvalidVoiceFrame(_))
+    ));
 
     let pk = PublicIdentityKeys {
         ed25519_vk: [0; 32],
@@ -355,7 +360,6 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         message_id: 0,
         envelope: EncryptedChatPayload {
             epoch: 1,
-            sender_instance_id: 1,
             sender_seq: 0,
             edit_revision: 1,
             signed_at_unix_ms: 1_700_000_000_000,
@@ -364,14 +368,14 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
             mldsa65_sig: vec![2u8; 64],
         },
     };
-    assert!(
-        decode_client_frame(&encode_bounded(&zero_edit, MAX_AUTH_FRAME_LEN).unwrap()).is_err(),
-        "EditMessage with message_id == 0 must be rejected at codec boundary"
-    );
+    assert!(matches!(
+        decode_client_frame(&encode_bounded(&zero_edit, MAX_AUTH_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidChatPayload(_))
+    ));
 
     let dl_fail = ControlServerFrame::AttachmentDownloadFailed {
         hash: [0x5A; 32],
-        reason: "Unduhan dibatalkan.".into(),
+        reason: "Download cancelled.".into(),
     };
     let enc_dl_fail = encode_bounded(&dl_fail, MAX_SERVER_FRAME_LEN).unwrap();
     assert!(matches!(
@@ -389,7 +393,7 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
 
     let ul_fail = ControlServerFrame::AttachmentUploadFailed {
         transfer_id: 77,
-        reason: "Unggahan ditolak.".into(),
+        reason: "Upload rejected.".into(),
     };
     let enc_ul_fail = encode_bounded(&ul_fail, MAX_SERVER_FRAME_LEN).unwrap();
     assert!(matches!(
@@ -408,9 +412,9 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
     );
 
     let plain = PlainChatContent {
-        body: "Siap!".into(),
+        body: "Ready!".into(),
         reply_to: Some(9),
-        reply_preview: Some("Alice: Cek dulu".into()),
+        reply_preview: Some("Alice: Check first".into()),
         attachment: None,
     };
     let enc_plain = encode_bounded(&plain, MAX_AUTH_FRAME_LEN).unwrap();
@@ -418,10 +422,10 @@ fn golden_wire_roundtrip_v8_frames_vectors_and_bounds() {
         cescord_proto::codec::decode_bounded(&enc_plain, MAX_AUTH_FRAME_LEN).unwrap();
     assert_eq!(dec_plain, plain);
 
-    // 5. SecretString preserves exact transparent postcard bytes while redacting Debug output.
-    let s1 = SecretString::from("rahasia-super");
-    let raw_bytes = encode_bounded(&"rahasia-super".to_string(), MAX_AUTH_FRAME_LEN).unwrap();
+    // 6. SecretString preserves exact transparent postcard bytes while redacting Debug output.
+    let s1 = SecretString::from("super-secret");
+    let raw_bytes = encode_bounded(&"super-secret".to_string(), MAX_AUTH_FRAME_LEN).unwrap();
     let sec_bytes = encode_bounded(&s1, MAX_AUTH_FRAME_LEN).unwrap();
     assert_eq!(raw_bytes, sec_bytes);
-    assert!(!format!("{s1:?}").contains("rahasia-super"));
+    assert!(!format!("{s1:?}").contains("super-secret"));
 }

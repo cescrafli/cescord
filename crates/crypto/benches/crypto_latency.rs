@@ -32,6 +32,7 @@ fn main() {
     let (epoch_key, _prop) =
         create_epoch_proposal(&user_id, 1, 2, 0, [0u8; 32], 1, &[(1, pk.clone(), spk_pub)])
             .expect("epoch key");
+    let voice_key = epoch_key.derive_voice_epoch_key();
 
     measure_us("hybrid_handshake (X25519+ML-KEM-768+DSA65)", 30, || {
         let (hs, ch) = client_begin_handshake().expect("client_begin");
@@ -41,7 +42,7 @@ fn main() {
     });
 
     let plain = PlainChatContent {
-        body: "Uji latensi enkripsi pesan teks E2EE v8".into(),
+        body: "Latency benchmark for E2EE v9 text encryption".into(),
         reply_to: None,
         reply_preview: None,
         attachment: None,
@@ -53,7 +54,6 @@ fn main() {
             &epoch_key,
             &user_id,
             1,
-            9,
             seq,
             1_700_000_000_000 + seq,
             cescord_crypto::e2ee_text::ChatOpContext::New,
@@ -71,12 +71,12 @@ fn main() {
         black_box(out.body);
     });
 
-    let voice_kind = VoicePayloadKind::Soundboard(SoundEffect::Kwek);
+    let voice_kind = VoicePayloadKind::Soundboard(SoundEffect::Quack);
     let mut vseq = 1u64;
     measure_us("voice_seal+open (ChaCha20+Ed25519)", 500, || {
         vseq += 1;
-        let pkt = seal_voice_e2ee(&epoch_key, &user_id, 1, 9, vseq, &voice_kind).expect("seal");
-        let out = open_voice_e2ee_stateless(&epoch_key, &pk.ed25519_vk, &pkt).expect("open voice");
+        let pkt = seal_voice_e2ee(&voice_key, &user_id, 1, 9, vseq, &voice_kind).expect("seal");
+        let out = open_voice_e2ee_stateless(&voice_key, &pk.ed25519_vk, &pkt).expect("open voice");
         black_box(out);
     });
 }

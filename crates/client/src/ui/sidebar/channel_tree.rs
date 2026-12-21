@@ -72,7 +72,7 @@ pub fn render_guild_channels(sess: &mut ActiveSession, ui: &mut egui::Ui, guild_
 
         for idx in ch_indices {
             let ch = &sess.channels[idx];
-            let is_voice = ch.kind == ChannelKind::WarungSuara;
+            let is_voice = ch.kind == ChannelKind::Voice;
             let active = if is_voice {
                 sess.me.voice_channel == Some(ch.id) && sess.ui.show_voice_stage
             } else {

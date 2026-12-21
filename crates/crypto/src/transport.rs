@@ -1,4 +1,5 @@
 use crate::auth::random_bytes;
+use crate::error::CryptoError;
 use crate::identity::{
     HybridServerIdentity, composite_identity_fingerprint, format_fingerprint_short,
 };
@@ -48,7 +49,7 @@ impl Drop for ClientHandshakeState {
     }
 }
 
-pub fn client_begin_handshake() -> Result<(ClientHandshakeState, ClientHello), String> {
+pub fn client_begin_handshake() -> Result<(ClientHandshakeState, ClientHello), CryptoError> {
     let client_random = random_bytes::<32>()?;
     let x25519_sk = EphemeralSecret::random();
     let x25519_pk = X25519PublicKey::from(&x25519_sk).to_bytes();
@@ -75,18 +76,19 @@ pub fn client_begin_handshake() -> Result<(ClientHandshakeState, ClientHello), S
 pub fn server_respond_handshake(
     identity: &HybridServerIdentity,
     client_hello: &ClientHello,
-) -> Result<(ServerHello, SessionKeyMaterial), String> {
+) -> Result<(ServerHello, SessionKeyMaterial), CryptoError> {
     if client_hello.version != PROTOCOL_VERSION {
-        return Err(format!(
-            "Versi protokol tidak cocok: client={}, server={}",
-            client_hello.version, PROTOCOL_VERSION
-        ));
+        return Err(CryptoError::ProtocolVersionMismatch {
+            got: client_hello.version,
+            expected: PROTOCOL_VERSION,
+        });
     }
 
-    let ek_arr = Key::<EncapsulationKey<MlKem768>>::try_from(client_hello.mlkem768_ek.as_slice())
-        .map_err(|_| "Panjang kunci publik ML-KEM-768 tidak valid.".to_string())?;
+    let ek_arr =
+        Key::<EncapsulationKey<MlKem768>>::try_from(client_hello.mlkem768_ek.as_slice())
+            .map_err(|_| CryptoError::InvalidKey("invalid ML-KEM-768 encapsulation key length"))?;
     let mlkem_ek = EncapsulationKey::<MlKem768>::new(&ek_arr)
-        .map_err(|_| "Kunci publik ML-KEM-768 ditolak validasi FIPS 203.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("ML-KEM-768 public key failed FIPS 203 check"))?;
 
     let server_random = random_bytes::<32>()?;
     let s_x25519_sk = EphemeralSecret::random();
@@ -95,7 +97,9 @@ pub fn server_respond_handshake(
     let c_x25519_pk = X25519PublicKey::from(client_hello.x25519_pk);
     let shared = s_x25519_sk.diffie_hellman(&c_x25519_pk);
     if !shared.was_contributory() {
-        return Err("X25519 menghasilkan shared secret nol (titik lemah ditolak).".into());
+        return Err(CryptoError::InvalidKey(
+            "non-contributory X25519 shared secret rejected",
+        ));
     }
     let ss_classic = Zeroizing::new(*shared.as_bytes());
 
@@ -151,20 +155,20 @@ pub fn client_finish_handshake(
     mut state: ClientHandshakeState,
     server_hello: &ServerHello,
     expected_fingerprint: Option<&[u8; 32]>,
-) -> Result<SessionKeyMaterial, String> {
+) -> Result<SessionKeyMaterial, CryptoError> {
     if server_hello.version != PROTOCOL_VERSION {
-        return Err(format!(
-            "Versi protokol server tidak cocok: {}",
-            server_hello.version
-        ));
+        return Err(CryptoError::ProtocolVersionMismatch {
+            got: server_hello.version,
+            expected: PROTOCOL_VERSION,
+        });
     }
 
     let ed_vk = ed25519_dalek::VerifyingKey::from_bytes(&server_hello.ed25519_vk)
-        .map_err(|_| "Kunci publik Ed25519 server tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("invalid server Ed25519 public key"))?;
     let pq_vk_arr = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(
         server_hello.mldsa65_vk.as_slice(),
     )
-    .map_err(|_| "Panjang kunci publik ML-DSA-65 server tidak valid.".to_string())?;
+    .map_err(|_| CryptoError::InvalidKey("invalid server ML-DSA-65 public key length"))?;
     let pq_vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&pq_vk_arr);
 
     let fingerprint =
@@ -172,11 +176,10 @@ pub fn client_finish_handshake(
     if let Some(expected) = expected_fingerprint
         && expected != &fingerprint
     {
-        return Err(format!(
-            "PERINGATAN KEAMANAN (TOFU): Identitas kunci server berubah! Diharapkan {}, diterima {}.",
-            format_fingerprint_short(expected),
-            format_fingerprint_short(&fingerprint)
-        ));
+        return Err(CryptoError::TofuMismatch {
+            expected: format_fingerprint_short(expected),
+            received: format_fingerprint_short(&fingerprint),
+        });
     }
 
     let transcript = compute_transcript_hash(
@@ -191,33 +194,37 @@ pub fn client_finish_handshake(
 
     use ed25519_dalek::Verifier as _;
     let ed_sig = ed25519_dalek::Signature::from_slice(&server_hello.ed25519_sig)
-        .map_err(|_| "Format tanda tangan Ed25519 tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::SignatureInvalid("malformed server Ed25519 signature"))?;
     ed_vk
         .verify_strict(&transcript, &ed_sig)
-        .map_err(|_| "Verifikasi tanda tangan klasik Ed25519 GAGAL.".to_string())?;
+        .map_err(|_| CryptoError::SignatureInvalid("server Ed25519 verification failed"))?;
 
     let pq_sig_arr =
         ml_dsa::EncodedSignature::<ml_dsa::MlDsa65>::try_from(server_hello.mldsa65_sig.as_slice())
-            .map_err(|_| "Panjang tanda tangan ML-DSA-65 tidak valid.".to_string())?;
-    let pq_sig = ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&pq_sig_arr)
-        .ok_or_else(|| "Format tanda tangan ML-DSA-65 rusak.".to_string())?;
+            .map_err(|_| {
+                CryptoError::SignatureInvalid("invalid server ML-DSA-65 signature length")
+            })?;
+    let pq_sig = ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&pq_sig_arr).ok_or(
+        CryptoError::SignatureInvalid("malformed server ML-DSA-65 signature"),
+    )?;
     pq_vk
         .verify(&transcript, &pq_sig)
-        .map_err(|_| "Verifikasi tanda tangan Post-Quantum ML-DSA-65 GAGAL.".to_string())?;
+        .map_err(|_| CryptoError::SignatureInvalid("server ML-DSA-65 verification failed"))?;
 
-    let x25519_sk = state
-        .x25519_sk
-        .take()
-        .ok_or_else(|| "State handshake X25519 sudah terpakai.".to_string())?;
+    let x25519_sk = state.x25519_sk.take().ok_or_else(|| {
+        CryptoError::MissingState("X25519 handshake state already consumed".into())
+    })?;
     let s_x25519_pk = X25519PublicKey::from(server_hello.x25519_pk);
     let shared = x25519_sk.diffie_hellman(&s_x25519_pk);
     if !shared.was_contributory() {
-        return Err("X25519 menghasilkan shared secret nol (ditolak).".into());
+        return Err(CryptoError::InvalidKey(
+            "non-contributory X25519 shared secret rejected",
+        ));
     }
     let ss_classic = Zeroizing::new(*shared.as_bytes());
 
     let ct = Ciphertext::<MlKem768>::try_from(server_hello.mlkem768_ct.as_slice())
-        .map_err(|_| "Panjang ciphertext ML-KEM-768 tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("invalid ML-KEM-768 ciphertext length"))?;
     let ss_pqc_arr = state.mlkem_dk.decapsulate(&ct);
     let mut ss_pqc = Zeroizing::new([0u8; 32]);
     ss_pqc.copy_from_slice(ss_pqc_arr.as_slice());
@@ -326,10 +333,13 @@ fn make_aad(domain: &[u8], epoch: u32, seq: u64) -> [u8; 20] {
 pub async fn write_preauth_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     msg: &T,
-) -> Result<(), String> {
-    let payload = postcard::to_allocvec(msg).map_err(|e| format!("Serialize handshake: {e}"))?;
+) -> Result<(), CryptoError> {
+    let payload = postcard::to_allocvec(msg)
+        .map_err(|e| CryptoError::InvalidInput(format!("serialize handshake: {e}")))?;
     if payload.len() > MAX_PREAUTH_FRAME_LEN {
-        return Err("Handshake frame melebihi batas 16 KiB.".into());
+        return Err(CryptoError::InvalidInput(
+            "handshake frame exceeds 16 KiB limit".into(),
+        ));
     }
     let mut framed = Vec::with_capacity(4 + payload.len());
     framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -337,53 +347,56 @@ pub async fn write_preauth_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer
         .write_all(&framed)
         .await
-        .map_err(|e| format!("Tulis handshake: {e}"))?;
+        .map_err(|e| CryptoError::Io(format!("write handshake: {e}")))?;
     writer
         .flush()
         .await
-        .map_err(|e| format!("Flush handshake: {e}"))?;
+        .map_err(|e| CryptoError::Io(format!("flush handshake: {e}")))?;
     Ok(())
 }
 
-async fn read_preauth_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, String> {
+async fn read_preauth_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, CryptoError> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
         .await
-        .map_err(|e| format!("Baca panjang handshake: {e}"))?;
+        .map_err(|e| CryptoError::Io(format!("read handshake length: {e}")))?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_PREAUTH_FRAME_LEN {
-        return Err(format!(
-            "Ukuran frame handshake ditolak ({len} byte, maks {MAX_PREAUTH_FRAME_LEN})."
-        ));
+        return Err(CryptoError::InvalidInput(format!(
+            "handshake frame length rejected ({len} bytes, max {MAX_PREAUTH_FRAME_LEN})"
+        )));
     }
     let mut buf = vec![0u8; len];
     reader
         .read_exact(&mut buf)
         .await
-        .map_err(|e| format!("Baca payload handshake: {e}"))?;
+        .map_err(|e| CryptoError::Io(format!("read handshake payload: {e}")))?;
     Ok(buf)
 }
 
 pub async fn read_client_hello<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<ClientHello, String> {
+) -> Result<ClientHello, CryptoError> {
     let buf = read_preauth_bytes(reader).await?;
-    decode_client_hello(&buf)
+    Ok(decode_client_hello(&buf)?)
 }
 
 pub async fn read_server_hello<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<ServerHello, String> {
+) -> Result<ServerHello, CryptoError> {
     let buf = read_preauth_bytes(reader).await?;
-    decode_server_hello(&buf)
+    Ok(decode_server_hello(&buf)?)
 }
 
 pub async fn read_preauth_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
-) -> Result<T, String> {
+) -> Result<T, CryptoError> {
     let buf = read_preauth_bytes(reader).await?;
-    cescord_proto::codec::decode_bounded(&buf, MAX_PREAUTH_FRAME_LEN)
+    Ok(cescord_proto::codec::decode_bounded(
+        &buf,
+        MAX_PREAUTH_FRAME_LEN,
+    )?)
 }
 
 pub struct DirectionalStreamState {
@@ -428,7 +441,7 @@ impl DirectionalStreamState {
         self.chain_key = next_chain;
     }
 
-    pub fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if self.seq >= REKEY_INTERVAL_FRAMES {
             self.ratchet();
         }
@@ -444,12 +457,12 @@ impl DirectionalStreamState {
                     aad: &aad,
                 },
             )
-            .map_err(|_| "Enkripsi ChaCha20-Poly1305 gagal.".to_string())?;
+            .map_err(|_| CryptoError::Aead("TCP ChaCha20-Poly1305 encryption failed"))?;
         self.seq += 1;
         Ok(ct)
     }
 
-    pub fn open_bytes(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    pub fn open_bytes(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         if self.seq >= REKEY_INTERVAL_FRAMES {
             self.ratchet();
         }
@@ -466,7 +479,7 @@ impl DirectionalStreamState {
                     },
                 )
                 .map_err(|_| {
-                    "Autentikasi frame AEAD TCP gagal (tampering/out-of-sync).".to_string()
+                    CryptoError::Aead("TCP frame authentication failed (tampered or out-of-sync)")
                 })?,
         );
         self.seq += 1;
@@ -503,16 +516,19 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
         self.state.ratchet();
     }
 
-    pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<(), String> {
+    pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<(), CryptoError> {
         let plain = Zeroizing::new(
-            postcard::to_allocvec(msg).map_err(|e| format!("Serialize frame: {e}"))?,
+            postcard::to_allocvec(msg)
+                .map_err(|e| CryptoError::InvalidInput(format!("serialize frame: {e}")))?,
         );
         if plain.len() > self.max_frame_len {
-            return Err("Frame terlalu besar untuk dikirim.".into());
+            return Err(CryptoError::InvalidInput("frame exceeds max size".into()));
         }
         let ct = self.state.seal_bytes(&plain)?;
         if ct.len() > self.max_frame_len + 32 {
-            return Err("Ciphertext melebihi batas.".into());
+            return Err(CryptoError::InvalidInput(
+                "ciphertext exceeds max size".into(),
+            ));
         }
         let mut framed = Vec::with_capacity(4 + ct.len());
         framed.extend_from_slice(&(ct.len() as u32).to_le_bytes());
@@ -520,11 +536,11 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
         self.inner
             .write_all(&framed)
             .await
-            .map_err(|e| format!("TCP write frame: {e}"))?;
+            .map_err(|e| CryptoError::Io(format!("TCP write frame: {e}")))?;
         self.inner
             .flush()
             .await
-            .map_err(|e| format!("TCP flush: {e}"))?;
+            .map_err(|e| CryptoError::Io(format!("TCP flush: {e}")))?;
         Ok(())
     }
 }
@@ -558,26 +574,31 @@ impl<R: AsyncRead + Unpin> EncryptedTcpReader<R> {
         self.state.ratchet();
     }
 
-    pub async fn recv_raw(&mut self) -> Result<Zeroizing<Vec<u8>>, String> {
+    pub async fn recv_raw(&mut self) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let mut len_buf = [0u8; 4];
         self.inner
             .read_exact(&mut len_buf)
             .await
-            .map_err(|e| format!("TCP read len: {e}"))?;
+            .map_err(|e| CryptoError::Io(format!("TCP read length: {e}")))?;
         let len = u32::from_le_bytes(len_buf) as usize;
         if len < 16 || len > self.max_frame_len + 32 {
-            return Err(format!("Ukuran frame AEAD ditolak ({len} byte)."));
+            return Err(CryptoError::InvalidInput(format!(
+                "AEAD frame size rejected ({len} bytes)"
+            )));
         }
         let mut ct = vec![0u8; len];
         self.inner
             .read_exact(&mut ct)
             .await
-            .map_err(|e| format!("TCP read frame: {e}"))?;
+            .map_err(|e| CryptoError::Io(format!("TCP read frame: {e}")))?;
         self.state.open_bytes(&ct)
     }
 
-    pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<T, String> {
+    pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<T, CryptoError> {
         let raw = self.recv_raw().await?;
-        cescord_proto::codec::decode_bounded(&raw, self.max_frame_len)
+        Ok(cescord_proto::codec::decode_bounded(
+            &raw,
+            self.max_frame_len,
+        )?)
     }
 }

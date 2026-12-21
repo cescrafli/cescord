@@ -1,11 +1,11 @@
 use crate::core::e2ee_ctrl::{
     drive_paced_e2ee_queues, ensure_channel_epoch, ingest_bundles_into_directory,
-    process_pending_kick_rotations, send_epoch_sync_request,
+    process_pending_kick_rotations, reconcile_prekey_with_server, send_epoch_sync_request,
 };
 use crate::core::frame_handlers::handle_server_frame;
 use crate::core::state::{
-    ActiveSession, AppController, DecodedImageReady, SessionMode, TofuConflict, UiViewState,
-    ViewMode,
+    ActiveSession, AppController, DecodedImageReady, E2eeSessionState, HistorySyncState,
+    ModerationState, SessionMode, TofuConflict, TransferState, UiViewState, ViewMode,
 };
 use crate::core::transfer_ctrl::{handle_bg_op_result, prune_stale_downloads, pump_download_queue};
 use crate::net::ClientEvent;
@@ -18,7 +18,7 @@ use cescord_proto::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 impl AppController {
     pub fn process_events(&mut self) -> (Vec<DecodedImageReady>, Vec<(String, Vec<u8>)>) {
@@ -42,8 +42,8 @@ impl AppController {
                     verified_safety_peers,
                     persisted_epoch_hashes,
                     persisted_epoch_prev_hashes,
-                    persisted_epoch_secrets,
                     persisted_edit_revisions,
+                    strict_ephemeral_fs,
                     ..
                 } => {
                     self.pending_identity = Some(*identity);
@@ -54,8 +54,8 @@ impl AppController {
                     self.pending_verified_safety = verified_safety_peers;
                     self.pending_epoch_hashes = persisted_epoch_hashes;
                     self.pending_epoch_prev_hashes = persisted_epoch_prev_hashes;
-                    self.pending_epoch_secrets = persisted_epoch_secrets;
                     self.pending_edit_revisions = persisted_edit_revisions;
+                    self.pending_strict_ephemeral_fs = strict_ephemeral_fs;
                 }
                 ClientEvent::Connected(conn) => {
                     if let SessionMode::Connected(ref mut sess) = self.session {
@@ -105,16 +105,13 @@ impl AppController {
                         && self.tofu_conflict.is_none()
                         && was_connected
                         && self.saved_session.is_some()
-                        && self.reconnect_attempts < 3
                     {
-                        let delay_secs = 2u64 << self.reconnect_attempts;
-                        self.reconnect_attempts += 1;
+                        let delay_secs = (2u64 << self.reconnect_attempts.min(5)).min(60);
+                        self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
                         self.next_reconnect_at =
                             Some(Instant::now() + Duration::from_secs(delay_secs));
-                        self.banner_message = Some((
-                            format!("{reason} — menyambung ulang dalam {delay_secs} dtk..."),
-                            true,
-                        ));
+                        self.banner_message =
+                            Some((format!("{reason} — reconnecting in {delay_secs}s..."), true));
                     } else if self.tofu_conflict.is_none() {
                         self.pending_auth = None;
                         self.banner_message = Some((reason, true));
@@ -128,11 +125,14 @@ impl AppController {
         }
 
         if let SessionMode::Connected(ref mut sess) = self.session {
-            sess.epoch_proposal_inflight
+            sess.e2ee
+                .epoch_proposal_inflight
                 .retain(|_, ts| ts.elapsed() < Duration::from_secs(6));
-            sess.last_epoch_sync_req
+            sess.e2ee
+                .last_epoch_sync_req
                 .retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(1));
-            sess.history_load_inflight
+            sess.history
+                .history_load_inflight
                 .retain(|_, ts| ts.elapsed() < Duration::from_secs(15));
             process_pending_kick_rotations(sess);
             drive_paced_e2ee_queues(sess);
@@ -156,12 +156,16 @@ impl AppController {
     }
 
     fn handle_auth_ok(&mut self, user: UserProfile, snapshot: ServerSnapshot) {
+        self.clear_password_buffers();
         self.pending_auth = None;
         self.tofu_conflict = None;
         let (Some(conn), Some(user_identity)) =
             (self.pending_conn.take(), self.pending_identity.take())
         else {
-            self.banner_message = Some(("Koneksi terputus saat init sesi E2EE.".into(), true));
+            self.banner_message = Some((
+                "Connection dropped while initializing E2EE session.".into(),
+                true,
+            ));
             self.session = SessionMode::Disconnected;
             return;
         };
@@ -185,8 +189,10 @@ impl AppController {
         let prekey_secrets = std::mem::take(&mut self.pending_prekey_secrets);
         let active_prekey = self.pending_active_prekey.take();
         let prekey_grace_count = std::mem::take(&mut self.pending_prekey_grace_count);
-        let persisted_epoch_secrets = std::mem::take(&mut self.pending_epoch_secrets);
         let persisted_edit_revisions = std::mem::take(&mut self.pending_edit_revisions);
+        let edit_revision_order = persisted_edit_revisions.keys().copied().collect();
+        let strict_ephemeral_fs = self.pending_strict_ephemeral_fs;
+        self.pending_strict_ephemeral_fs = false;
         ingest_bundles_into_directory(
             &snapshot.peer_bundles,
             &mut peer_trust,
@@ -202,25 +208,24 @@ impl AppController {
             .channels
             .iter()
             .find(|c| {
-                c.guild_id == selected_guild
-                    && c.kind == ChannelKind::WarungTeks
-                    && c.name == "general"
+                c.guild_id == selected_guild && c.kind == ChannelKind::Text && c.name == "general"
             })
             .or_else(|| {
                 snapshot
                     .channels
                     .iter()
-                    .find(|c| c.guild_id == selected_guild && c.kind == ChannelKind::WarungTeks)
+                    .find(|c| c.guild_id == selected_guild && c.kind == ChannelKind::Text)
             })
             .map(|c| c.id)
             .unwrap_or(1);
 
         let status_draft = user.status_line.clone();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        let (persist_done_tx, persist_done_rx) = watch::channel(0u64);
         let keyring = match ChannelKeyring::new() {
             Ok(k) => k,
             Err(e) => {
-                self.banner_message = Some((e, true));
+                self.banner_message = Some((e.to_string(), true));
                 self.session = SessionMode::Disconnected;
                 return;
             }
@@ -239,45 +244,75 @@ impl AppController {
             server_name: snapshot.server_name,
             me: user,
             user_identity,
-            invite_code: None,
-            banned_users: snapshot.banned_users,
-            prekey_secrets,
-            active_prekey,
-            prekey_grace_count,
-            keyring,
-            peer_trust,
-            verified_safety_peers,
-            epoch_hashes: persisted_hashes,
-            epoch_prev_hashes: persisted_prev_hashes,
-            epoch_rosters: HashMap::new(),
-            known_server_epochs,
-            persisted_epoch_secrets,
-            proposed_epoch_keys: HashMap::new(),
-            edit_revisions: persisted_edit_revisions,
             pending_banner_notice: None,
-            loaded_history_channels: HashSet::new(),
-            history_exhausted_channels: HashSet::new(),
-            history_load_inflight: HashMap::new(),
-            pending_epochs: HashMap::new(),
-            epoch_bridge_step: HashMap::new(),
-            stalled_epoch_bridges: HashMap::new(),
-            last_epoch_sync_req: HashMap::new(),
-            queued_epoch_syncs: VecDeque::new(),
-            last_paced_sync_at: now - Duration::from_secs(1),
-            equivocation_alerts: Vec::new(),
-            kicked_users: HashSet::new(),
-            pending_kick_rotations: HashMap::new(),
-            queued_kick_rotations: VecDeque::new(),
-            last_paced_rotation_at: now - Duration::from_secs(1),
-            epoch_proposal_inflight: HashMap::new(),
-            pending_epoch_rechecks: HashMap::new(),
-            pending_outgoing: HashMap::new(),
-            pending_decrypt_raw: Vec::new(),
-            pending_history_raw: HashMap::new(),
-            pending_edit_retries: Vec::new(),
-            history_seq_ledger: HashMap::new(),
-            pending_uploads: HashMap::new(),
-            attachment_keys: HashMap::new(),
+            e2ee: E2eeSessionState {
+                keyring,
+                peer_trust,
+                verified_safety_peers,
+                prekey_secrets,
+                active_prekey,
+                prekey_grace_count,
+                prekey_publish_confirmed: true,
+                last_prekey_publish_attempt: None,
+                strict_ephemeral_fs,
+                epoch_hashes: persisted_hashes,
+                epoch_prev_hashes: persisted_prev_hashes,
+                epoch_rosters: HashMap::new(),
+                known_server_epochs,
+                proposed_epoch_keys: HashMap::new(),
+                pending_epochs: HashMap::new(),
+                epoch_bridge_step: HashMap::new(),
+                stalled_epoch_bridges: HashMap::new(),
+                last_epoch_sync_req: HashMap::new(),
+                queued_epoch_syncs: VecDeque::new(),
+                last_paced_sync_at: now - Duration::from_secs(1),
+                pending_kick_rotations: HashMap::new(),
+                queued_kick_rotations: VecDeque::new(),
+                last_paced_rotation_at: now - Duration::from_secs(1),
+                epoch_proposal_inflight: HashMap::new(),
+                pending_epoch_rechecks: HashMap::new(),
+                persist_gen: 0,
+                persist_done_tx,
+                persist_done_rx,
+            },
+            history: HistorySyncState {
+                loaded_history_channels: HashSet::new(),
+                history_exhausted_channels: HashSet::new(),
+                history_load_inflight: HashMap::new(),
+                history_seq_ledger: HashMap::new(),
+                history_seq_order: VecDeque::new(),
+                edit_revisions: persisted_edit_revisions,
+                edit_revision_order,
+                pending_outgoing: HashMap::new(),
+                pending_decrypt_raw: Vec::new(),
+                pending_history_raw: HashMap::new(),
+                pending_edit_retries: Vec::new(),
+            },
+            transfers: TransferState {
+                next_transfer_id: 1,
+                pending_attachment: None,
+                pending_uploads: HashMap::new(),
+                attachment_keys: HashMap::new(),
+                attachment_key_order: VecDeque::new(),
+                requested_attachments: HashSet::new(),
+                wire_downloads_inflight: HashMap::new(),
+                download_queue: VecDeque::new(),
+                failed_attachments: HashMap::new(),
+                decrypting_attachments: HashSet::new(),
+                decoding_images: HashSet::new(),
+                undecodable_images: HashSet::new(),
+                inflight_downloads: HashMap::new(),
+                file_downloads: HashMap::new(),
+                file_download_order: VecDeque::new(),
+                pending_save_dialogs: HashSet::new(),
+            },
+            moderation: ModerationState {
+                invite_code: None,
+                banned_users: snapshot.banned_users,
+                kicked_users: HashSet::new(),
+                equivocation_alerts: Vec::new(),
+            },
+            ui: UiViewState::new(status_draft),
             guilds: snapshot.guilds,
             channels: snapshot.channels,
             users: snapshot.users,
@@ -301,19 +336,6 @@ impl AppController {
             latency_ms: 0,
             rekey_epoch: 0,
             voice: None,
-            next_transfer_id: 1,
-            pending_attachment: None,
-            requested_attachments: HashSet::new(),
-            wire_downloads_inflight: HashMap::new(),
-            download_queue: VecDeque::new(),
-            failed_attachments: HashMap::new(),
-            decrypting_attachments: HashSet::new(),
-            decoding_images: HashSet::new(),
-            undecodable_images: HashSet::new(),
-            inflight_downloads: HashMap::new(),
-            file_downloads: HashMap::new(),
-            file_download_order: VecDeque::new(),
-            pending_save_dialogs: HashSet::new(),
             next_paced_wakeup_at: None,
             self_initiated_dm: None,
             self_pending_create_guild: false,
@@ -321,8 +343,9 @@ impl AppController {
             bg_tx,
             bg_rx,
             wakeup: Arc::clone(&self.wakeup),
-            ui: UiViewState::new(status_draft),
         });
+
+        reconcile_prekey_with_server(&mut sess, &snapshot.peer_bundles);
 
         // Prioritize the currently selected channel immediately; pace remaining channels cleanly
         // so servers with >26 channels/DMs never trip the connection's initial burst quota.
@@ -333,21 +356,27 @@ impl AppController {
                 selected_has_epoch = true;
                 send_epoch_sync_request(&mut sess, cid, from_ep);
             } else {
-                sess.queued_epoch_syncs.push_back((cid, from_ep));
+                sess.e2ee.queued_epoch_syncs.push_back((cid, from_ep));
             }
         }
         if !selected_has_epoch {
             ensure_channel_epoch(&mut sess, selected_channel, false);
         }
-        if sess.loaded_history_channels.insert(selected_channel) {
-            sess.history_load_inflight.insert(selected_channel, now);
+        if sess
+            .history
+            .loaded_history_channels
+            .insert(selected_channel)
+        {
+            sess.history
+                .history_load_inflight
+                .insert(selected_channel, now);
             sess.conn.send(ControlClientFrame::LoadOlderMessages {
                 channel_id: selected_channel,
                 before_message_id: u64::MAX,
                 limit: 50,
             });
         }
-        if !sess.queued_epoch_syncs.is_empty() {
+        if !sess.e2ee.queued_epoch_syncs.is_empty() || !sess.e2ee.prekey_publish_confirmed {
             sess.schedule_paced_wakeup(Duration::from_millis(200));
         }
 

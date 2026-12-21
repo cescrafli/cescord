@@ -8,32 +8,32 @@ pub type EpochId = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
-    KetuaTongkrongan,
-    Hansip,
-    Warga,
+    Owner,
+    Moderator,
+    Member,
 }
 
 impl Role {
     pub fn label(self) -> &'static str {
         match self {
-            Self::KetuaTongkrongan => "Owner",
-            Self::Hansip => "Moderator",
-            Self::Warga => "Member",
+            Self::Owner => "Owner",
+            Self::Moderator => "Moderator",
+            Self::Member => "Member",
         }
     }
 
     pub fn can_manage_channels(self) -> bool {
-        matches!(self, Self::KetuaTongkrongan | Self::Hansip)
+        matches!(self, Self::Owner | Self::Moderator)
     }
 
     pub fn can_moderate_messages(self) -> bool {
-        matches!(self, Self::KetuaTongkrongan | Self::Hansip)
+        matches!(self, Self::Owner | Self::Moderator)
     }
 
     pub fn can_moderate_target(self, target: Self) -> bool {
         matches!(
             (self, target),
-            (Self::KetuaTongkrongan, Self::Hansip | Self::Warga) | (Self::Hansip, Self::Warga)
+            (Self::Owner, Self::Moderator | Self::Member) | (Self::Moderator, Self::Member)
         )
     }
 }
@@ -66,54 +66,49 @@ impl PresenceStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelKind {
-    WarungTeks,
-    WarungSuara,
+    Text,
+    Voice,
     DirectMessage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReactionKind {
-    Kwek,
-    Ngakak,
-    Turu,
-    Api,
+    Quack,
+    Laugh,
+    Sleep,
+    Fire,
 }
 
 impl ReactionKind {
-    pub const ALL: [ReactionKind; 4] = [Self::Kwek, Self::Ngakak, Self::Turu, Self::Api];
+    pub const ALL: [ReactionKind; 4] = [Self::Quack, Self::Laugh, Self::Sleep, Self::Fire];
 
     pub fn badge(self) -> &'static str {
         match self {
-            Self::Kwek => "Quack",
-            Self::Ngakak => "Haha",
-            Self::Turu => "Sleep",
-            Self::Api => "Fire",
+            Self::Quack => "Quack",
+            Self::Laugh => "Haha",
+            Self::Sleep => "Sleep",
+            Self::Fire => "Fire",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoundEffect {
-    Kwek,
-    TerompetGagal,
+    Quack,
+    SadHorn,
     Boing,
-    LaserKuantum,
+    QuantumZap,
 }
 
 impl SoundEffect {
-    pub const ALL: [SoundEffect; 4] = [
-        Self::Kwek,
-        Self::TerompetGagal,
-        Self::Boing,
-        Self::LaserKuantum,
-    ];
+    pub const ALL: [SoundEffect; 4] = [Self::Quack, Self::SadHorn, Self::Boing, Self::QuantumZap];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Kwek => "Quack!",
-            Self::TerompetGagal => "Sad Horn",
+            Self::Quack => "Quack!",
+            Self::SadHorn => "Sad Horn",
             Self::Boing => "Boing!",
-            Self::LaserKuantum => "Quantum Zap",
+            Self::QuantumZap => "Quantum Zap",
         }
     }
 }

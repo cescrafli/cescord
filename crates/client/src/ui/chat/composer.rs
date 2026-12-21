@@ -105,8 +105,8 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             TEXT_PRIMARY,
                         );
                         if attach.clicked() {
-                            let tid = sess.next_transfer_id;
-                            sess.next_transfer_id += 1;
+                            let tid = sess.transfers.next_transfer_id;
+                            sess.transfers.next_transfer_id += 1;
                             spawn_async_pick_and_upload(sess, tid);
                         }
 

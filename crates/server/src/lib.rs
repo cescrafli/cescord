@@ -1,6 +1,3 @@
-#[cfg(not(windows))]
-compile_error!("CesCord targets Windows exclusively.");
-
 pub mod audit;
 pub mod config;
 pub mod connection;
@@ -20,8 +17,8 @@ use crate::storage::ServerStorage;
 use crate::voice_relay::run_udp_relay;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{RwLock, Semaphore, watch};
@@ -77,30 +74,32 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
     let data_dir_for_open = config.data_dir.clone();
     let server_name = config.server_name.clone();
     let orphan_ttl = config.limits.orphan_blob_ttl_ms;
+    let max_orphan_per_user = config.limits.max_orphan_blob_bytes_per_user;
+    let max_total_disk = config.limits.max_total_blob_disk_bytes;
     let initial_invite = config.initial_invite_code.clone();
-    let dpapi_machine = config.dpapi_local_machine;
     let (storage, identity) = tokio::task::spawn_blocking(move || {
         ServerStorage::open_with_options(
             &data_dir_for_open,
             server_name,
             orphan_ttl,
             initial_invite,
-            dpapi_machine,
+            max_orphan_per_user,
+            max_total_disk,
         )
     })
     .await
-    .map_err(|e| format!("Gagal join storage init worker: {e}"))??;
+    .map_err(|e| format!("Failed to join storage init worker: {e}"))??;
     let fingerprint = identity.fingerprint();
 
     let tcp_listener = TcpListener::bind(config.tcp_bind)
         .await
-        .map_err(|e| format!("Gagal bind TCP {}: {e}", config.tcp_bind))?;
+        .map_err(|e| format!("Failed to bind TCP {}: {e}", config.tcp_bind))?;
     let tcp_addr = tcp_listener.local_addr().map_err(|e| e.to_string())?;
 
     let udp_socket = Arc::new(
         UdpSocket::bind(config.udp_bind)
             .await
-            .map_err(|e| format!("Gagal bind UDP {}: {e}", config.udp_bind))?,
+            .map_err(|e| format!("Failed to bind UDP {}: {e}", config.udp_bind))?,
     );
     let udp_port = udp_socket.local_addr().map_err(|e| e.to_string())?.port();
 
@@ -116,6 +115,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         limits: config.limits,
         allow_open_registration: config.allow_open_registration,
         global_upload_bytes_inflight: Arc::new(AtomicUsize::new(0)),
+        active_ips: Arc::new(StdMutex::new(HashMap::new())),
         connection_semaphore: Arc::new(Semaphore::new(max_conns)),
         argon2_semaphore: Arc::new(Semaphore::new(max_argon2)),
         handshake_semaphore: Arc::new(Semaphore::new(max_handshakes)),
@@ -140,7 +140,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
     let gc_state = Arc::clone(&state);
     let mut gc_shutdown = shutdown_rx;
     let gc_join = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
         loop {
             tokio::select! {

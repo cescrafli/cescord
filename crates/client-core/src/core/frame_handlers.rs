@@ -11,8 +11,8 @@ use crate::core::history_ctrl::{
 };
 use crate::core::state::{ActiveSession, AppController, SessionMode, ViewMode};
 use crate::core::transfer_ctrl::{
-    handle_attachment_uploaded, handle_download_chunk, handle_download_end, handle_download_failed,
-    handle_download_start,
+    fail_pending_outgoing_for_channel, handle_attachment_uploaded, handle_download_chunk,
+    handle_download_end, handle_download_failed, handle_download_start,
 };
 use crate::core::voice_ctrl::leave_voice_channel;
 use cescord_proto::{ActionErrorScope, ChannelId, ChannelKind, ControlServerFrame};
@@ -39,11 +39,15 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                 match scope {
                     ActionErrorScope::General => {}
                     ActionErrorScope::EpochProposal(cid) => {
-                        sess.epoch_proposal_inflight.remove(&cid);
+                        sess.e2ee.epoch_proposal_inflight.remove(&cid);
+                        let cur_ep = sess.e2ee.keyring.active_epoch(cid);
+                        if cur_ep == 0 || !sess.e2ee.keyring.has_live_sender_chain(cid, cur_ep) {
+                            fail_pending_outgoing_for_channel(sess, cid);
+                        }
                     }
                     ActionErrorScope::HistoryLoad(cid) => {
-                        sess.history_load_inflight.remove(&cid);
-                        sess.loaded_history_channels.remove(&cid);
+                        sess.history.history_load_inflight.remove(&cid);
+                        sess.history.loaded_history_channels.remove(&cid);
                     }
                     ActionErrorScope::CreateGuild => {
                         sess.self_pending_create_guild = false;
@@ -59,12 +63,12 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         }
         ControlServerFrame::InviteCodeInfo { invite_code } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.invite_code = Some(invite_code.as_str().to_string());
+                sess.moderation.invite_code = Some(invite_code.as_str().to_string());
             }
         }
         ControlServerFrame::BannedUsersUpdated(list) => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.banned_users = list;
+                sess.moderation.banned_users = list;
             }
         }
         ControlServerFrame::Kicked(reason) => {
@@ -78,23 +82,35 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         }
         ControlServerFrame::PeerBundleUpdated(bundle) => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.stalled_epoch_bridges.clear();
+                if bundle.user_id == sess.me.id
+                    && let Some(ref spk) = bundle.signed_prekey
+                    && sess
+                        .e2ee
+                        .active_prekey
+                        .as_ref()
+                        .is_some_and(|local| local.prekey_id == spk.prekey_id)
+                {
+                    sess.e2ee.prekey_publish_confirmed = true;
+                    sess.e2ee.last_prekey_publish_attempt = None;
+                }
+                sess.e2ee.stalled_epoch_bridges.clear();
                 let store = sess.trust_store.clone();
                 let scope = sess.server_scope.clone();
                 let rt_handle = sess.rt_handle.clone();
                 let vc = Arc::clone(&sess.conn.voice_crypto);
                 ingest_bundles_into_directory(
                     &[bundle],
-                    &mut sess.peer_trust,
-                    &mut sess.verified_safety_peers,
+                    &mut sess.e2ee.peer_trust,
+                    &mut sess.e2ee.verified_safety_peers,
                     &scope,
                     store.as_ref(),
                     Some(&rt_handle),
                     Some(&vc),
                 );
-                drain_pending_epochs(sess);
-                retry_pending_history_all(sess);
+                let transient = drain_pending_epochs(sess);
+                retry_pending_history_all(sess, &transient);
                 let retry_chs: Vec<ChannelId> = sess
+                    .history
                     .pending_decrypt_raw
                     .iter()
                     .map(|m| m.channel_id)
@@ -107,19 +123,20 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         ControlServerFrame::GroupEpochConfirmed(epoch) => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 let cid = epoch.proposal.channel_id;
-                sess.stalled_epoch_bridges.remove(&cid);
+                sess.e2ee.stalled_epoch_bridges.remove(&cid);
                 let ep_num = epoch.proposal.new_epoch;
-                sess.epoch_proposal_inflight.remove(&cid);
-                sess.known_server_epochs
+                sess.e2ee.epoch_proposal_inflight.remove(&cid);
+                sess.e2ee
+                    .known_server_epochs
                     .entry(cid)
                     .and_modify(|e| *e = (*e).max(ep_num))
                     .or_insert(ep_num);
-                apply_signed_epoch(sess, &epoch);
-                if let Some(force) = sess.pending_epoch_rechecks.remove(&cid) {
+                let transient = apply_signed_epoch(sess, &epoch, true);
+                if let Some(force) = sess.e2ee.pending_epoch_rechecks.remove(&cid) {
                     let _ = ensure_channel_epoch(sess, cid, force);
                 }
                 flush_pending_messages(sess, cid);
-                retry_pending_history(sess, cid);
+                retry_pending_history(sess, cid, &transient);
                 retry_pending_decrypts(sess, cid);
             }
         }
@@ -128,17 +145,19 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             active_epoch,
         } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.epoch_proposal_inflight.remove(&channel_id);
-                sess.stalled_epoch_bridges.remove(&channel_id);
+                sess.e2ee.epoch_proposal_inflight.remove(&channel_id);
+                sess.e2ee.stalled_epoch_bridges.remove(&channel_id);
                 let ep_num = active_epoch.proposal.new_epoch;
-                sess.known_server_epochs
+                sess.e2ee
+                    .known_server_epochs
                     .entry(channel_id)
                     .and_modify(|e| *e = (*e).max(ep_num))
                     .or_insert(ep_num);
-                apply_signed_epoch(sess, &active_epoch);
-                retry_pending_history(sess, channel_id);
+                let transient = apply_signed_epoch(sess, &active_epoch, true);
+                retry_pending_history(sess, channel_id, &transient);
                 retry_pending_decrypts(sess, channel_id);
                 let force = sess
+                    .e2ee
                     .pending_epoch_rechecks
                     .remove(&channel_id)
                     .unwrap_or(false);
@@ -150,15 +169,21 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         ControlServerFrame::ChannelEpochs { channel_id, epochs } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 let non_empty = !epochs.is_empty();
-                let req_start = sess.last_epoch_sync_req.get(&channel_id).map(|&(ep, _)| ep);
+                let req_start = sess
+                    .e2ee
+                    .last_epoch_sync_req
+                    .get(&channel_id)
+                    .map(|&(ep, _)| ep);
                 if let Some(max_ep) = epochs.iter().map(|e| e.proposal.new_epoch).max() {
-                    sess.known_server_epochs
+                    sess.e2ee
+                        .known_server_epochs
                         .entry(channel_id)
                         .and_modify(|e| *e = (*e).max(max_ep))
                         .or_insert(max_ep);
                 }
-                let allow_initial_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != channel_id);
-                ingest_epoch_batch_smart(
+                let allow_initial_anchor =
+                    sess.e2ee.epoch_hashes.keys().all(|(c, _)| *c != channel_id);
+                let transient = ingest_epoch_batch_smart(
                     sess,
                     channel_id,
                     &epochs,
@@ -167,7 +192,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                 );
                 request_next_epoch_page_if_needed(sess, channel_id, non_empty);
                 check_kick_rotation_after_sync(sess, channel_id);
-                retry_pending_history(sess, channel_id);
+                retry_pending_history(sess, channel_id, &transient);
                 retry_pending_decrypts(sess, channel_id);
                 flush_pending_messages(sess, channel_id);
             }
@@ -176,7 +201,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             if let SessionMode::Connected(ref mut sess) = ctrl.session
                 && user_id != sess.me.id
             {
-                sess.kicked_users.insert(user_id);
+                sess.moderation.kicked_users.insert(user_id);
                 rotate_channels_excluding_user(sess, user_id);
             }
         }
@@ -268,7 +293,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 let cid = ch.id;
                 if sess.self_pending_create_channel
-                    && ch.kind == ChannelKind::WarungTeks
+                    && ch.kind == ChannelKind::Text
                     && ch.guild_id == sess.selected_guild
                 {
                     sess.self_pending_create_channel = false;
@@ -287,7 +312,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         ControlServerFrame::PresenceDelta { user } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 if user.online {
-                    sess.kicked_users.remove(&user.id);
+                    sess.moderation.kicked_users.remove(&user.id);
                 }
                 if user.id == sess.me.id {
                     sess.me = user.clone();
@@ -305,15 +330,15 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             messages,
         } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.history_load_inflight.remove(&channel_id);
+                sess.history.history_load_inflight.remove(&channel_id);
                 if messages.is_empty() {
-                    sess.history_exhausted_channels.insert(channel_id);
+                    sess.history.history_exhausted_channels.insert(channel_id);
                 }
                 if !epochs.is_empty() || !messages.is_empty() {
-                    sess.stalled_epoch_bridges.remove(&channel_id);
+                    sess.e2ee.stalled_epoch_bridges.remove(&channel_id);
                 }
-                ingest_epoch_batch_smart(sess, channel_id, &epochs, false, None);
-                ingest_history_batch(sess, channel_id, messages);
+                let transient = ingest_epoch_batch_smart(sess, channel_id, &epochs, false, None);
+                ingest_history_batch(sess, channel_id, messages, &transient);
                 request_next_epoch_page_if_needed(sess, channel_id, true);
             }
         }
@@ -330,7 +355,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
             reason,
         } => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
-                sess.pending_uploads.remove(&transfer_id);
+                sess.transfers.pending_uploads.remove(&transfer_id);
             }
             ctrl.banner_message = Some((reason, true));
         }
@@ -372,25 +397,28 @@ fn handle_dm_opened(
     if !already_known {
         sess.channels.push(channel);
     }
-    sess.history_load_inflight.remove(&cid);
+    sess.history.history_load_inflight.remove(&cid);
 
-    let non_empty_ep = !epochs.is_empty();
-    if non_empty_ep {
+    let mut transient = std::collections::HashMap::new();
+    if !epochs.is_empty() {
         if let Some(max_ep) = epochs.iter().map(|e| e.proposal.new_epoch).max() {
-            sess.known_server_epochs
+            sess.e2ee
+                .known_server_epochs
                 .entry(cid)
                 .and_modify(|e| *e = (*e).max(max_ep))
                 .or_insert(max_ep);
         }
-        let allow_initial_anchor = sess.epoch_hashes.keys().all(|(c, _)| *c != cid);
-        ingest_epoch_batch_smart(sess, cid, &epochs, allow_initial_anchor, None);
+        let allow_initial_anchor = sess.e2ee.epoch_hashes.keys().all(|(c, _)| *c != cid);
+        transient = ingest_epoch_batch_smart(sess, cid, &epochs, allow_initial_anchor, None);
         request_next_epoch_page_if_needed(sess, cid, true);
     }
 
-    if !messages.is_empty() && (is_self_initiated || !sess.loaded_history_channels.contains(&cid)) {
-        sess.loaded_history_channels.insert(cid);
-        ingest_history_batch(sess, cid, messages);
-        retry_pending_history(sess, cid);
+    if !messages.is_empty()
+        && (is_self_initiated || !sess.history.loaded_history_channels.contains(&cid))
+    {
+        sess.history.loaded_history_channels.insert(cid);
+        ingest_history_batch(sess, cid, messages, &transient);
+        retry_pending_history(sess, cid, &transient);
     }
 
     if is_self_initiated {
@@ -410,38 +438,32 @@ fn handle_channel_deleted(sess: &mut ActiveSession, cid: ChannelId) {
     sess.channels.retain(|c| c.id != cid);
     sess.messages.remove(&cid);
     sess.unread_counts.remove(&cid);
-    sess.known_server_epochs.remove(&cid);
-    sess.loaded_history_channels.remove(&cid);
-    sess.history_exhausted_channels.remove(&cid);
-    sess.history_load_inflight.remove(&cid);
-    sess.epoch_bridge_step.remove(&cid);
-    sess.stalled_epoch_bridges.remove(&cid);
-    sess.queued_epoch_syncs.retain(|&(c, _)| c != cid);
-    sess.queued_kick_rotations.retain(|&(c, _)| c != cid);
-    sess.pending_outgoing.remove(&cid);
-    sess.epoch_proposal_inflight.remove(&cid);
-    sess.pending_epoch_rechecks.remove(&cid);
-    sess.last_epoch_sync_req.remove(&cid);
-    sess.pending_kick_rotations.remove(&cid);
-    sess.pending_history_raw.remove(&cid);
-    sess.pending_decrypt_raw.retain(|m| m.channel_id != cid);
-    sess.pending_edit_retries.retain(|e| e.channel_id != cid);
-    sess.history_seq_ledger.retain(|&(c, _, _, _), _| c != cid);
-    sess.edit_revisions.retain(|&(c, _), _| c != cid);
-    sess.proposed_epoch_keys.retain(|&(c, _, _), _| c != cid);
-    sess.persisted_epoch_secrets.retain(|&(c, _), _| c != cid);
+    sess.e2ee.known_server_epochs.remove(&cid);
+    sess.e2ee.epoch_bridge_step.remove(&cid);
+    sess.e2ee.stalled_epoch_bridges.remove(&cid);
+    sess.e2ee.queued_epoch_syncs.retain(|&(c, _)| c != cid);
+    sess.e2ee.queued_kick_rotations.retain(|&(c, _)| c != cid);
+    sess.e2ee.epoch_proposal_inflight.remove(&cid);
+    sess.e2ee.pending_epoch_rechecks.remove(&cid);
+    sess.e2ee.last_epoch_sync_req.remove(&cid);
+    sess.e2ee.pending_kick_rotations.remove(&cid);
+    sess.e2ee
+        .proposed_epoch_keys
+        .retain(|&(c, _, _), _| c != cid);
+    sess.history.retain_channel_only_not(cid);
     if sess
+        .transfers
         .pending_attachment
         .as_ref()
         .is_some_and(|(att_cid, _, _)| *att_cid == cid)
     {
-        sess.pending_attachment = None;
+        sess.transfers.pending_attachment = None;
     }
     if sess.selected_channel == cid {
         sess.selected_channel = sess
             .channels
             .iter()
-            .find(|c| c.guild_id == sess.selected_guild && c.kind == ChannelKind::WarungTeks)
+            .find(|c| c.guild_id == sess.selected_guild && c.kind == ChannelKind::Text)
             .map(|c| c.id)
             .unwrap_or(0);
     }

@@ -5,7 +5,7 @@ use cescord_crypto::auth::random_bytes;
 use cescord_crypto::e2ee_voice::{
     UdpVoiceReceiver, UdpVoiceSender, open_voice_e2ee_stateless, seal_voice_e2ee,
 };
-use cescord_crypto::group_keys::{ChannelEpochKey, ReplayMap, check_replay_map, commit_replay_map};
+use cescord_crypto::group_keys::{ReplayMap, VoiceEpochKey, check_replay_map, commit_replay_map};
 use cescord_crypto::identity::HybridUserIdentity;
 use cescord_proto::codec::{decode_voice_wire, encode_bounded};
 use cescord_proto::{
@@ -28,7 +28,7 @@ pub struct SharedVoiceCrypto {
     sender_instance_id: u64,
     active_channel: AtomicU64,
     active_epoch: AtomicU64,
-    keys: StdRwLock<HashMap<(ChannelId, EpochId), ChannelEpochKey>>,
+    keys: StdRwLock<HashMap<(ChannelId, EpochId), VoiceEpochKey>>,
     peer_ed25519_keys: StdRwLock<HashMap<UserId, [u8; 32]>>,
     min_live_epoch: StdRwLock<HashMap<ChannelId, EpochId>>,
     tx_seq: StdMutex<HashMap<(ChannelId, EpochId), u64>>,
@@ -38,7 +38,8 @@ pub struct SharedVoiceCrypto {
 
 impl SharedVoiceCrypto {
     pub fn new(my_user_id: UserId, sender_identity: HybridUserIdentity) -> Result<Self, String> {
-        let sender_instance_id = u64::from_le_bytes(random_bytes::<8>()?);
+        let sender_instance_id =
+            u64::from_le_bytes(random_bytes::<8>().map_err(|e| e.to_string())?);
         Ok(Self {
             my_user_id,
             sender_identity,
@@ -95,7 +96,7 @@ impl SharedVoiceCrypto {
         }
     }
 
-    pub fn install_epoch_key(&self, key: ChannelEpochKey) {
+    pub fn install_voice_key(&self, key: VoiceEpochKey) {
         let cid = key.channel_id;
         let ep = key.epoch;
         if let Ok(mut guard) = self.keys.write() {

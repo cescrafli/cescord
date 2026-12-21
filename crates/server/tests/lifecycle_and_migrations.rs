@@ -97,7 +97,7 @@ fn seed_legacy_db(path: &std::path::Path, version: Option<u32>, with_legacy_epoc
             guild_id: 1,
             category: "TEXT".into(),
             name: "general".into(),
-            kind: ChannelKind::WarungTeks,
+            kind: ChannelKind::Text,
             topic: "Old room".into(),
             dm_participants: None,
         };
@@ -117,7 +117,7 @@ fn seed_legacy_db(path: &std::path::Path, version: Option<u32>, with_legacy_epoc
                 timestamp_unix_ms: 1000,
                 edited_at_ms: None,
                 pinned: false,
-                body: "Selamat datang di v2".into(),
+                body: "Welcome v2".into(),
                 reply_to: None,
                 attachment: None,
                 reactions: vec![],
@@ -134,7 +134,7 @@ fn seed_legacy_db(path: &std::path::Path, version: Option<u32>, with_legacy_epoc
                 timestamp_unix_ms: 2000,
                 edited_at_ms: None,
                 pinned: false,
-                body: "plaintext message that must be purged on v5".into(),
+                body: "plaintext message that must be purged on v9".into(),
                 reply_to: None,
                 attachment: None,
                 reactions: vec![],
@@ -194,56 +194,23 @@ struct LegacyV7UserBundleSer {
     keys: PublicIdentityKeys,
 }
 
-#[derive(Serialize)]
-struct LegacyV7WrappedMemberKeySer {
-    recipient_id: u64,
-    recipient_fp: [u8; 32],
-    sender_x25519_epk: [u8; 32],
-    mlkem768_ct: Vec<u8>,
-    wrapped_epoch_secret: Vec<u8>,
-}
-
-#[derive(Serialize)]
-struct LegacyV7GroupEpochProposalSer {
-    channel_id: u64,
-    expected_prev_epoch: u64,
-    prev_epoch_hash: [u8; 32],
-    new_epoch: u64,
-    proposer_id: u64,
-    proposer_fp: [u8; 32],
-    roster_hash: [u8; 32],
-    envelopes: Vec<LegacyV7WrappedMemberKeySer>,
-    ed25519_sig: Vec<u8>,
-    mldsa65_sig: Vec<u8>,
-}
-
-#[derive(Serialize)]
-struct LegacyV7SignedGroupEpochSer {
-    proposal: LegacyV7GroupEpochProposalSer,
-    confirmed_at_ms: u64,
-}
-
 #[test]
-fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
+fn v2_v3_v5_and_v7_databases_plus_plaintext_key_migrate_to_v9_atomically() {
     let dir_v2 = TempDir::new("mig_v2");
     let v2_path = dir_v2.0.join("cescord_server_v2.redb");
     seed_legacy_db(&v2_path, None, false);
 
     let (storage_v2, _) = ServerStorage::open(&dir_v2.0, "MigratedV2".into(), 60_000)
-        .expect("v2 -> v8 migration must succeed");
-    assert!(dir_v2.0.join("cescord_server_v8.redb").exists());
-    assert!(!dir_v2.0.join("cescord_server_v8.redb.migrating").exists());
+        .expect("v2 -> v9 migration must succeed");
+    assert!(dir_v2.0.join("cescord_server_v9.redb").exists());
+    assert!(!dir_v2.0.join("cescord_server_v9.redb.migrating").exists());
 
     let msgs = storage_v2.messages().load_messages(2, None, 50).unwrap();
-    assert_eq!(
-        msgs.len(),
-        1,
-        "legacy plaintext user message should be removed"
-    );
+    assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].id, 1);
     assert!(matches!(
         &msgs[0].payload,
-        MessageBody::SystemNotice(txt) if txt == "Selamat datang di v2"
+        MessageBody::SystemNotice(txt) if txt == "Welcome v2"
     ));
 
     let dir_v3 = TempDir::new("mig_v3");
@@ -251,16 +218,16 @@ fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
     seed_legacy_db(&v3_path, Some(3), true);
 
     let (storage_v3, _) = ServerStorage::open(&dir_v3.0, "MigratedV3".into(), 60_000)
-        .expect("v3 -> v8 migration must succeed");
-    assert!(dir_v3.0.join("cescord_server_v8.redb").exists());
-    let epochs = storage_v3.epochs().load_channel_epochs(2, 0).unwrap();
+        .expect("v3 -> v9 migration must succeed");
+    assert!(dir_v3.0.join("cescord_server_v9.redb").exists());
     assert!(
-        epochs.is_empty(),
-        "v3 unchained epochs must reset cleanly for v8 hash-chain"
+        storage_v3
+            .epochs()
+            .load_channel_epochs(2, 0)
+            .unwrap()
+            .is_empty()
     );
 
-    // Verify v5 -> v8 migration preserves SystemNotice, clears legacy v5 unsigned E2EE messages,
-    // and auto-upgrades legacy 64-byte plaintext `server_identity.key` into DPAPI `CCSRVDP8U`.
     let dir_v5 = TempDir::new("mig_v5");
     let legacy_id = cescord_crypto::identity::HybridServerIdentity::generate().unwrap();
     let expected_fp = legacy_id.fingerprint();
@@ -317,26 +284,38 @@ fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
         w.commit().unwrap();
     }
 
-    let (storage_v8, upgraded_id) =
-        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v8 migration");
+    let (storage_v9, upgraded_id) =
+        ServerStorage::open(&dir_v5.0, "MigratedV5".into(), 60_000).expect("v5 -> v9 migration");
     assert_eq!(upgraded_id.fingerprint(), expected_fp);
     let key_bytes = fs::read(dir_v5.0.join("server_identity.key")).unwrap();
+    #[cfg(windows)]
     assert!(
-        key_bytes.starts_with(b"CCSRVDP8U"),
-        "legacy 64B server_identity.key must upgrade atomically to DPAPI CCSRVDP8U format"
+        key_bytes.starts_with(b"CCSRVDP9U"),
+        "legacy 64B server_identity.key must upgrade atomically to CurrentUser DPAPI CCSRVDP9U"
     );
-    assert!(!storage_v8.users().get_invite_code().unwrap().is_empty());
-    let v8_msgs = storage_v8.messages().load_messages(2, None, 50).unwrap();
-    assert_eq!(v8_msgs.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(key_bytes.starts_with(b"CCSRVUX9!") || key_bytes.starts_with(b"CCSRVPW9!"));
+        let mode = fs::metadata(dir_v5.0.join("server_identity.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "Unix server_identity.key must have 0600 mode");
+    }
+    assert!(!storage_v9.users().get_invite_code().unwrap().is_empty());
+    let v9_msgs = storage_v9.messages().load_messages(2, None, 50).unwrap();
+    assert_eq!(v9_msgs.len(), 1);
     assert!(matches!(
-        &v8_msgs[0].payload,
+        &v9_msgs[0].payload,
         MessageBody::SystemNotice(txt) if txt == "Keep v5 notice"
     ));
 
     drop(storage_v2);
     drop(storage_v3);
-    drop(storage_v8);
-    let check_db = Database::open(dir_v5.0.join("cescord_server_v8.redb")).unwrap();
+    drop(storage_v9);
+    let check_db = Database::open(dir_v5.0.join("cescord_server_v9.redb")).unwrap();
     let r = check_db.begin_read().unwrap();
     let meta = r.open_table(META_TABLE).unwrap();
     let ver_bytes = meta.get("schema_version").unwrap().unwrap();
@@ -346,22 +325,12 @@ fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
     drop(r);
     drop(check_db);
 
-    // Explicit v7 -> v8 upgrade converts legacy v7 UserPublicBundle & SignedGroupEpoch preserving epoch chain!
+    // Explicit v7 -> v9 upgrade converts legacy v7 UserPublicBundle (with signed_prekey: None)
+    // and clears incompatible pre-v9 epoch rows cleanly.
     let dir_v7 = TempDir::new("mig_v7");
     let v7_path = dir_v7.0.join("cescord_server_v7.redb");
-    seed_legacy_db(&v7_path, Some(7), false);
+    seed_legacy_db(&v7_path, Some(7), true);
     let signer = HybridUserIdentity::generate().unwrap();
-    let (_, spk_v8) = generate_signed_prekey(&signer, 1, 1_700_000_000_000).unwrap();
-    let (_, prop1) = create_epoch_proposal(
-        &signer,
-        1,
-        2,
-        0,
-        [0u8; 32],
-        1,
-        &[(1, signer.public_keys(), spk_v8)],
-    )
-    .unwrap();
     {
         let db7 = Database::open(&v7_path).unwrap();
         let w = db7.begin_write().unwrap();
@@ -377,39 +346,6 @@ fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
             ub_tbl
                 .insert(1, postcard::to_allocvec(&old_b).unwrap().as_slice())
                 .unwrap();
-        }
-        {
-            let mut ep_tbl = w.open_table(CHANNEL_EPOCHS_TABLE).unwrap();
-            let signed1 = LegacyV7SignedGroupEpochSer {
-                proposal: LegacyV7GroupEpochProposalSer {
-                    channel_id: prop1.channel_id,
-                    expected_prev_epoch: prop1.expected_prev_epoch,
-                    prev_epoch_hash: prop1.prev_epoch_hash,
-                    new_epoch: prop1.new_epoch,
-                    proposer_id: prop1.proposer_id,
-                    proposer_fp: prop1.proposer_fp,
-                    roster_hash: prop1.roster_hash,
-                    envelopes: prop1
-                        .envelopes
-                        .into_iter()
-                        .map(|e| LegacyV7WrappedMemberKeySer {
-                            recipient_id: e.recipient_id,
-                            recipient_fp: e.recipient_fp,
-                            sender_x25519_epk: e.sender_x25519_epk,
-                            mlkem768_ct: e.mlkem768_ct,
-                            wrapped_epoch_secret: e.wrapped_epoch_secret,
-                        })
-                        .collect(),
-                    ed25519_sig: prop1.ed25519_sig,
-                    mldsa65_sig: prop1.mldsa65_sig,
-                },
-                confirmed_at_ms: 1234,
-            };
-            ep_tbl
-                .insert((2, 1), postcard::to_allocvec(&signed1).unwrap().as_slice())
-                .unwrap();
-            let mut act_tbl = w.open_table(CHANNEL_ACTIVE_EPOCH_TABLE).unwrap();
-            act_tbl.insert(2, 1u64).unwrap();
         }
         {
             let mut mt = w.open_table(MESSAGES_TABLE).unwrap();
@@ -431,11 +367,16 @@ fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
         w.commit().unwrap();
     }
     let (storage_from_v7, _) =
-        ServerStorage::open(&dir_v7.0, "MigratedV7".into(), 60_000).expect("v7 -> v8 migration");
-    assert!(dir_v7.0.join("cescord_server_v8.redb").exists());
-    let upgraded_eps = storage_from_v7.epochs().load_channel_epochs(2, 1).unwrap();
-    assert_eq!(upgraded_eps.len(), 1);
-    assert_eq!(upgraded_eps[0].proposal.envelopes[0].recipient_prekey_id, 0);
+        ServerStorage::open(&dir_v7.0, "MigratedV7".into(), 60_000).expect("v7 -> v9 migration");
+    assert!(dir_v7.0.join("cescord_server_v9.redb").exists());
+    assert!(
+        storage_from_v7
+            .epochs()
+            .load_channel_epochs(2, 1)
+            .unwrap()
+            .is_empty(),
+        "pre-v9 epochs must reset cleanly on v9 migration"
+    );
     assert!(
         storage_from_v7
             .users()
@@ -457,9 +398,19 @@ fn v2_v3_v5_v6_and_v7_databases_plus_plaintext_key_migrate_to_v8_atomically() {
 }
 
 #[test]
-fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
+fn orphan_blob_gc_quotas_cascade_channel_delete_and_audit_rotation() {
+    use cescord_server::audit::{SecurityAuditLog, SecurityEventKind};
+
     let dir = TempDir::new("blob_gc");
-    let (storage, _) = ServerStorage::open(&dir.0, "BlobGC".into(), 3_600_000).unwrap();
+    let (storage, _) = ServerStorage::open_with_options(
+        &dir.0,
+        "BlobGC".into(),
+        300_000,
+        None,
+        1024, // 1 KiB per-user orphan quota for quota test
+        2048, // 2 KiB total disk quota
+    )
+    .unwrap();
     let alice = HybridUserIdentity::generate().unwrap();
     let (_, alice_spk) = generate_signed_prekey(&alice, 1, 1_700_000_000_000).unwrap();
     let t_hash = [7u8; 32];
@@ -469,7 +420,7 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         .register_user(
             "alice",
             "Alice",
-            "PasswordKuat!1",
+            "StrongPassword!1",
             "",
             false,
             [250, 200, 30],
@@ -503,6 +454,24 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         }
     }
     let epoch_key = latest_key.unwrap();
+
+    // Per-user orphan blob quota must reject > 1 KiB unattached blob.
+    let big_orphan = vec![0x99u8; 1200];
+    let big_h = *blake3::hash(&big_orphan).as_bytes();
+    assert!(
+        storage
+            .blobs()
+            .store_blob(
+                2,
+                alice_prof.id,
+                "too_big.bin",
+                "application/octet-stream",
+                big_h,
+                &big_orphan,
+            )
+            .is_err(),
+        "orphan blob exceeding per-user quota must be rejected"
+    );
 
     let (ct_a, fk_a, fn_a) =
         encrypt_attachment_bytes(b"referenced payload", 2, alice_prof.id).unwrap();
@@ -549,8 +518,7 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         &epoch_key,
         &alice,
         alice_prof.id,
-        0xABCD,
-        1,
+        0,
         1_700_000_000_001,
         ChatOpContext::New,
         &plain,
@@ -562,30 +530,18 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         .add_encrypted_message(2, &alice_prof, env, vec![hash_a])
         .unwrap();
 
-    // Slim v6 snapshot: carries only active epoch IDs per channel without serialized epoch blobs.
     let snap = storage
         .build_snapshot_for_user(alice_prof.id, vec![alice_prof.clone()])
         .unwrap();
-    assert!(
-        snap.active_channel_epochs.contains(&(2, 20)),
-        "slim snapshot must advertise active epoch 20 for channel 2"
-    );
-    assert!(
-        postcard::to_allocvec(&snap).unwrap().len() < MAX_SERVER_FRAME_LEN,
-        "snapshot must fit comfortably inside MAX_SERVER_FRAME_LEN"
-    );
+    assert!(snap.active_channel_epochs.contains(&(2, 20)));
+    assert!(postcard::to_allocvec(&snap).unwrap().len() < MAX_SERVER_FRAME_LEN);
 
-    // Byte-bounded epoch pagination caps batch size while always returning >= 1 epoch.
     let bounded_eps = storage
         .epochs()
         .load_channel_epochs_byte_bounded(2, 1, 256, 64)
         .unwrap();
-    assert!(
-        !bounded_eps.is_empty() && bounded_eps.len() < 20,
-        "byte-bounded loader must return partial page rather than all 20 epochs"
-    );
+    assert!(!bounded_eps.is_empty() && bounded_eps.len() < 20);
 
-    // Overwrite corrupt/truncated `.bin` blob on disk cleanly (verifies MoveFileExW replace existing).
     let (ct_overwrite, _, _) =
         encrypt_attachment_bytes(b"overwrite check", 2, alice_prof.id).unwrap();
     let hash_ov = *blake3::hash(&ct_overwrite).as_bytes();
@@ -608,7 +564,6 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         .unwrap();
     assert_eq!(storage.blobs().load_blob(&hash_ov).unwrap().1, ct_overwrite);
 
-    // Run orphan GC with 0ms max age -> Blob B & overwrite removed, Blob A preserved!
     let removed = storage.blobs().gc_orphan_blobs(0).unwrap();
     assert_eq!(removed, 2);
     assert!(storage.blobs().load_blob(&hash_a).is_ok());
@@ -627,13 +582,9 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
         .blobs()
         .delete_if_unreferenced(&freed_hashes)
         .unwrap();
-    assert!(
-        !disk_a.exists(),
-        "deleted message blob file must be unlinked from disk"
-    );
+    assert!(!disk_a.exists());
     assert!(storage.blobs().load_blob(&hash_a).is_err());
 
-    // Cascade channel delete removes channel epochs & messages.
     let _ = storage.topology().delete_channel(2).unwrap();
     assert!(
         storage
@@ -641,6 +592,22 @@ fn orphan_blob_gc_cascade_channel_delete_and_snapshot_pagination() {
             .load_channel_epochs(2, 0)
             .unwrap()
             .is_empty()
+    );
+
+    // Audit log rotation test (small threshold 256 bytes)
+    let audit_path = dir.0.join("security_audit.jsonl");
+    let audit = SecurityAuditLog::with_jsonl_file_max_bytes(audit_path.clone(), 256);
+    for idx in 0..10 {
+        audit.record(
+            SecurityEventKind::AuthFailed,
+            format!("rotation test event #{idx} with padding payload"),
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let rotated_path = PathBuf::from(format!("{}.1", audit_path.display()));
+    assert!(
+        rotated_path.exists(),
+        "security_audit.jsonl must rotate to .1 once size limit is exceeded"
     );
 
     let _check_types: Option<(EncryptedChatMessage, SignedGroupEpoch)> = None;

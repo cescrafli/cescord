@@ -71,12 +71,14 @@ where
         SessionMode::Connected(s) => format!(
             "Connected(uid={}, ep2={:?}, roster2={:?}, known={:?}, inflight={:?}, pending={:?}, eq_alerts={:?}, banner={:?})",
             s.me.id,
-            s.keyring.active_epoch(2),
-            s.epoch_rosters.get(&(2, s.keyring.active_epoch(2))),
-            s.known_server_epochs,
-            s.epoch_proposal_inflight.keys().collect::<Vec<_>>(),
-            s.pending_epochs.keys().collect::<Vec<_>>(),
-            s.equivocation_alerts,
+            s.e2ee.keyring.active_epoch(2),
+            s.e2ee
+                .epoch_rosters
+                .get(&(2, s.e2ee.keyring.active_epoch(2))),
+            s.e2ee.known_server_epochs,
+            s.e2ee.epoch_proposal_inflight.keys().collect::<Vec<_>>(),
+            s.e2ee.pending_epochs.keys().collect::<Vec<_>>(),
+            s.moderation.equivocation_alerts,
             ctrl.banner_message
         ),
     };
@@ -105,15 +107,20 @@ pub fn peer_recipient(
         (
             uid,
             sess.user_identity.public_keys(),
-            sess.active_prekey
+            sess.e2ee
+                .active_prekey
                 .clone()
                 .expect("connected session must have active_prekey"),
         )
     } else {
         (
             uid,
-            sess.peer_trust.get_verified_keys(uid).unwrap().clone(),
-            sess.peer_trust.get_verified_prekey(uid).unwrap().clone(),
+            sess.e2ee.peer_trust.get_verified_keys(uid).unwrap().clone(),
+            sess.e2ee
+                .peer_trust
+                .get_verified_prekey(uid)
+                .unwrap()
+                .clone(),
         )
     }
 }

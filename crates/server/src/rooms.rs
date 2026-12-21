@@ -8,7 +8,7 @@ use cescord_proto::{
     ChannelId, ChannelInfo, ControlServerFrame, Role, UserId, UserProfile, UserPublicBundle,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Instant;
@@ -16,9 +16,29 @@ use tokio::sync::{Notify, RwLock, Semaphore, mpsc};
 
 pub fn role_rank(role: Role) -> u8 {
     match role {
-        Role::KetuaTongkrongan => 3,
-        Role::Hansip => 2,
-        Role::Warga => 1,
+        Role::Owner => 3,
+        Role::Moderator => 2,
+        Role::Member => 1,
+    }
+}
+
+/// RAII guard decrementing an IP's active connection counter on disconnect/drop.
+pub struct IpConnectionGuard {
+    active_ips: Arc<StdMutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active_ips.lock()
+            && let Some(cnt) = map.get_mut(&self.ip)
+        {
+            if *cnt <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 }
 
@@ -184,66 +204,66 @@ impl OutboundTx {
         let bulk_cap = MAX_CONN_OUTBOUND_BYTES / 2;
         for _ in 0..1200 {
             if self.evict.is_evicted() {
-                return Err("Koneksi telah dihentikan.".into());
+                return Err("Connection terminated.".into());
             }
             match self.try_send_capped(frame, bulk_cap) {
                 Ok(()) => return Ok(()),
                 Err(err) => match *err {
                     mpsc::error::TrySendError::Closed(_) => {
-                        return Err("Saluran kirim klien ditutup.".into());
+                        return Err("Client outbound channel closed.".into());
                     }
                     mpsc::error::TrySendError::Full(f) => {
                         frame = f;
                         tokio::select! {
-                            _ = self.evict.notified() => return Err("Koneksi dieviksi.".into()),
+                            _ = self.evict.notified() => return Err("Connection evicted.".into()),
                             _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
                         }
                     }
                 },
             }
         }
-        Err("Unduhan dihentikan karena batas waktu antrean koneksi lambat (30 detik).".into())
+        Err("Download cancelled after 30s slow-connection queue timeout.".into())
     }
 
     pub async fn send_non_evicting(&self, mut frame: ControlServerFrame) -> Result<(), String> {
         for _ in 0..20 {
             if self.evict.is_evicted() {
-                return Err("Koneksi telah dihentikan.".into());
+                return Err("Connection terminated.".into());
             }
             match self.try_send(frame) {
                 Ok(()) => return Ok(()),
                 Err(err) => match *err {
                     mpsc::error::TrySendError::Closed(_) => {
-                        return Err("Saluran kirim klien ditutup.".into());
+                        return Err("Client outbound channel closed.".into());
                     }
                     mpsc::error::TrySendError::Full(f) => {
                         frame = f;
                         tokio::select! {
-                            _ = self.evict.notified() => return Err("Koneksi dieviksi.".into()),
+                            _ = self.evict.notified() => return Err("Connection evicted.".into()),
                             _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
                         }
                     }
                 },
             }
         }
-        Err("Antrean kirim klien penuh saat mencoba mengirim notifikasi non-fatal.".into())
+        Err("Client outbound queue full while sending non-fatal notice.".into())
     }
 
     pub async fn send(&self, mut frame: ControlServerFrame) -> Result<(), String> {
         for _ in 0..80 {
             if self.evict.is_evicted() {
-                return Err("Koneksi telah dihentikan.".into());
+                return Err("Connection terminated.".into());
             }
             match self.try_send(frame) {
                 Ok(()) => return Ok(()),
                 Err(err) => match *err {
                     mpsc::error::TrySendError::Closed(_) => {
-                        return Err("Saluran kirim klien ditutup.".into());
+                        return Err("Client outbound channel closed.".into());
                     }
                     mpsc::error::TrySendError::Full(f) => {
                         frame = f;
                         tokio::select! {
-                            _ = self.evict.notified() => return Err("Koneksi dieviksi.".into()),
+                            _ = self.evict.notified() => return Err("Connection evicted.".into()),
                             _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
                         }
                     }
@@ -251,7 +271,7 @@ impl OutboundTx {
             }
         }
         self.evict.trigger();
-        Err("Antrean kirim klien melampaui batas 4 MiB (slow consumer).".into())
+        Err("Client outbound queue exceeded 4 MiB limit (slow consumer).".into())
     }
 }
 
@@ -329,6 +349,7 @@ pub struct SharedState {
     pub limits: ServerLimits,
     pub allow_open_registration: bool,
     pub global_upload_bytes_inflight: Arc<AtomicUsize>,
+    pub active_ips: Arc<StdMutex<HashMap<IpAddr, usize>>>,
     pub connection_semaphore: Arc<Semaphore>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub handshake_semaphore: Arc<Semaphore>,
@@ -339,6 +360,20 @@ pub struct SharedState {
 }
 
 impl SharedState {
+    pub fn try_acquire_ip_slot(&self, ip: IpAddr) -> Option<IpConnectionGuard> {
+        let cap = self.limits.max_connections_per_ip.max(1);
+        let mut map = self.active_ips.lock().ok()?;
+        let cnt = map.entry(ip).or_insert(0);
+        if *cnt >= cap {
+            return None;
+        }
+        *cnt += 1;
+        Some(IpConnectionGuard {
+            active_ips: Arc::clone(&self.active_ips),
+            ip,
+        })
+    }
+
     pub async fn set_peer_voice_channel(
         &self,
         sess_id: u64,
@@ -349,8 +384,8 @@ impl SharedState {
         if prev_ch == next_ch {
             return;
         }
-        peer.set_voice_channel(next_ch);
         let mut rooms = self.udp_rooms.write().await;
+        peer.set_voice_channel(next_ch);
         if let Some(old_cid) = prev_ch
             && let Some(list) = rooms.get_mut(&old_cid)
         {
@@ -372,8 +407,8 @@ impl SharedState {
         if let Some(peer) = removed
             && let Some(cid) = peer.voice_channel()
         {
-            peer.set_voice_channel(None);
             let mut rooms = self.udp_rooms.write().await;
+            peer.set_voice_channel(None);
             if let Some(list) = rooms.get_mut(&cid) {
                 list.retain(|&id| id != sess_id);
                 if list.is_empty() {
@@ -382,6 +417,7 @@ impl SharedState {
             }
         }
     }
+
     pub async fn active_client_count(&self) -> usize {
         self.clients.read().await.len()
     }
@@ -532,9 +568,27 @@ impl SharedState {
         }
     }
 
+    /// Atomically evicts users from a deleted voice channel while holding `udp_rooms` write lock
+    /// so concurrent `JoinVoice` cannot insert a zombie peer into the removed room.
     pub async fn evict_users_from_deleted_voice_channel(self: &Arc<Self>, channel_id: ChannelId) {
         let mut affected_users = Vec::new();
         {
+            let mut rooms = self.udp_rooms.write().await;
+            let evicted_sids = rooms.remove(&channel_id).unwrap_or_default();
+            if !evicted_sids.is_empty() {
+                let peers = self.udp_peers.read().await;
+                for sid in evicted_sids {
+                    if let Some(p) = peers.get(&sid) {
+                        p.set_voice_channel(None);
+                    }
+                }
+            }
+            let peers = self.udp_peers.read().await;
+            for p in peers.values() {
+                if p.voice_channel() == Some(channel_id) {
+                    p.set_voice_channel(None);
+                }
+            }
             let mut clients = self.clients.write().await;
             for c in clients.values_mut() {
                 if c.profile.voice_channel == Some(channel_id) {
@@ -542,18 +596,6 @@ impl SharedState {
                     if !affected_users.contains(&c.profile.id) {
                         affected_users.push(c.profile.id);
                     }
-                }
-            }
-        }
-        {
-            let mut rooms = self.udp_rooms.write().await;
-            rooms.remove(&channel_id);
-        }
-        {
-            let peers = self.udp_peers.read().await;
-            for p in peers.values() {
-                if p.voice_channel() == Some(channel_id) {
-                    p.set_voice_channel(None);
                 }
             }
         }
@@ -584,7 +626,7 @@ impl SharedState {
             SecurityEventKind::UserKicked,
             format!("UID {target_user_id} kicked & banned by {actor_name}: {reason}"),
         );
-        let kicked_msg = format!("Anda dikeluarkan & diblokir oleh {actor_name}: {reason}");
+        let kicked_msg = format!("You were kicked and banned by {actor_name}: {reason}");
         let victim_handles: Vec<(OutboundTx, Arc<ClientEvictSignal>)> = {
             let mut clients = self.clients.write().await;
             let keys: Vec<u64> = clients

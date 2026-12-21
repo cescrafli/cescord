@@ -1,6 +1,7 @@
 use crate::storage::schema::{
-    BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, MESSAGES_TABLE,
-    MSG_BLOBS_TABLE, StoredUser, USERS_TABLE, alloc_id, encode_row, now_unix_ms,
+    ATTACHMENTS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE,
+    MESSAGES_TABLE, MSG_BLOBS_TABLE, ORPHAN_BLOBS_BY_USER_TABLE, StoredBlobRecord, StoredUser,
+    USERS_TABLE, alloc_id, encode_row, now_unix_ms,
 };
 use cescord_proto::codec::validate_chat_payload;
 use cescord_proto::{
@@ -22,16 +23,15 @@ impl<'a> MessagesRepo<'a> {
         envelope: EncryptedChatPayload,
         blob_hashes: Vec<[u8; 32]>,
     ) -> Result<(ChannelInfo, EncryptedChatMessage), String> {
-        let msg_check = "Pesan E2EE wajib memakai Channel Epoch Key >= 1.";
-        validate_chat_payload(&envelope)?;
+        validate_chat_payload(&envelope).map_err(|e| e.to_string())?;
         if envelope.edit_revision != 0 {
-            return Err("Pesan baru wajib memiliki edit_revision == 0.".into());
+            return Err("New messages must have edit_revision == 0.".into());
         }
         if envelope.epoch == 0 {
-            return Err(msg_check.into());
+            return Err("E2EE messages require Channel Epoch Key >= 1.".into());
         }
         if blob_hashes.len() > MAX_BLOBS_PER_MESSAGE {
-            return Err("Jumlah lampiran per pesan melebihi batas.".into());
+            return Err("Attachment count per message exceeds limit.".into());
         }
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let ch: ChannelInfo = {
@@ -41,11 +41,11 @@ impl<'a> MessagesRepo<'a> {
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+                .ok_or_else(|| "Channel not found.".to_string())?;
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
         };
         if !ch.allows_user(sender.id) {
-            return Err("Anda bukan anggota percakapan DM ini.".into());
+            return Err("You are not a member of this direct message.".into());
         }
         {
             let epochs = write_txn
@@ -56,7 +56,7 @@ impl<'a> MessagesRepo<'a> {
                 .map_err(|e| e.to_string())?
                 .is_none()
             {
-                return Err("Epoch kunci pesan belum terdaftar di channel ini.".into());
+                return Err("Message epoch key is not registered for this channel.".into());
             }
             if !blob_hashes.is_empty() {
                 let bch = write_txn
@@ -68,7 +68,7 @@ impl<'a> MessagesRepo<'a> {
                         .map_err(|e| e.to_string())?
                         .is_none()
                     {
-                        return Err("Lampiran pesan belum diunggah ke channel ini.".into());
+                        return Err("Message attachment was not uploaded to this channel.".into());
                     }
                 }
             }
@@ -105,10 +105,21 @@ impl<'a> MessagesRepo<'a> {
                 let mut brefs = write_txn
                     .open_table(BLOB_REFS_TABLE)
                     .map_err(|e| e.to_string())?;
+                let att_tbl = write_txn
+                    .open_table(ATTACHMENTS_TABLE)
+                    .map_err(|e| e.to_string())?;
+                let mut orphans = write_txn
+                    .open_table(ORPHAN_BLOBS_BY_USER_TABLE)
+                    .map_err(|e| e.to_string())?;
                 for h in &blob_hashes {
                     brefs
                         .insert((h, channel_id, msg_id), ())
                         .map_err(|e| e.to_string())?;
+                    if let Some(raw) = att_tbl.get(h).map_err(|e| e.to_string())?
+                        && let Ok(rec) = postcard::from_bytes::<StoredBlobRecord>(raw.value())
+                    {
+                        let _ = orphans.remove((rec.uploader_id, h));
+                    }
                 }
             }
         }
@@ -123,12 +134,12 @@ impl<'a> MessagesRepo<'a> {
         actor: &UserProfile,
         envelope: EncryptedChatPayload,
     ) -> Result<(ChannelInfo, u64), String> {
-        validate_chat_payload(&envelope)?;
+        validate_chat_payload(&envelope).map_err(|e| e.to_string())?;
         if envelope.edit_revision == 0 {
-            return Err("Edit pesan wajib memiliki edit_revision >= 1.".into());
+            return Err("Message edits must have edit_revision >= 1.".into());
         }
         if envelope.epoch == 0 {
-            return Err("Edit pesan E2EE wajib memakai Channel Epoch Key >= 1.".into());
+            return Err("E2EE edits require Channel Epoch Key >= 1.".into());
         }
         let edited_at = now_unix_ms();
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -139,11 +150,11 @@ impl<'a> MessagesRepo<'a> {
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+                .ok_or_else(|| "Channel not found.".to_string())?;
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
         };
         if !ch.allows_user(actor.id) {
-            return Err("Tidak punya akses ke channel ini.".into());
+            return Err("You do not have access to this channel.".into());
         }
         {
             let epochs = write_txn
@@ -154,7 +165,7 @@ impl<'a> MessagesRepo<'a> {
                 .map_err(|e| e.to_string())?
                 .is_none()
             {
-                return Err("Epoch kunci edit belum terdaftar di channel ini.".into());
+                return Err("Edit epoch key is not registered for this channel.".into());
             }
         }
         {
@@ -164,23 +175,21 @@ impl<'a> MessagesRepo<'a> {
             let raw = msgs
                 .get((channel_id, message_id))
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Pesan tidak ditemukan.".to_string())?;
+                .ok_or_else(|| "Message not found.".to_string())?;
             let mut msg: EncryptedChatMessage =
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
             if msg.sender_id != actor.id || msg.sender_id == 0 {
-                return Err("Hanya pengirim asli yang dapat mengedit pesan.".into());
+                return Err("Only the original sender can edit this message.".into());
             }
             let prev_rev = match &msg.payload {
                 MessageBody::E2ee(prev) => prev.edit_revision,
                 MessageBody::SystemNotice(_) => {
-                    return Err("Pesan sistem tidak dapat diedit.".into());
+                    return Err("System notices cannot be edited.".into());
                 }
             };
             if envelope.edit_revision <= prev_rev {
-                return Err(
-                    "Revisi edit pesan harus lebih tinggi daripada versi sebelumnya.".into(),
-                );
+                return Err("Edit revision must strictly exceed the previous revision.".into());
             }
             msg.payload = MessageBody::E2ee(envelope);
             msg.edited_at_ms = Some(edited_at);
@@ -206,11 +215,11 @@ impl<'a> MessagesRepo<'a> {
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+                .ok_or_else(|| "Channel not found.".to_string())?;
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
         };
         if !ch.allows_user(actor.id) {
-            return Err("Tidak punya akses ke channel ini.".into());
+            return Err("You do not have access to this channel.".into());
         }
         let new_pinned = {
             let mut msgs = write_txn
@@ -219,7 +228,7 @@ impl<'a> MessagesRepo<'a> {
             let raw = msgs
                 .get((channel_id, message_id))
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Pesan tidak ditemukan.".to_string())?;
+                .ok_or_else(|| "Message not found.".to_string())?;
             let mut msg: EncryptedChatMessage =
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
@@ -227,7 +236,7 @@ impl<'a> MessagesRepo<'a> {
                 && msg.sender_id != actor.id
                 && !actor.role.can_moderate_messages()
             {
-                return Err("Hanya pengirim atau Moderator/Owner yang dapat pin pesan.".into());
+                return Err("Only the sender, Moderator, or Owner can pin messages.".into());
             }
             msg.pinned = !msg.pinned;
             let p = msg.pinned;
@@ -240,7 +249,6 @@ impl<'a> MessagesRepo<'a> {
         Ok((ch, new_pinned))
     }
 
-    /// Deletes a message, clears its `BLOB_REFS_TABLE` entries, and returns any blob hashes for immediate cleanup.
     pub fn delete_message(
         &self,
         channel_id: ChannelId,
@@ -255,11 +263,11 @@ impl<'a> MessagesRepo<'a> {
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+                .ok_or_else(|| "Channel not found.".to_string())?;
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
         };
         if !ch.allows_user(actor.id) {
-            return Err("Tidak punya akses ke channel ini.".into());
+            return Err("You do not have access to this channel.".into());
         }
         let removed_blobs = {
             let mut msgs = write_txn
@@ -269,14 +277,14 @@ impl<'a> MessagesRepo<'a> {
                 .get((channel_id, message_id))
                 .map_err(|e| e.to_string())?
             else {
-                return Err("Pesan tidak ditemukan.".into());
+                return Err("Message not found.".to_string());
             };
             let msg: EncryptedChatMessage =
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
             let is_authorized = msg.sender_id == actor.id
-                || actor.role == Role::KetuaTongkrongan
-                || (actor.role == Role::Hansip
+                || actor.role == Role::Owner
+                || (actor.role == Role::Moderator
                     && msg.sender_id != 0
                     && write_txn
                         .open_table(USERS_TABLE)
@@ -285,12 +293,11 @@ impl<'a> MessagesRepo<'a> {
                         .map_err(|e| e.to_string())?
                         .is_none_or(|u_raw| {
                             postcard::from_bytes::<StoredUser>(u_raw.value())
-                                .is_ok_and(|u| u.role == Role::Warga)
+                                .is_ok_and(|u| u.role == Role::Member)
                         }));
             if !is_authorized {
                 return Err(
-                    "Tidak diizinkan menghapus SystemNotice atau pesan jabatan setara/lebih tinggi."
-                        .into(),
+                    "Not authorized to delete system notices or higher-rank messages.".into(),
                 );
             }
             msgs.remove((channel_id, message_id))
@@ -332,11 +339,11 @@ impl<'a> MessagesRepo<'a> {
             let raw = channels
                 .get(channel_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Channel tidak ada.".to_string())?;
+                .ok_or_else(|| "Channel not found.".to_string())?;
             postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?
         };
         if !ch.allows_user(user_id) {
-            return Err("Tidak punya akses ke channel ini.".into());
+            return Err("You do not have access to this channel.".into());
         }
         let reactions = {
             let mut msgs = write_txn
@@ -346,7 +353,7 @@ impl<'a> MessagesRepo<'a> {
                 .get((channel_id, message_id))
                 .map_err(|e| e.to_string())?
             else {
-                return Err("Pesan tidak ditemukan.".into());
+                return Err("Message not found.".to_string());
             };
             let mut msg: EncryptedChatMessage =
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;

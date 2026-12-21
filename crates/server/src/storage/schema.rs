@@ -3,7 +3,7 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION_CURRENT: u32 = 8;
+pub const SCHEMA_VERSION_CURRENT: u32 = 9;
 
 pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("users");
@@ -11,6 +11,8 @@ pub const USERNAMES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("us
 pub const USER_BUNDLES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("user_bundles");
 pub const BANNED_USERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("banned_users");
 pub const SESSIONS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("sessions");
+pub const USER_SESSIONS_TABLE: TableDefinition<(u64, &[u8; 32]), ()> =
+    TableDefinition::new("user_sessions");
 pub const GUILDS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("guilds");
 pub const CHANNELS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("channels");
 pub const DM_PAIRS_TABLE: TableDefinition<(u64, u64), u64> = TableDefinition::new("dm_pairs");
@@ -20,8 +22,12 @@ pub const ATTACHMENTS_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("attachments");
 pub const BLOB_CHANNELS_TABLE: TableDefinition<(&[u8; 32], u64), u64> =
     TableDefinition::new("blob_channels");
+pub const CHANNEL_BLOBS_TABLE: TableDefinition<(u64, &[u8; 32]), ()> =
+    TableDefinition::new("channel_blobs");
 pub const BLOB_REFS_TABLE: TableDefinition<(&[u8; 32], u64, u64), ()> =
     TableDefinition::new("blob_refs");
+pub const ORPHAN_BLOBS_BY_USER_TABLE: TableDefinition<(u64, &[u8; 32]), u64> =
+    TableDefinition::new("orphan_blobs_by_user");
 pub const CHANNEL_EPOCHS_TABLE: TableDefinition<(u64, u64), &[u8]> =
     TableDefinition::new("channel_epochs");
 pub const CHANNEL_ACTIVE_EPOCH_TABLE: TableDefinition<u64, u64> =
@@ -80,7 +86,7 @@ pub struct StoredBlobRecord {
 }
 
 pub fn encode_row<T: Serialize>(val: &T) -> Result<Vec<u8>, String> {
-    postcard::to_allocvec(val).map_err(|e| format!("Gagal serialisasi row DB: {e}"))
+    postcard::to_allocvec(val).map_err(|e| format!("Failed to serialize database row: {e}"))
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -96,7 +102,7 @@ pub fn hex_blake3(hash: &[u8; 32]) -> String {
 
 /// Generates a 128-bit CSPRNG invite code formatted as `XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`.
 pub fn generate_invite_code() -> Result<String, String> {
-    let raw = cescord_crypto::auth::random_bytes::<16>()?;
+    let raw = cescord_crypto::auth::random_bytes::<16>().map_err(|e| e.to_string())?;
     let mut out = String::with_capacity(35);
     for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
         if idx > 0 {
@@ -128,8 +134,35 @@ pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, St
         .unwrap_or(1);
     let next = current
         .checked_add(1)
-        .ok_or_else(|| format!("Overflow ID counter '{key}'."))?;
+        .ok_or_else(|| format!("ID counter overflow for '{key}'."))?;
     meta.insert(key, next.to_le_bytes().as_slice())
         .map_err(|e| e.to_string())?;
     Ok(current)
+}
+
+pub fn read_total_blob_bytes(meta: &impl ReadableTable<&'static str, &'static [u8]>) -> u64 {
+    meta.get("total_blob_bytes")
+        .ok()
+        .flatten()
+        .and_then(|g| {
+            let b = g.value();
+            (b.len() >= 8).then(|| {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&b[..8]);
+                u64::from_le_bytes(arr)
+            })
+        })
+        .unwrap_or(0)
+}
+
+pub fn write_total_blob_bytes(
+    write_txn: &redb::WriteTransaction,
+    bytes: u64,
+) -> Result<(), String> {
+    let mut meta = write_txn
+        .open_table(META_TABLE)
+        .map_err(|e| e.to_string())?;
+    meta.insert("total_blob_bytes", bytes.to_le_bytes().as_slice())
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }

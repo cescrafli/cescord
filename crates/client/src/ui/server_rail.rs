@@ -122,9 +122,7 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 if let Some(ch_id) = sess
                                     .channels
                                     .iter()
-                                    .find(|c| {
-                                        c.guild_id == gid && c.kind == ChannelKind::WarungTeks
-                                    })
+                                    .find(|c| c.guild_id == gid && c.kind == ChannelKind::Text)
                                     .map(|c| c.id)
                                 {
                                     switch_text_or_dm_channel(sess, ch_id, false);
@@ -169,8 +167,8 @@ pub(crate) fn render_server_rail(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                 ui.add_space(8.0);
                             }
 
-                            let alerts_count = (sess.peer_trust.active_conflicts().len()
-                                + sess.equivocation_alerts.len())
+                            let alerts_count = (sess.e2ee.peer_trust.active_conflicts().len()
+                                + sess.moderation.equivocation_alerts.len())
                                 as u32;
                             let shield_col = if alerts_count > 0 {
                                 STATUS_IDLE

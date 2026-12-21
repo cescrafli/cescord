@@ -51,7 +51,7 @@ pub(crate) fn render_voice_stage(
 
                         let (sh, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         draw_shield_icon(ui.painter(), sh.center(), 6.5, ACCENT_QUANTUM);
-                        let ep = sess.keyring.active_epoch(voice_ch_id);
+                        let ep = sess.e2ee.keyring.active_epoch(voice_ch_id);
                         ui.label(
                             RichText::new(format!("True E2EE Voice Epoch #{ep} (Blind UDP Relay)"))
                                 .size(11.5)

@@ -14,7 +14,7 @@ use tokio::sync::watch;
 /// - Directional C2S/S2C AEAD ciphers prevent reflection and bidirectional nonce collisions.
 /// - Authenticates every UDP packet via C2S transport AEAD before trusting `from_addr`.
 /// - Drops global `udp_peers` lock before running AEAD crypto and wire codecs.
-/// - Evicts only genuinely idle (>60s) room buckets without resetting flooded rooms.
+/// - Uses non-blocking `try_send_to` so congested peers never stall other rooms.
 pub async fn run_udp_relay(
     socket: Arc<UdpSocket>,
     state: Arc<SharedState>,
@@ -147,7 +147,8 @@ pub async fn run_udp_relay(
                 }
 
                 for (dest, pkt) in outgoing.drain(..) {
-                    let _ = socket.send_to(&pkt, dest).await;
+                    // Drop silently on WouldBlock so a slow/congested peer never blocks other voice rooms.
+                    let _ = socket.try_send_to(&pkt, dest);
                 }
             }
         }

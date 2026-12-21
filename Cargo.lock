@@ -644,6 +644,7 @@ dependencies = [
  "ml-kem",
  "postcard",
  "serde",
+ "thiserror 2.0.21",
  "tokio",
  "x25519-dalek",
  "zeroize",
@@ -655,6 +656,7 @@ version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
@@ -668,6 +670,7 @@ dependencies = [
  "postcard",
  "redb",
  "serde",
+ "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.61.2",
  "zeroize",

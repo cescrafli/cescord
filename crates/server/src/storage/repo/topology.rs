@@ -1,7 +1,7 @@
 use crate::storage::schema::{
-    BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE,
-    CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE, MESSAGES_TABLE, MSG_BLOBS_TABLE, USERS_TABLE,
-    alloc_id, encode_row,
+    BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_BLOBS_TABLE,
+    CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, DM_PAIRS_TABLE, GUILDS_TABLE, MESSAGES_TABLE,
+    MSG_BLOBS_TABLE, USERS_TABLE, alloc_id, encode_row,
 };
 use cescord_proto::{
     ChannelId, ChannelInfo, ChannelKind, GuildId, GuildInfo, MAX_NAME_LEN, MAX_TOPIC_LEN, UserId,
@@ -21,7 +21,7 @@ impl<'a> TopologyRepo<'a> {
             .take(MAX_NAME_LEN)
             .collect();
         if clean_name.chars().count() < 2 {
-            return Err("Nama server minimal 2 karakter.".into());
+            return Err("Server name must be at least 2 characters.".into());
         }
         let clean_motto: String = motto
             .trim()
@@ -41,7 +41,7 @@ impl<'a> TopologyRepo<'a> {
             id,
             name: clean_name,
             motto: if clean_motto.is_empty() {
-                "Server lokal cepat & terenkripsi E2EE PQC".into()
+                "Fast local E2EE PQC server".into()
             } else {
                 clean_motto
             },
@@ -73,9 +73,9 @@ impl<'a> TopologyRepo<'a> {
         topic: &str,
     ) -> Result<ChannelInfo, String> {
         if kind == ChannelKind::DirectMessage {
-            return Err("Gunakan OpenDm untuk percakapan pribadi.".into());
+            return Err("Use OpenDm for direct messages.".into());
         }
-        let clean: String = if kind == ChannelKind::WarungTeks {
+        let clean: String = if kind == ChannelKind::Text {
             name.trim()
                 .to_ascii_lowercase()
                 .chars()
@@ -90,14 +90,14 @@ impl<'a> TopologyRepo<'a> {
                 .collect()
         };
         if clean.chars().count() < 2 {
-            return Err("Nama channel minimal 2 karakter.".into());
+            return Err("Channel name must be at least 2 characters.".into());
         }
         let clean_cat: String = {
             let trimmed = category.trim();
             if trimmed.is_empty() {
                 match kind {
-                    ChannelKind::WarungTeks => "TEXT CHANNELS".into(),
-                    ChannelKind::WarungSuara => "VOICE CHANNELS".into(),
+                    ChannelKind::Text => "TEXT CHANNELS".into(),
+                    ChannelKind::Voice => "VOICE CHANNELS".into(),
                     ChannelKind::DirectMessage => "DIRECT MESSAGES".into(),
                 }
             } else {
@@ -116,7 +116,7 @@ impl<'a> TopologyRepo<'a> {
                 .open_table(GUILDS_TABLE)
                 .map_err(|e| e.to_string())?;
             if guilds.get(guild_id).map_err(|e| e.to_string())?.is_none() {
-                return Err("Server tidak ditemukan.".into());
+                return Err("Server not found.".into());
             }
         }
         let id = alloc_id(&write_txn, "next_channel_id")?;
@@ -153,7 +153,7 @@ impl<'a> TopologyRepo<'a> {
         user_b: UserId,
     ) -> Result<(ChannelInfo, bool), String> {
         if user_a == user_b {
-            return Err("Tidak bisa membuka DM ke diri sendiri.".into());
+            return Err("Cannot open a direct message with yourself.".into());
         }
         let pair = (user_a.min(user_b), user_a.max(user_b));
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -162,7 +162,7 @@ impl<'a> TopologyRepo<'a> {
                 .open_table(USERS_TABLE)
                 .map_err(|e| e.to_string())?;
             if users.get(user_b).map_err(|e| e.to_string())?.is_none() {
-                return Err("Pengguna tujuan tidak ditemukan.".into());
+                return Err("Target user not found.".into());
             }
             let pairs = write_txn
                 .open_table(DM_PAIRS_TABLE)
@@ -180,7 +180,7 @@ impl<'a> TopologyRepo<'a> {
             let raw = channels
                 .get(cid)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Channel DM hilang.".to_string())?;
+                .ok_or_else(|| "Direct message channel missing.".to_string())?;
             (
                 postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?,
                 false,
@@ -193,7 +193,7 @@ impl<'a> TopologyRepo<'a> {
                 category: "DIRECT MESSAGES".into(),
                 name: format!("dm-{}-{}", pair.0, pair.1),
                 kind: ChannelKind::DirectMessage,
-                topic: "Percakapan Pribadi True E2EE Hybrid PQC".into(),
+                topic: "Private E2EE Hybrid PQC conversation".into(),
                 dm_participants: Some(pair),
             };
             let encoded = encode_row(&ch)?;
@@ -215,8 +215,8 @@ impl<'a> TopologyRepo<'a> {
         Ok((ch, newly_created))
     }
 
-    /// Cascades deletion of channel metadata, messages, blob references, and epoch chain,
-    /// returning candidate blob hashes so the caller can unlink unreferenced `.bin` files.
+    /// Cascades deletion of channel metadata, messages, blob references (via `CHANNEL_BLOBS_TABLE`
+    /// O(k) range query), and epoch chain.
     pub fn delete_channel(&self, channel_id: ChannelId) -> Result<Vec<[u8; 32]>, String> {
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         let mut freed_blobs = Vec::new();
@@ -225,12 +225,12 @@ impl<'a> TopologyRepo<'a> {
                 .open_table(CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
             let Some(raw) = channels.get(channel_id).map_err(|e| e.to_string())? else {
-                return Err("Channel tidak ditemukan.".into());
+                return Err("Channel not found.".into());
             };
             let ch: ChannelInfo = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
             drop(raw);
             if ch.kind == ChannelKind::DirectMessage {
-                return Err("Channel DM tidak dapat dihapus melalui perintah ini.".into());
+                return Err("Direct message channels cannot be deleted with this command.".into());
             }
             channels.remove(channel_id).map_err(|e| e.to_string())?;
 
@@ -272,19 +272,19 @@ impl<'a> TopologyRepo<'a> {
                 }
             }
 
+            let mut cblobs = write_txn
+                .open_table(CHANNEL_BLOBS_TABLE)
+                .map_err(|e| e.to_string())?;
             let mut bch = write_txn
                 .open_table(BLOB_CHANNELS_TABLE)
                 .map_err(|e| e.to_string())?;
-            let bch_hashes: Vec<[u8; 32]> = bch
-                .iter()
+            let ch_hashes: Vec<[u8; 32]> = cblobs
+                .range((channel_id, &[0u8; 32])..=(channel_id, &[0xFFu8; 32]))
                 .map_err(|e| e.to_string())?
-                .filter_map(|e| {
-                    let (k, _) = e.ok()?;
-                    let (h, cid) = k.value();
-                    (cid == channel_id).then_some(*h)
-                })
+                .filter_map(|e| e.ok().map(|(k, _)| *k.value().1))
                 .collect();
-            for h in bch_hashes {
+            for h in ch_hashes {
+                let _ = cblobs.remove((channel_id, &h));
                 let _ = bch.remove((&h, channel_id));
                 if !freed_blobs.contains(&h) {
                     freed_blobs.push(h);

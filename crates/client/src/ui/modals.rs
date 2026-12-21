@@ -5,8 +5,8 @@ use crate::ui::theme::{
 use cescord_client_core::core::state::ActiveSession;
 use cescord_client_core::core::{
     accept_peer_tofu_conflict, ensure_channel_epoch, join_voice_channel, peer_safety_number,
-    purge_local_epoch_cache_now, rotate_my_signed_prekey_now, switch_text_or_dm_channel,
-    verify_peer_safety_number,
+    purge_local_epoch_cache_now, rotate_my_signed_prekey_now, set_strict_ephemeral_fs_mode,
+    switch_text_or_dm_channel, verify_peer_safety_number,
 };
 use cescord_crypto::identity::{format_fingerprint_hex, format_fingerprint_short};
 use cescord_proto::{ChannelKind, ControlClientFrame};
@@ -17,6 +17,7 @@ pub(crate) fn render_workspace_modals(
     sess: &mut ActiveSession,
     ctx: &egui::Context,
     data_root: &Path,
+    hosted_info: Option<&(String, u16, bool)>,
 ) {
     if sess.ui.show_quick_switcher {
         let mut open = sess.ui.show_quick_switcher;
@@ -48,8 +49,8 @@ pub(crate) fn render_workspace_modals(
                     .iter()
                     .filter_map(|c| {
                         let label = match c.kind {
-                            ChannelKind::WarungTeks => format!("# {}", c.name),
-                            ChannelKind::WarungSuara => format!("Voice: {}", c.name),
+                            ChannelKind::Text => format!("# {}", c.name),
+                            ChannelKind::Voice => format!("Voice: {}", c.name),
                             ChannelKind::DirectMessage => {
                                 let peer = c.dm_participants.and_then(|(a, b)| {
                                     let pid = if a == my_id { b } else { a };
@@ -86,9 +87,9 @@ pub(crate) fn render_workspace_modals(
                 }
                 if let Some(ch) = chosen {
                     match ch.kind {
-                        ChannelKind::WarungSuara => join_voice_channel(sess, ch.id),
+                        ChannelKind::Voice => join_voice_channel(sess, ch.id),
                         ChannelKind::DirectMessage => switch_text_or_dm_channel(sess, ch.id, true),
-                        ChannelKind::WarungTeks => {
+                        ChannelKind::Text => {
                             sess.selected_guild = ch.guild_id;
                             switch_text_or_dm_channel(sess, ch.id, false);
                         }
@@ -131,9 +132,9 @@ pub(crate) fn render_workspace_modals(
                     if let Some((digits, verified)) = peer_safety_number(sess, peer.id) {
                         ui.label(
                             RichText::new(if verified {
-                                "STATUS: TERVERIFIKASI (Out-of-Band)"
+                                "STATUS: VERIFIED (Out-of-Band)"
                             } else {
-                                "BANDINGKAN ANGKA INI SECARA LANGSUNG / CALL:"
+                                "COMPARE THESE DIGITS IN PERSON OR OVER A CALL:"
                             })
                             .strong()
                             .color(if verified {
@@ -152,16 +153,16 @@ pub(crate) fn render_workspace_modals(
                         {
                             let _ = verify_peer_safety_number(sess, data_root, peer.id);
                         }
-                    } else if sess.peer_trust.has_conflict(peer.id) {
+                    } else if sess.e2ee.peer_trust.has_conflict(peer.id) {
                         ui.colored_label(
                             STATUS_DND,
-                            "PERINGATAN: Kunci identitas peer berubah (TOFU conflict)!",
+                            "WARNING: Peer identity key changed (TOFU conflict)!",
                         );
                         if ui.button("Trust New Peer Key").clicked() {
                             accept_peer_tofu_conflict(sess, data_root, peer.id);
                         }
                     } else {
-                        ui.colored_label(TEXT_MUTED, "Kunci publik peer belum tersedia.");
+                        ui.colored_label(TEXT_MUTED, "Peer public key is not available yet.");
                     }
                 });
             sess.ui.show_dm_safety_modal = open;
@@ -184,7 +185,7 @@ pub(crate) fn render_workspace_modals(
             )
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "Hapus channel '#{del_name}' secara permanen beserta seluruh riwayat pesan?"
+                    "Permanently delete channel '#{del_name}' and all its message history?"
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -211,8 +212,8 @@ pub(crate) fn render_workspace_modals(
         let short_fp = format_fingerprint_short(&sess.conn.server_fingerprint);
         let hex_fp = format_fingerprint_hex(&sess.conn.server_fingerprint);
         let user_fp = format_fingerprint_short(&sess.user_identity.fingerprint());
-        let active_group_epoch = sess.keyring.active_epoch(sess.selected_channel);
-        let peer_conflicts = sess.peer_trust.active_conflicts();
+        let active_group_epoch = sess.e2ee.keyring.active_epoch(sess.selected_channel);
+        let peer_conflicts = sess.e2ee.peer_trust.active_conflicts();
 
         egui::Window::new("Quantum Shield & True E2EE Inspector")
             .open(&mut open)
@@ -232,23 +233,40 @@ pub(crate) fn render_workspace_modals(
                 );
                 ui.separator();
                 ui.label(format!("Server: {}", sess.server_addr));
+                if let Some((tcp_bind, udp_port, allow_lan)) = hosted_info {
+                    let scope_label = if *allow_lan { "LAN" } else { "Localhost" };
+                    ui.label(format!(
+                        "Hosted ({scope_label}): TCP {tcp_bind} | UDP {udp_port}"
+                    ));
+                }
                 ui.label("Transport KEM : X25519 + NIST FIPS 203 ML-KEM-768");
                 ui.label(
-                    "Signatures    : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth, Epoch & EditRev Bind v8)",
+                    "Signatures    : Ed25519 + NIST FIPS 204 ML-DSA-65 (Auth, Epoch & EditRev Bind v9)",
                 );
-                ui.label("Group E2EE    : Rotating SignedPrekey + Bounded BLAKE3 Ratchet + 128B Pad");
+                ui.label("Group E2EE    : Rotating SignedPrekey + True RAM FS Ratchet + 128B Pad");
                 ui.label(format!("My Identity FP: {user_fp}"));
                 let pk_id = sess
+                    .e2ee
                     .active_prekey
                     .as_ref()
                     .map(|p| format!("#{}", p.prekey_id))
                     .unwrap_or_else(|| "-".into());
                 ui.label(format!(
-                    "Signed Prekey : {pk_id} ({} grace key aktif)",
-                    sess.prekey_grace_count
+                    "Signed Prekey : {pk_id} ({} grace key active)",
+                    sess.e2ee.prekey_grace_count
                 ));
                 ui.label(format!("Transport Ratchet Epoch: #{}", sess.rekey_epoch));
                 ui.label(format!("Channel Group Key Epoch: #{active_group_epoch}"));
+                let mut strict_fs = sess.e2ee.strict_ephemeral_fs;
+                if ui
+                    .checkbox(
+                        &mut strict_fs,
+                        "Strict Ephemeral FS Mode (No Disk Epoch Cache)",
+                    )
+                    .changed()
+                {
+                    set_strict_ephemeral_fs_mode(sess, strict_fs);
+                }
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Server TOFU FP: {short_fp}")).strong());
                 ui.label(
@@ -288,7 +306,7 @@ pub(crate) fn render_workspace_modals(
                     }
                 });
 
-                if !sess.equivocation_alerts.is_empty() {
+                if !sess.moderation.equivocation_alerts.is_empty() {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.label(
@@ -296,7 +314,7 @@ pub(crate) fn render_workspace_modals(
                             .strong()
                             .color(STATUS_DND),
                     );
-                    for alert in &sess.equivocation_alerts {
+                    for alert in &sess.moderation.equivocation_alerts {
                         ui.colored_label(STATUS_DND, alert);
                     }
                 }
@@ -380,12 +398,12 @@ pub(crate) fn render_workspace_modals(
                 ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut sess.ui.new_channel_kind,
-                        ChannelKind::WarungTeks,
+                        ChannelKind::Text,
                         "Text Channel",
                     );
                     ui.selectable_value(
                         &mut sess.ui.new_channel_kind,
-                        ChannelKind::WarungSuara,
+                        ChannelKind::Voice,
                         "Voice Channel",
                     );
                 });

@@ -520,24 +520,24 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
     let (id_bad, _tx_bad, mut rx_bad, _, _, _, _, bad_user) =
         connect_and_register_with_invite(addr, "bandel_duck", &invite).await;
 
-    // Owner promotes `hansip_duck` to Role::Hansip.
+    // Owner promotes `mod_duck` to Role::Moderator.
     tx_owner
         .send(&ControlClientFrame::SetUserRole {
             user_id: mod_user.id,
-            role: Role::Hansip,
+            role: Role::Moderator,
         })
         .await
         .unwrap();
     loop {
         if let ControlServerFrame::PresenceDelta { user } = rx_owner.recv().await.unwrap()
             && user.id == mod_user.id
-            && user.role == Role::Hansip
+            && user.role == Role::Moderator
         {
             break;
         }
     }
 
-    // Hansip attempts to kick KetuaTongkrongan -> MUST fail with ActionError!
+    // Moderator attempts to kick Owner -> MUST fail with ActionError!
     tx_mod
         .send(&ControlClientFrame::KickUser {
             user_id: owner.id,
@@ -547,16 +547,16 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
         .unwrap();
     loop {
         if let ControlServerFrame::ActionError(err) = rx_mod.recv().await.unwrap() {
-            assert!(err.contains("jabatan"));
+            assert!(err.contains("equal or higher role"));
             break;
         }
     }
 
-    // Hansip kicks & bans Warga `bandel_duck` -> victim receives Kicked and cannot password-login again!
+    // Moderator kicks & bans Member -> victim receives Kicked and cannot password-login again!
     tx_mod
         .send(&ControlClientFrame::KickUser {
             user_id: bad_user.id,
-            reason: "rusuh".into(),
+            reason: "spam".into(),
         })
         .await
         .unwrap();
@@ -568,7 +568,7 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
     }
 
     match try_password_login(addr, &id_bad, "bandel_duck").await {
-        ControlServerFrame::AuthError(msg) => assert!(msg.contains("diblokir")),
+        ControlServerFrame::AuthError(msg) => assert!(msg.contains("banned")),
         other => panic!("banned user must be denied password re-login, got {other:?}"),
     }
 
@@ -576,12 +576,12 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
     let wrong_id = HybridUserIdentity::generate().unwrap();
     match try_password_login(addr, &wrong_id, "owner_duck").await {
         ControlServerFrame::AuthError(msg) => {
-            assert_eq!(msg, "Username, password, atau bukti identitas salah.");
+            assert_eq!(msg, "Invalid username, password, or identity proof.");
         }
         other => panic!("wrong key must return generic auth error, got {other:?}"),
     }
 
-    // Hansip attempting UnbanUser MUST be denied (Owner-only).
+    // Moderator attempting UnbanUser MUST be denied (Owner-only).
     tx_mod
         .send(&ControlClientFrame::UnbanUser {
             user_id: bad_user.id,
@@ -590,7 +590,7 @@ async fn ipv6_bind_role_hierarchy_and_persistent_ban_enforcement() {
         .unwrap();
     loop {
         if let ControlServerFrame::ActionError(err) = rx_mod.recv().await.unwrap() {
-            assert!(err.contains("Ketua Tongkrongan"));
+            assert!(err.contains("Owner"));
             break;
         }
     }
@@ -688,12 +688,11 @@ async fn older_messages_caps_epochs_under_wire_budget() {
             &ek,
             &alice,
             alice_p.id,
-            1,
             ep,
             1_700_000_000_000 + ep,
             ChatOpContext::New,
             &PlainChatContent {
-                body: format!("pesan di epoch #{ep}"),
+                body: format!("message at epoch #{ep}"),
                 reply_to: None,
                 reply_preview: None,
                 attachment: None,
@@ -843,7 +842,7 @@ async fn concurrent_two_slot_uploads_on_single_connection_do_not_clobber() {
             transfer_id: 203,
             reason,
         }) = rx.recv().await
-            && reason.contains("Maksimal 2 unggahan")
+            && reason.contains("Maximum 2 concurrent")
         {
             rejected_third = true;
             break;
@@ -1102,6 +1101,74 @@ async fn invite_code_128_cap_rekey_under_rate_limit_and_global_upload_heap_cap()
         blocked_global,
         "Global inflight upload RAM cap must block exceeding total reservations"
     );
+
+    handle.shutdown_graceful().await;
+}
+
+#[tokio::test]
+async fn per_ip_connection_cap_static_udp_port_and_delete_voice_channel_atomicity() {
+    let dir = TempDir::new("per_ip_udp_del");
+    let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let static_udp_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut cfg = ServerConfig::local_default(
+        "127.0.0.1:0".parse().unwrap(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), static_udp_port),
+        dir.0.clone(),
+        "PerIpUdp".into(),
+    );
+    cfg.limits.max_connections = 32;
+    cfg.limits.max_connections_per_ip = 2;
+    let mut handle = start_server(cfg).await.unwrap();
+    assert_eq!(handle.udp_port, static_udp_port);
+    let inv = handle.invite_code().unwrap();
+
+    let (_id1, mut tx1, mut rx1, _, _, _, _, _) =
+        connect_and_register_with_invite(handle.tcp_addr, "ip_one", "").await;
+    let (_id2, _tx2, _rx2, _, _, _, _, _) =
+        connect_and_register_with_invite(handle.tcp_addr, "ip_two", &inv).await;
+
+    let third = TcpStream::connect(handle.tcp_addr).await.unwrap();
+    let (mut t_read, mut t_write) = third.into_split();
+    let (_st3, h3) = client_begin_handshake().unwrap();
+    let _ = write_preauth_frame(&mut t_write, &h3).await;
+    let res3 = tokio::time::timeout(Duration::from_secs(2), read_server_hello(&mut t_read)).await;
+    assert!(
+        res3.is_err() || res3.unwrap().is_err(),
+        "3rd connection from same IP must be blocked by per-IP cap"
+    );
+
+    tx1.send(&ControlClientFrame::JoinVoice { channel_id: 5 })
+        .await
+        .unwrap();
+    tx1.send(&ControlClientFrame::DeleteChannel { channel_id: 5 })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut deleted = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(ControlServerFrame::ChannelDeleted(5)) = rx1.recv().await {
+            deleted = true;
+            break;
+        }
+    }
+    assert!(deleted, "Channel 5 must be deleted");
+
+    tx1.send(&ControlClientFrame::JoinVoice { channel_id: 5 })
+        .await
+        .unwrap();
+    let mut rejected = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(ControlServerFrame::ActionError(msg)) = rx1.recv().await
+            && msg.contains("voice channel")
+        {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected, "Joining deleted voice channel must be rejected");
 
     handle.shutdown_graceful().await;
 }

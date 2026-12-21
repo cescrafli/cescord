@@ -39,9 +39,9 @@ fn maybe_stop_voice_engine(sess: &mut ActiveSession) {
 pub fn join_voice_channel(sess: &mut ActiveSession, ch_id: ChannelId) {
     ensure_channel_epoch(sess, ch_id, false);
     ensure_voice_engine_running(sess);
-    let ep = sess.keyring.active_epoch(ch_id);
-    if let Some(key) = sess.keyring.get_key(ch_id, ep).cloned() {
-        sess.conn.voice_crypto.install_epoch_key(key);
+    let ep = sess.e2ee.keyring.active_epoch(ch_id);
+    if let Some(voice_key) = sess.e2ee.keyring.get_voice_key(ch_id, ep).cloned() {
+        sess.conn.voice_crypto.install_voice_key(voice_key);
     }
     sess.me.voice_channel = Some(ch_id);
     sess.conn.join_voice(ch_id, ep);

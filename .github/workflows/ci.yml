@@ -31,6 +31,24 @@ jobs:
       - name: Build optimized workspace binaries
         run: cargo build --release --workspace
 
+  linux-server-check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting and Clippy for cross-platform crates
+        run: cargo clippy -p cescord-proto -p cescord-crypto -p cescord-server --all-targets -- -D warnings
+
+      - name: Run cross-platform protocol, crypto, and server tests
+        run: cargo test -p cescord-proto -p cescord-crypto -p cescord-server
+
+      - name: Build optimized Linux server binary
+        run: cargo build --release -p cescord-server
+
   fuzz-check-and-run:
     runs-on: windows-latest
     steps:

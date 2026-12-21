@@ -1,3 +1,4 @@
+use crate::error::CryptoError;
 use blake3::Hasher;
 use cescord_proto::{PublicIdentityKeys, SignedPrekeyBundle};
 use ed25519_dalek::{
@@ -17,9 +18,9 @@ const DOMAIN_USER_FP: &str = "CesCord-v3-UserCompositeIdentity";
 const DOMAIN_SIGNED_PREKEY: &str = "CesCord-v8-SignedPrekey";
 
 /// Generates `N` bytes from the OS cryptographic RNG.
-pub fn csprng_bytes<const N: usize>() -> Result<[u8; N], String> {
+pub fn csprng_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
     let mut out = [0u8; N];
-    getrandom::fill(&mut out).map_err(|e| format!("CSPRNG error: {e}"))?;
+    getrandom::fill(&mut out).map_err(|e| CryptoError::Rng(e.to_string()))?;
     Ok(out)
 }
 
@@ -119,16 +120,18 @@ impl HybridServerIdentity {
         }
     }
 
-    pub fn generate() -> Result<Self, String> {
+    pub fn generate() -> Result<Self, CryptoError> {
         Ok(Self::from_seeds(
             csprng_bytes::<32>()?,
             csprng_bytes::<32>()?,
         ))
     }
 
-    pub fn from_seed_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_seed_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() != 64 {
-            return Err("Ukuran seed identitas server tidak valid (harus 64 byte).".into());
+            return Err(CryptoError::InvalidKey(
+                "server identity seed must be exactly 64 bytes",
+            ));
         }
         let mut ed_seed = [0u8; 32];
         let mut pq_seed = [0u8; 32];
@@ -245,7 +248,7 @@ impl HybridUserIdentity {
         }
     }
 
-    pub fn generate() -> Result<Self, String> {
+    pub fn generate() -> Result<Self, CryptoError> {
         Ok(Self::from_seeds(
             csprng_bytes::<32>()?,
             csprng_bytes::<32>()?,
@@ -277,11 +280,11 @@ impl HybridUserIdentity {
         Self::from_seeds(ed_seed, pq_seed, x25519_seed, mlkem_seed)
     }
 
-    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let fixed: &[u8; 160] = bytes.try_into().map_err(|_| {
-            "Ukuran vault kunci identitas user tidak valid (harus 160 byte).".to_string()
-        })?;
-        Ok(Self::from_seed_bytes(fixed))
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let arr: &[u8; 160] = bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidKey("user identity vault must be 160 bytes"))?;
+        Ok(Self::from_seed_bytes(arr))
     }
 
     pub fn x25519_secret(&self) -> X25519StaticSecret {
@@ -313,20 +316,20 @@ impl HybridUserIdentity {
 }
 
 /// Validates that a peer's `PublicIdentityKeys` contains well-formed FIPS 203/204 & Curve25519 keys.
-pub fn validate_public_identity_keys(keys: &PublicIdentityKeys) -> Result<(), String> {
+pub fn validate_public_identity_keys(keys: &PublicIdentityKeys) -> Result<(), CryptoError> {
     EdVerifyingKey::from_bytes(&keys.ed25519_vk)
-        .map_err(|_| "Kunci publik Ed25519 user tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("invalid Ed25519 public key"))?;
     let pq_vk_arr = EncodedVerifyingKey::<MlDsa65>::try_from(keys.mldsa65_vk.as_slice())
-        .map_err(|_| "Panjang kunci publik ML-DSA-65 user tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("invalid ML-DSA-65 public key length"))?;
     let _pq_decoded = PqVerifyingKey::<MlDsa65>::decode(&pq_vk_arr);
     if keys.x25519_pk.iter().fold(0u8, |acc, &b| acc | b) == 0 {
-        return Err("Kunci publik X25519 user nol tidak diizinkan.".into());
+        return Err(CryptoError::InvalidKey("zero X25519 public key rejected"));
     }
     let ek_arr =
         ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(keys.mlkem768_ek.as_slice())
-            .map_err(|_| "Panjang kunci publik ML-KEM-768 user tidak valid.".to_string())?;
+            .map_err(|_| CryptoError::InvalidKey("invalid ML-KEM-768 public key length"))?;
     EncapsulationKey::<MlKem768>::new(&ek_arr)
-        .map_err(|_| "Kunci publik ML-KEM-768 user ditolak FIPS 203.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("ML-KEM-768 public key failed FIPS 203 check"))?;
     Ok(())
 }
 
@@ -335,14 +338,14 @@ pub fn verify_user_ed25519_signature(
     ed25519_vk: &[u8; 32],
     message: &[u8],
     ed25519_sig: &[u8],
-) -> Result<(), String> {
+) -> Result<(), CryptoError> {
     let ed_vk = EdVerifyingKey::from_bytes(ed25519_vk)
-        .map_err(|_| "Kunci publik Ed25519 tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("invalid Ed25519 public key"))?;
     let ed_sig = EdSignature::from_slice(ed25519_sig)
-        .map_err(|_| "Format tanda tangan Ed25519 tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::SignatureInvalid("malformed Ed25519 signature"))?;
     ed_vk
         .verify_strict(message, &ed_sig)
-        .map_err(|_| "Verifikasi tanda tangan klasik Ed25519 GAGAL.".to_string())
+        .map_err(|_| CryptoError::SignatureInvalid("Ed25519 signature verification failed"))
 }
 
 /// Strictly verifies BOTH Classical Ed25519 (`verify_strict`) and Post-Quantum ML-DSA-65 signatures.
@@ -351,19 +354,20 @@ pub fn verify_user_hybrid_signature(
     message: &[u8],
     ed25519_sig: &[u8],
     mldsa65_sig: &[u8],
-) -> Result<(), String> {
+) -> Result<(), CryptoError> {
     verify_user_ed25519_signature(&keys.ed25519_vk, message, ed25519_sig)?;
 
     let pq_vk_arr = EncodedVerifyingKey::<MlDsa65>::try_from(keys.mldsa65_vk.as_slice())
-        .map_err(|_| "Panjang kunci publik ML-DSA-65 tidak valid.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("invalid ML-DSA-65 public key length"))?;
     let pq_vk = PqVerifyingKey::<MlDsa65>::decode(&pq_vk_arr);
     let pq_sig_arr = EncodedSignature::<MlDsa65>::try_from(mldsa65_sig)
-        .map_err(|_| "Panjang tanda tangan ML-DSA-65 tidak valid.".to_string())?;
-    let pq_sig = PqSignature::<MlDsa65>::decode(&pq_sig_arr)
-        .ok_or_else(|| "Format tanda tangan ML-DSA-65 rusak.".to_string())?;
+        .map_err(|_| CryptoError::SignatureInvalid("invalid ML-DSA-65 signature length"))?;
+    let pq_sig = PqSignature::<MlDsa65>::decode(&pq_sig_arr).ok_or(
+        CryptoError::SignatureInvalid("malformed ML-DSA-65 signature"),
+    )?;
     pq_vk
         .verify(message, &pq_sig)
-        .map_err(|_| "Verifikasi tanda tangan Post-Quantum ML-DSA-65 GAGAL.".to_string())
+        .map_err(|_| CryptoError::SignatureInvalid("ML-DSA-65 signature verification failed"))
 }
 
 fn signed_prekey_digest(
@@ -455,13 +459,13 @@ impl HybridSignedPrekeySecret {
         out
     }
 
-    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         let arr: &[u8; 112] = bytes
             .try_into()
-            .map_err(|_| "Ukuran vault prekey tidak valid (harus 112 byte).".to_string())?;
+            .map_err(|_| CryptoError::InvalidKey("prekey vault must be 112 bytes"))?;
         let prekey_id = u64::from_le_bytes(arr[..8].try_into().unwrap());
         if prekey_id == 0 {
-            return Err("prekey_id 0 tidak valid.".into());
+            return Err(CryptoError::InvalidKey("prekey_id must be >= 1"));
         }
         let created_at_ms = u64::from_le_bytes(arr[8..16].try_into().unwrap());
         let mut x25519_seed = [0u8; 32];
@@ -509,9 +513,9 @@ pub fn generate_signed_prekey(
     identity: &HybridUserIdentity,
     prekey_id: u64,
     created_at_ms: u64,
-) -> Result<(HybridSignedPrekeySecret, SignedPrekeyBundle), String> {
+) -> Result<(HybridSignedPrekeySecret, SignedPrekeyBundle), CryptoError> {
     if prekey_id == 0 {
-        return Err("prekey_id wajib >= 1.".into());
+        return Err(CryptoError::InvalidKey("prekey_id must be >= 1"));
     }
     let secret = HybridSignedPrekeySecret::from_parts(
         prekey_id,
@@ -527,18 +531,20 @@ pub fn generate_signed_prekey(
 pub fn verify_signed_prekey(
     owner_keys: &PublicIdentityKeys,
     spk: &SignedPrekeyBundle,
-) -> Result<(), String> {
+) -> Result<(), CryptoError> {
     if spk.prekey_id == 0 {
-        return Err("SignedPrekey memiliki prekey_id 0.".into());
+        return Err(CryptoError::InvalidKey("signed prekey has prekey_id 0"));
     }
     if spk.x25519_pk.iter().fold(0u8, |acc, &b| acc | b) == 0 {
-        return Err("Kunci X25519 SignedPrekey nol ditolak.".into());
+        return Err(CryptoError::InvalidKey(
+            "zero X25519 signed prekey rejected",
+        ));
     }
     let ek_arr =
         ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(spk.mlkem768_ek.as_slice())
-            .map_err(|_| "Panjang ML-KEM-768 ek SignedPrekey tidak valid.".to_string())?;
+            .map_err(|_| CryptoError::InvalidKey("invalid signed prekey ML-KEM-768 length"))?;
     EncapsulationKey::<MlKem768>::new(&ek_arr)
-        .map_err(|_| "Kunci ML-KEM-768 SignedPrekey ditolak FIPS 203.".to_string())?;
+        .map_err(|_| CryptoError::InvalidKey("signed prekey ML-KEM-768 failed FIPS 203 check"))?;
     let owner_fp = user_bundle_fingerprint(owner_keys);
     let digest = signed_prekey_digest(
         &owner_fp,

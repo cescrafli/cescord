@@ -1,0 +1,143 @@
+use crate::core::state::{ActiveSession, BgOpResult};
+use cescord_proto::{ControlClientFrame, UserPublicBundle};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PREKEY_PUBLISH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Checks whether the server's snapshot advertises our current local `active_prekey` ID.
+/// If missing or lagging, publishes immediately and retries every 5s until `PeerBundleUpdated` confirms it.
+pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[UserPublicBundle]) {
+    let Some(local_spk) = sess.e2ee.active_prekey.clone() else {
+        sess.e2ee.prekey_publish_confirmed = true;
+        return;
+    };
+    let server_matches = server_bundles
+        .iter()
+        .find(|b| b.user_id == sess.me.id)
+        .and_then(|b| b.signed_prekey.as_ref())
+        .is_some_and(|s| s.prekey_id == local_spk.prekey_id);
+    if server_matches {
+        sess.e2ee.prekey_publish_confirmed = true;
+        sess.e2ee.last_prekey_publish_attempt = None;
+    } else {
+        sess.e2ee.prekey_publish_confirmed = false;
+        sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
+        sess.conn
+            .send(ControlClientFrame::PublishSignedPrekey(local_spk));
+    }
+}
+
+pub(super) fn maybe_retry_prekey_publish(sess: &mut ActiveSession) {
+    if sess.e2ee.prekey_publish_confirmed {
+        return;
+    }
+    let Some(local_spk) = sess.e2ee.active_prekey.clone() else {
+        return;
+    };
+    let due = sess
+        .e2ee
+        .last_prekey_publish_attempt
+        .is_none_or(|ts| ts.elapsed() >= PREKEY_PUBLISH_RETRY_INTERVAL);
+    if due {
+        sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
+        sess.conn
+            .send(ControlClientFrame::PublishSignedPrekey(local_spk));
+    }
+}
+
+/// Rotates this device's signed prekey immediately off-thread and publishes the new bundle upon completion.
+pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
+    let Some(ref st) = sess.trust_store else {
+        let _ = sess.bg_tx.send(BgOpResult::Error(
+            "Local DPAPI keystore storage is required to rotate signed prekeys.".into(),
+        ));
+        sess.notify_wakeup();
+        return;
+    };
+    let store = Arc::clone(st);
+    let addr = sess.server_addr.clone();
+    let fp = sess.conn.server_fingerprint;
+    let uname = sess.me.username.clone();
+    let id = sess.user_identity.clone();
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    let now_ms = crate::unix_now_ms();
+    sess.rt_handle.spawn_blocking(move || {
+        match store.ensure_or_rotate_prekeys(&addr, Some(&fp), &uname, &id, now_ms, true) {
+            Ok(state) => {
+                let _ = tx.send(BgOpResult::PrekeyRotated {
+                    secrets: state.secrets,
+                    active_bundle: state.active_bundle,
+                    grace_count: state.grace_count,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BgOpResult::Error(e));
+            }
+        }
+        crate::notify_wakeup_slot(&wakeup);
+    });
+}
+
+/// Toggles Strict Ephemeral FS Mode; enabling it immediately purges DPAPI-cached epoch secrets.
+pub fn set_strict_ephemeral_fs_mode(sess: &mut ActiveSession, enabled: bool) {
+    sess.e2ee.strict_ephemeral_fs = enabled;
+    if let Some(ref st) = sess.trust_store {
+        let store = Arc::clone(st);
+        let scope = sess.server_scope.clone();
+        let tx = sess.bg_tx.clone();
+        let wakeup = Arc::clone(&sess.wakeup);
+        sess.rt_handle.spawn_blocking(move || {
+            if let Err(e) = store.set_strict_ephemeral_fs(&scope, enabled) {
+                let _ = tx.send(BgOpResult::Error(e));
+                crate::notify_wakeup_slot(&wakeup);
+            }
+        });
+    }
+    if enabled {
+        purge_local_epoch_cache_now(sess);
+    } else {
+        sess.pending_banner_notice = Some(
+            "Archive Mode enabled: newly unwrapped epoch secrets will be cached with DPAPI for history scrolling."
+                .into(),
+        );
+    }
+}
+
+/// Clears DPAPI-cached epoch secrets on disk and historical epoch keys in memory while preserving active live keys.
+pub fn purge_local_epoch_cache_now(sess: &mut ActiveSession) {
+    sess.e2ee.proposed_epoch_keys.clear();
+    sess.e2ee.keyring.purge_non_active_epochs();
+    sess.conn.voice_crypto.purge_cached_keys_except_active();
+    let Some(ref st) = sess.trust_store else {
+        let _ = sess.bg_tx.send(BgOpResult::EpochCachePurged { removed: 0 });
+        sess.notify_wakeup();
+        return;
+    };
+    let store = Arc::clone(st);
+    let scope = sess.server_scope.clone();
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    let prev_gen = sess.e2ee.persist_gen;
+    let next_gen = prev_gen.saturating_add(1);
+    sess.e2ee.persist_gen = next_gen;
+    let mut prev_rx = sess.e2ee.persist_done_rx.clone();
+    let done_tx = sess.e2ee.persist_done_tx.clone();
+    let rt = sess.rt_handle.clone();
+    sess.rt_handle.spawn_blocking(move || {
+        if prev_gen > 0 {
+            let _ = rt.block_on(prev_rx.wait_for(|&g| g >= prev_gen));
+        }
+        match store.purge_epoch_secrets(&scope) {
+            Ok(removed) => {
+                let _ = tx.send(BgOpResult::EpochCachePurged { removed });
+            }
+            Err(e) => {
+                let _ = tx.send(BgOpResult::Error(e));
+            }
+        }
+        let _ = done_tx.send(next_gen);
+        crate::notify_wakeup_slot(&wakeup);
+    });
+}

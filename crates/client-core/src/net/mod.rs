@@ -8,7 +8,6 @@ use cescord_proto::{
     ChannelId, ControlServerFrame, EpochId, MessageId, SignedPrekeyBundle, UserId,
 };
 use std::collections::{HashMap, HashSet};
-use zeroize::Zeroizing;
 
 pub use local_host::{LocalServerProcess, spawn_local_server};
 pub use text_client::{AuthRequest, ClientConnection, EncryptedUploadTicket, connect_client};
@@ -26,8 +25,8 @@ pub enum ClientEvent {
         verified_safety_peers: HashSet<UserId>,
         persisted_epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
         persisted_epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
-        persisted_epoch_secrets: HashMap<(ChannelId, EpochId), Zeroizing<[u8; 32]>>,
         persisted_edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
+        strict_ephemeral_fs: bool,
         server_addr: String,
     },
     Connected(ClientConnection),

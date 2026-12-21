@@ -1,9 +1,11 @@
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::group_keys::{create_epoch_proposal, group_proposal_hash};
 use cescord_crypto::identity::{HybridUserIdentity, generate_signed_prekey};
-use cescord_proto::{ChannelKind, SignedPrekeyBundle};
+use cescord_proto::{ChannelKind, Role, SignedPrekeyBundle, UserPublicBundle};
 use cescord_server::storage::ServerStorage;
 use cescord_server::storage::repo::epochs::EpochCasOutcome;
+use cescord_server::storage::schema::USER_BUNDLES_TABLE;
+use redb::Database;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +48,7 @@ fn reg_test_user(
         .register_user(
             username,
             username,
-            "PasswordKuat!1",
+            "StrongPassword!1",
             invite,
             false,
             [240, 200, 40],
@@ -60,7 +62,7 @@ fn reg_test_user(
 }
 
 #[test]
-fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
+fn hash_chained_epoch_cas_blocks_equivocation_and_member_lockout() {
     let dir = TempDir::new("epoch_cas");
     let (storage, _) = ServerStorage::open(&dir.0, "EpochTest".into(), 60_000).unwrap();
     let invite = storage.users().get_invite_code().unwrap();
@@ -79,7 +81,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         (carol_p.id, carol.public_keys(), carol_spk.clone()),
     ];
 
-    // Unprivileged Warga (Bob) cannot rush Genesis Epoch 1 with only `[Bob]` to lock out Owner Alice!
+    // Unprivileged Member (Bob) cannot rush Genesis Epoch 1 with only `[Bob]` to lock out Owner Alice!
     let (_, bob_hijack_gen) = create_epoch_proposal(
         &bob,
         bob_p.id,
@@ -92,16 +94,14 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     .unwrap();
     assert!(
         storage.epochs().propose_epoch_cas(bob_hijack_gen).is_err(),
-        "Warga must never lock out Owner/active members on genesis epoch"
+        "Member must never lock out Owner/active members on genesis epoch"
     );
 
-    // Epoch 1 creation with non-zero genesis hash is rejected at client proposal creation itself.
     assert!(
         create_epoch_proposal(&alice, alice_p.id, 2, 0, [0x42u8; 32], 1, &recipients).is_err(),
         "non-zero genesis prev_epoch_hash must be rejected by create_epoch_proposal"
     );
 
-    // Valid Epoch 1 genesis ([0u8; 32]) succeeds.
     let (_, prop1) =
         create_epoch_proposal(&alice, alice_p.id, 2, 0, [0u8; 32], 1, &recipients).unwrap();
     let signed1 = match storage.epochs().propose_epoch_cas(prop1).unwrap() {
@@ -110,7 +110,6 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     };
     let hash1 = group_proposal_hash(&signed1.proposal);
 
-    // Concurrent stale proposal from Bob (still expecting epoch 0) returns CAS Collision(epoch 1).
     let (_, bob_stale) =
         create_epoch_proposal(&bob, bob_p.id, 2, 0, [0u8; 32], 1, &recipients).unwrap();
     match storage.epochs().propose_epoch_cas(bob_stale).unwrap() {
@@ -121,7 +120,6 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         other => panic!("expected Collision for concurrent stale proposal, got {other:?}"),
     }
 
-    // Fork / equivocation attempt for Epoch 2 referencing wrong `prev_epoch_hash` fails ChainMismatch.
     let (_, fork_prop2) =
         create_epoch_proposal(&bob, bob_p.id, 2, 1, [0x99u8; 32], 2, &recipients).unwrap();
     match storage.epochs().propose_epoch_cas(fork_prop2).unwrap() {
@@ -129,7 +127,6 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         other => panic!("forked prev_epoch_hash must yield ChainMismatch, got {other:?}"),
     }
 
-    // Warga (Bob) attempting to evict non-banned Carol or Owner Alice in Epoch 2 is rejected!
     let (_, bob_evict_prop) = create_epoch_proposal(
         &bob,
         bob_p.id,
@@ -142,10 +139,9 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     .unwrap();
     assert!(
         storage.epochs().propose_epoch_cas(bob_evict_prop).is_err(),
-        "Warga must never evict non-banned members during rotation"
+        "Member must never evict non-banned peers during rotation"
     );
 
-    // Valid hash-chained Epoch 2 referencing `hash1` with all members intact succeeds.
     let (_, prop2) = create_epoch_proposal(&bob, bob_p.id, 2, 1, hash1, 2, &recipients).unwrap();
     let signed2 = match storage.epochs().propose_epoch_cas(prop2).unwrap() {
         EpochCasOutcome::Confirmed(s) => s,
@@ -154,7 +150,6 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     let hash2 = group_proposal_hash(&signed2.proposal);
     assert_eq!(signed2.proposal.prev_epoch_hash, hash1);
 
-    // Once Carol is banned, rotating Epoch 3 WITHOUT Carol succeeds, and including banned Carol is rejected!
     storage
         .users()
         .ban_user(carol_p.id, "alice", "spam")
@@ -190,7 +185,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
     let chain = storage.epochs().load_channel_epochs(2, 0).unwrap();
     assert_eq!(chain.len(), 3);
 
-    // DM ACL enforcement: Carol cannot propose or wrap keys into Alice<->Bob DM.
+    // DM ACL enforcement
     let (dm, dm_created) = storage
         .topology()
         .open_or_create_dm(alice_p.id, bob_p.id)
@@ -217,10 +212,7 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         ],
     )
     .unwrap();
-    assert!(
-        storage.epochs().propose_epoch_cas(carol_dm_prop).is_err(),
-        "non-DM user cannot propose DM epoch"
-    );
+    assert!(storage.epochs().propose_epoch_cas(carol_dm_prop).is_err());
 
     let (_, alice_leaks_to_carol) = create_epoch_proposal(
         &alice,
@@ -239,39 +231,90 @@ fn hash_chained_epoch_cas_blocks_equivocation_and_warga_lockout() {
         storage
             .epochs()
             .propose_epoch_cas(alice_leaks_to_carol)
-            .is_err(),
-        "DM proposal wrapping keys for non-member Carol must be rejected"
+            .is_err()
     );
 
-    // Hansip cannot exclude KetuaTongkrongan when rushing Genesis Epoch 1 on a guild channel.
-    let mut mod_storage_setup = TempDir::new("hansip_genesis");
+    // Moderator cannot exclude Owner when rushing Genesis Epoch 1 on a guild channel.
+    let mod_storage_setup = TempDir::new("mod_genesis");
     let (s2, _) = ServerStorage::open(&mod_storage_setup.0, "GenesisGuard".into(), 60_000).unwrap();
     let inv2 = s2.users().get_invite_code().unwrap();
     let (_owner, _) = reg_test_user(&s2, "owner", &alice, "");
-    let (hansip, hansip_spk) = reg_test_user(&s2, "hansip", &bob, &inv2);
+    let (moderator, mod_spk) = reg_test_user(&s2, "moderator", &bob, &inv2);
     s2.users()
-        .set_user_role(hansip.id, cescord_proto::Role::Hansip)
+        .set_user_role(moderator.id, Role::Moderator)
         .unwrap();
-    let (_, hansip_lockout) = create_epoch_proposal(
+    let (_, mod_lockout) = create_epoch_proposal(
         &bob,
-        hansip.id,
+        moderator.id,
         2,
         0,
         [0u8; 32],
         1,
-        &[(hansip.id, bob.public_keys(), hansip_spk)],
+        &[(moderator.id, bob.public_keys(), mod_spk)],
     )
     .unwrap();
     assert!(
-        s2.epochs().propose_epoch_cas(hansip_lockout).is_err(),
-        "Hansip must not exclude KetuaTongkrongan on Genesis Epoch 1"
+        s2.epochs().propose_epoch_cas(mod_lockout).is_err(),
+        "Moderator must not exclude Owner on Genesis Epoch 1"
     );
     drop(s2);
-    let _ = &mut mod_storage_setup;
 
-    // Hansip cannot delete Owner messages or SystemNotice (`sender_id == 0`).
     assert!(
         storage.messages().delete_message(1, 1, &bob_p).is_err(),
         "Non-owner cannot delete SystemNotice"
+    );
+}
+
+#[test]
+fn genesis_epoch_exempts_migrated_user_with_none_prekey() {
+    let dir = TempDir::new("genesis_no_prekey");
+    let (storage, _) = ServerStorage::open(&dir.0, "GenesisExempt".into(), 60_000).unwrap();
+    let inv = storage.users().get_invite_code().unwrap();
+
+    let alice = HybridUserIdentity::generate().unwrap();
+    let bob = HybridUserIdentity::generate().unwrap();
+    let (alice_p, _) = reg_test_user(&storage, "alice_np", &alice, "");
+    let (bob_p, bob_spk) = reg_test_user(&storage, "bob_np", &bob, &inv);
+    drop(storage);
+
+    // Simulate v7->v9 migrated Owner whose `signed_prekey` is still `None`.
+    let db = Database::open(dir.0.join("cescord_server_v9.redb")).unwrap();
+    {
+        let wtx = db.begin_write().unwrap();
+        {
+            let mut ub = wtx.open_table(USER_BUNDLES_TABLE).unwrap();
+            let stripped = UserPublicBundle {
+                user_id: alice_p.id,
+                key_version: 1,
+                keys: alice.public_keys(),
+                signed_prekey: None,
+            };
+            ub.insert(
+                alice_p.id,
+                postcard::to_allocvec(&stripped).unwrap().as_slice(),
+            )
+            .unwrap();
+        }
+        wtx.commit().unwrap();
+    }
+    drop(db);
+
+    let (storage, _) = ServerStorage::open(&dir.0, "GenesisExempt".into(), 60_000).unwrap();
+    let (_, prop) = create_epoch_proposal(
+        &bob,
+        bob_p.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[(bob_p.id, bob.public_keys(), bob_spk)],
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            storage.epochs().propose_epoch_cas(prop).unwrap(),
+            EpochCasOutcome::Confirmed(_)
+        ),
+        "Genesis Epoch 1 must not deadlock when a legacy migrated user has signed_prekey == None"
     );
 }

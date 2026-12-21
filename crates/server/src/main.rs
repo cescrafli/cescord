@@ -9,15 +9,18 @@ use tokio::sync::oneshot;
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut bind_addr = "127.0.0.1:4242".to_string();
+    let mut udp_bind_arg: Option<String> = std::env::var("CESCORD_UDP_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut data_dir = PathBuf::from("cescord_data").join("server");
-    let mut server_name = "Tongkrongan Lokal CesCord".to_string();
+    let mut server_name = "CesCord Local Server".to_string();
     let mut fallback_port = false;
     let mut parent_stdin_watchdog = false;
     let mut has_tcp_flag = false;
     let mut has_data_flag = false;
     let mut initial_invite_code: Option<String> = None;
     let mut allow_open_registration = false;
-    let mut dpapi_local_machine = false;
     let mut limits = ServerLimits::default();
 
     let mut pos = Vec::new();
@@ -27,6 +30,10 @@ async fn main() {
             "--tcp" if i + 1 < args.len() => {
                 bind_addr = args[i + 1].clone();
                 has_tcp_flag = true;
+                i += 2;
+            }
+            "--udp" if i + 1 < args.len() => {
+                udp_bind_arg = Some(args[i + 1].clone());
                 i += 2;
             }
             "--data" if i + 1 < args.len() => {
@@ -41,6 +48,12 @@ async fn main() {
             "--max-connections" if i + 1 < args.len() => {
                 if let Ok(v) = args[i + 1].parse::<usize>() {
                     limits.max_connections = v.max(1);
+                }
+                i += 2;
+            }
+            "--max-connections-per-ip" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    limits.max_connections_per_ip = v.max(1);
                 }
                 i += 2;
             }
@@ -68,6 +81,12 @@ async fn main() {
                 }
                 i += 2;
             }
+            "--max-blob-disk-mb" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    limits.max_total_blob_disk_bytes = v.max(8) * 1024 * 1024;
+                }
+                i += 2;
+            }
             "--invite-code" if i + 1 < args.len() => {
                 initial_invite_code = Some(args[i + 1].clone());
                 i += 2;
@@ -80,10 +99,6 @@ async fn main() {
             }
             "--allow-open-registration" => {
                 allow_open_registration = true;
-                i += 1;
-            }
-            "--dpapi-local-machine" => {
-                dpapi_local_machine = true;
                 i += 1;
             }
             "--fallback-port" => {
@@ -112,12 +127,21 @@ async fn main() {
         Err(e) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "Alamat bind TCP tidak valid ('{bind_addr}'): {e}"
+                "Invalid TCP bind address ('{bind_addr}'): {e}"
             );
             std::process::exit(1);
         }
     };
-    let udp_bind = SocketAddr::new(tcp_bind.ip(), 0);
+    let udp_bind: SocketAddr = match udp_bind_arg {
+        Some(ref raw) => match raw.parse() {
+            Ok(addr) => addr,
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Invalid UDP bind address ('{raw}'): {e}");
+                std::process::exit(1);
+            }
+        },
+        None => SocketAddr::new(tcp_bind.ip(), 4243),
+    };
 
     let cfg = ServerConfig {
         tcp_bind,
@@ -127,36 +151,33 @@ async fn main() {
         limits: limits.clone(),
         initial_invite_code: initial_invite_code.clone(),
         allow_open_registration,
-        dpapi_local_machine,
     };
 
     let mut handle = match start_server(cfg).await {
         Ok(h) => h,
         Err(err) if fallback_port => {
-            let fallback_bind = SocketAddr::new(tcp_bind.ip(), 0);
             let fallback_cfg = ServerConfig {
-                tcp_bind: fallback_bind,
-                udp_bind,
+                tcp_bind: SocketAddr::new(tcp_bind.ip(), 0),
+                udp_bind: SocketAddr::new(udp_bind.ip(), 0),
                 data_dir: data_dir.clone(),
                 server_name,
                 limits,
                 initial_invite_code,
                 allow_open_registration,
-                dpapi_local_machine,
             };
             match start_server(fallback_cfg).await {
                 Ok(h) => h,
                 Err(e) => {
                     let _ = writeln!(
                         std::io::stderr(),
-                        "Gagal menjalankan cescord-server: {err} / {e}"
+                        "Failed to start cescord-server: {err} / {e}"
                     );
                     std::process::exit(1);
                 }
             }
         }
         Err(err) => {
-            let _ = writeln!(std::io::stderr(), "Gagal menjalankan cescord-server: {err}");
+            let _ = writeln!(std::io::stderr(), "Failed to start cescord-server: {err}");
             std::process::exit(1);
         }
     };
@@ -174,7 +195,7 @@ async fn main() {
 
     let _ = writeln!(
         stdout,
-        "=== CesCord Server (100% Rust | True E2EE v8 Hybrid PQC) ==="
+        "=== CesCord Server (100% Rust | True E2EE v9 Hybrid PQC) ==="
     );
     let _ = writeln!(stdout, "TCP Control : {}", handle.tcp_addr);
     let _ = writeln!(stdout, "UDP Voice   : {}", handle.udp_port);
@@ -184,7 +205,7 @@ async fn main() {
         "Fingerprint : {} (Ed25519 + NIST ML-DSA-65)",
         format_fingerprint_short(&handle.fingerprint)
     );
-    let _ = writeln!(stdout, "Tekan Ctrl+C untuk mematikan server.");
+    let _ = writeln!(stdout, "Press Ctrl+C to shut down the server.");
     let _ = stdout.flush();
 
     let (stdin_eof_tx, stdin_eof_rx) = oneshot::channel::<()>();

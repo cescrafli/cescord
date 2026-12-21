@@ -1,7 +1,9 @@
+pub mod error;
 pub mod migrations;
 pub mod repo;
 pub mod schema;
 
+pub use self::error::StorageError;
 use self::migrations::ensure_migrated_and_seeded;
 use self::repo::{
     blobs::BlobsRepo, epochs::EpochsRepo, messages::MessagesRepo, topology::TopologyRepo,
@@ -14,23 +16,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-use std::ptr;
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-    CryptUnprotectData,
-};
-use zeroize::Zeroize;
-
-const DPAPI_KEY_USER_MAGIC: &[u8; 9] = b"CCSRVDP8U";
-const DPAPI_KEY_MACHINE_MAGIC: &[u8; 9] = b"CCSRVDP8M";
+#[cfg(windows)]
+const DPAPI_KEY_USER_V9_MAGIC: &[u8; 9] = b"CCSRVDP9U";
+#[cfg(windows)]
+const DPAPI_KEY_LEGACY_V8_USER_MAGIC: &[u8; 9] = b"CCSRVDP8U";
+#[cfg(windows)]
+const DPAPI_KEY_LEGACY_V8_MACHINE_MAGIC: &[u8; 9] = b"CCSRVDP8M";
+#[cfg(windows)]
 const DPAPI_KEY_LEGACY_V6_MAGIC: &[u8; 8] = b"CCSRVDP6";
-const SERVER_DPAPI_ENTROPY: &[u8] = b"CesCord-Server-DPAPI-v6";
+#[cfg(windows)]
+const SERVER_DPAPI_ENTROPY_V9: &[u8] = b"CesCord-Server-DPAPI-v9";
+#[cfg(windows)]
+const SERVER_DPAPI_ENTROPY_LEGACY_V6: &[u8] = b"CesCord-Server-DPAPI-v6";
+
+#[cfg(unix)]
+const UNIX_KEY_RAW_MAGIC: &[u8; 9] = b"CCSRVUX9!";
+#[cfg(unix)]
+const UNIX_KEY_PW_MAGIC: &[u8; 9] = b"CCSRVPW9!";
 
 pub struct ServerStorage {
     db: Database,
     attachments_dir: PathBuf,
     server_name: String,
+    max_orphan_blob_bytes_per_user: u64,
+    max_total_blob_disk_bytes: u64,
 }
 
 impl ServerStorage {
@@ -39,7 +48,14 @@ impl ServerStorage {
         server_name: String,
         orphan_blob_ttl_ms: u64,
     ) -> Result<(Self, HybridServerIdentity), String> {
-        Self::open_with_options(data_dir, server_name, orphan_blob_ttl_ms, None, false)
+        Self::open_with_options(
+            data_dir,
+            server_name,
+            orphan_blob_ttl_ms,
+            None,
+            32 * 1024 * 1024,
+            2 * 1024 * 1024 * 1024,
+        )
     }
 
     pub fn open_with_options(
@@ -47,19 +63,22 @@ impl ServerStorage {
         server_name: String,
         orphan_blob_ttl_ms: u64,
         initial_invite_code: Option<String>,
-        dpapi_local_machine: bool,
+        max_orphan_blob_bytes_per_user: u64,
+        max_total_blob_disk_bytes: u64,
     ) -> Result<(Self, HybridServerIdentity), String> {
-        fs::create_dir_all(data_dir).map_err(|e| format!("Gagal buat direktori data: {e}"))?;
+        fs::create_dir_all(data_dir)
+            .map_err(|e| format!("Failed to create server data directory: {e}"))?;
         let attachments_dir = data_dir.join("attachments");
         fs::create_dir_all(&attachments_dir)
-            .map_err(|e| format!("Gagal buat direktori attachments: {e}"))?;
+            .map_err(|e| format!("Failed to create attachments directory: {e}"))?;
 
         let identity_path = data_dir.join("server_identity.key");
-        let identity = load_or_create_server_identity(&identity_path, dpapi_local_machine)?;
+        let identity = load_or_create_server_identity(&identity_path)?;
 
-        let v8_path = data_dir.join("cescord_server_v8.redb");
-        if !v8_path.exists() {
+        let v9_path = data_dir.join("cescord_server_v9.redb");
+        if !v9_path.exists() {
             let legacy_source = [
+                data_dir.join("cescord_server_v8.redb"),
                 data_dir.join("cescord_server_v7.redb"),
                 data_dir.join("cescord_server_v6.redb"),
                 data_dir.join("cescord_server_v5.redb"),
@@ -71,18 +90,17 @@ impl ServerStorage {
             .find(|p| p.exists());
 
             if let Some(src) = legacy_source {
-                let staging_path = data_dir.join("cescord_server_v8.redb.migrating");
+                let staging_path = data_dir.join("cescord_server_v9.redb.migrating");
                 let _ = fs::remove_file(&staging_path);
-                fs::copy(&src, &staging_path).map_err(|e| {
-                    format!("Gagal menyalin database lama untuk migrasi ke v8: {e}")
-                })?;
+                fs::copy(&src, &staging_path)
+                    .map_err(|e| format!("Failed to copy legacy database for v9 migration: {e}"))?;
                 let mig_res = (|| -> Result<(), String> {
                     let staging_db = Database::create(&staging_path)
-                        .map_err(|e| format!("Gagal buka staging redb v8: {e}"))?;
+                        .map_err(|e| format!("Failed to open staging redb v9: {e}"))?;
                     ensure_migrated_and_seeded(&staging_db, &server_name)?;
                     drop(staging_db);
-                    atomic_replace_file(&staging_path, &v8_path)
-                        .map_err(|e| format!("Gagal finalisasi rename redb v8: {e}"))?;
+                    atomic_replace_file(&staging_path, &v9_path)
+                        .map_err(|e| format!("Failed to finalize redb v9 rename: {e}"))?;
                     Ok(())
                 })();
                 if let Err(err) = mig_res {
@@ -92,13 +110,15 @@ impl ServerStorage {
             }
         }
 
-        let db = Database::create(&v8_path).map_err(|e| format!("Gagal buka redb v8: {e}"))?;
+        let db = Database::create(&v9_path).map_err(|e| format!("Failed to open redb v9: {e}"))?;
         ensure_migrated_and_seeded(&db, &server_name)?;
 
         let storage = Self {
             db,
             attachments_dir,
             server_name,
+            max_orphan_blob_bytes_per_user,
+            max_total_blob_disk_bytes,
         };
         if let Some(code) = initial_invite_code {
             storage.users().set_invite_code(&code)?;
@@ -124,6 +144,8 @@ impl ServerStorage {
         BlobsRepo {
             db: &self.db,
             attachments_dir: &self.attachments_dir,
+            max_orphan_blob_bytes_per_user: self.max_orphan_blob_bytes_per_user,
+            max_total_blob_disk_bytes: self.max_total_blob_disk_bytes,
         }
     }
 
@@ -170,7 +192,8 @@ impl ServerStorage {
     }
 }
 
-/// Atomically replaces `dst` with `tmp` without leaving a missing-file window on Windows.
+/// Atomically replaces `dst` with `tmp` without leaving a missing-file window.
+#[cfg(windows)]
 pub(crate) fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -186,7 +209,7 @@ pub(crate) fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()>
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: Both `src_w` and `dst_w` are valid null-terminated UTF-16 buffers on the stack.
+    // SAFETY: Both `src_w` and `dst_w` are valid null-terminated UTF-16 buffers.
     let ok = unsafe {
         MoveFileExW(
             src_w.as_ptr(),
@@ -201,71 +224,152 @@ pub(crate) fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()>
     }
 }
 
-fn seal_server_identity_blob(
-    seed: &[u8],
-    dpapi_local_machine: bool,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let magic = if dpapi_local_machine {
-        DPAPI_KEY_MACHINE_MAGIC
-    } else {
-        DPAPI_KEY_USER_MAGIC
-    };
-    let mut sealed = Zeroizing::new(Vec::with_capacity(magic.len() + seed.len() + 256));
-    sealed.extend_from_slice(magic);
-    sealed.extend_from_slice(&dpapi_protect(seed, dpapi_local_machine)?);
+#[cfg(unix)]
+pub(crate) fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, dst)?;
+    if let Some(parent) = dst.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn seal_server_identity_blob(seed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut sealed = Zeroizing::new(Vec::with_capacity(
+        DPAPI_KEY_USER_V9_MAGIC.len() + seed.len() + 256,
+    ));
+    sealed.extend_from_slice(DPAPI_KEY_USER_V9_MAGIC);
+    sealed.extend_from_slice(&dpapi_protect_user(seed)?);
     Ok(sealed)
 }
 
-fn load_or_create_server_identity(
-    identity_path: &Path,
-    dpapi_local_machine: bool,
-) -> Result<HybridServerIdentity, String> {
+#[cfg(windows)]
+fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerIdentity, String> {
     if identity_path.exists() {
-        let raw =
-            fs::read(identity_path).map_err(|e| format!("Gagal baca server_identity.key: {e}"))?;
-        if raw.starts_with(DPAPI_KEY_USER_MAGIC) {
-            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_USER_MAGIC.len()..])?);
-            let id = HybridServerIdentity::from_seed_bytes(&seed)?;
-            if dpapi_local_machine {
-                let sealed = seal_server_identity_blob(&seed, true)?;
-                write_secret_file_atomic(identity_path, &sealed)
-                    .map_err(|e| format!("Gagal migrasi DPAPI local-machine: {e}"))?;
-            }
-            Ok(id)
-        } else if raw.starts_with(DPAPI_KEY_MACHINE_MAGIC) {
-            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_MACHINE_MAGIC.len()..])?);
-            HybridServerIdentity::from_seed_bytes(&seed)
+        let raw = fs::read(identity_path)
+            .map_err(|e| format!("Failed to read server_identity.key: {e}"))?;
+        let (seed, needs_upgrade) = if raw.starts_with(DPAPI_KEY_USER_V9_MAGIC) {
+            (
+                Zeroizing::new(dpapi_unprotect(
+                    &raw[DPAPI_KEY_USER_V9_MAGIC.len()..],
+                    SERVER_DPAPI_ENTROPY_V9,
+                )?),
+                false,
+            )
+        } else if raw.starts_with(DPAPI_KEY_LEGACY_V8_USER_MAGIC) {
+            (
+                Zeroizing::new(dpapi_unprotect(
+                    &raw[DPAPI_KEY_LEGACY_V8_USER_MAGIC.len()..],
+                    SERVER_DPAPI_ENTROPY_LEGACY_V6,
+                )?),
+                true,
+            )
+        } else if raw.starts_with(DPAPI_KEY_LEGACY_V8_MACHINE_MAGIC) {
+            (
+                Zeroizing::new(dpapi_unprotect(
+                    &raw[DPAPI_KEY_LEGACY_V8_MACHINE_MAGIC.len()..],
+                    SERVER_DPAPI_ENTROPY_LEGACY_V6,
+                )?),
+                true,
+            )
         } else if raw.starts_with(DPAPI_KEY_LEGACY_V6_MAGIC) {
-            let seed = Zeroizing::new(dpapi_unprotect(&raw[DPAPI_KEY_LEGACY_V6_MAGIC.len()..])?);
-            let id = HybridServerIdentity::from_seed_bytes(&seed)?;
-            let sealed = seal_server_identity_blob(&seed, dpapi_local_machine)?;
-            write_secret_file_atomic(identity_path, &sealed)
-                .map_err(|e| format!("Gagal upgrade DPAPI v6->v8 server_identity.key: {e}"))?;
-            Ok(id)
+            (
+                Zeroizing::new(dpapi_unprotect(
+                    &raw[DPAPI_KEY_LEGACY_V6_MAGIC.len()..],
+                    SERVER_DPAPI_ENTROPY_LEGACY_V6,
+                )?),
+                true,
+            )
         } else {
-            // Upgrade legacy plaintext 64-byte seed transparently into DPAPI-sealed format.
-            let seed = Zeroizing::new(raw);
-            let id = HybridServerIdentity::from_seed_bytes(&seed)?;
-            let sealed = seal_server_identity_blob(&seed, dpapi_local_machine)?;
+            (Zeroizing::new(raw), true)
+        };
+        let id = HybridServerIdentity::from_seed_bytes(&seed).map_err(|e| e.to_string())?;
+        if needs_upgrade {
+            let sealed = seal_server_identity_blob(&seed)?;
             write_secret_file_atomic(identity_path, &sealed)
-                .map_err(|e| format!("Gagal upgrade DPAPI server_identity.key: {e}"))?;
-            Ok(id)
+                .map_err(|e| format!("Failed to upgrade server_identity.key to DPAPI v9: {e}"))?;
         }
+        Ok(id)
     } else {
-        let id = HybridServerIdentity::generate()?;
+        let id = HybridServerIdentity::generate().map_err(|e| e.to_string())?;
         let seed = id.to_seed_bytes();
-        let sealed = seal_server_identity_blob(&*seed, dpapi_local_machine)?;
+        let sealed = seal_server_identity_blob(&*seed)?;
         write_secret_file_atomic(identity_path, &sealed)
-            .map_err(|e| format!("Gagal simpan server_identity.key: {e}"))?;
+            .map_err(|e| format!("Failed to save server_identity.key: {e}"))?;
         Ok(id)
     }
 }
 
+/// Creates `path` with a protected owner-only NTFS DACL (`OW`, `SYSTEM`, `Administrators`)
+/// before writing any secret key bytes, then atomically replaces `dst`.
+#[cfg(windows)]
 fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
     let tmp = path.with_extension("key.tmp");
     let res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        std::io::Write::write_all(&mut f, data)?;
+        let sddl_w: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd = ptr::null_mut();
+        // SAFETY: `sddl_w` is null-terminated UTF-16; `sd` is released via `LocalFree` below.
+        let ok_sd = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok_sd == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let tmp_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `tmp_w` and `sa` live across `CreateFileW`, and `sd` is freed immediately after.
+        let handle = unsafe {
+            CreateFileW(
+                tmp_w.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        unsafe {
+            let _ = LocalFree(sd);
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is an exclusively owned valid Windows file handle.
+        let mut f = unsafe { fs::File::from_raw_handle(handle) };
+        f.write_all(data)?;
         f.sync_all()?;
         drop(f);
         atomic_replace_file(&tmp, path)?;
@@ -277,8 +381,16 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     res
 }
 
-fn dpapi_protect(plaintext: &[u8], local_machine: bool) -> Result<Vec<u8>, String> {
-    let mut entropy = SERVER_DPAPI_ENTROPY.to_vec();
+#[cfg(windows)]
+fn dpapi_protect_user(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
+    use zeroize::Zeroize;
+
+    let mut entropy = SERVER_DPAPI_ENTROPY_V9.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: plaintext.len() as u32,
         pbData: plaintext.as_ptr() as *mut u8,
@@ -291,11 +403,7 @@ fn dpapi_protect(plaintext: &[u8], local_machine: bool) -> Result<Vec<u8>, Strin
         cbData: 0,
         pbData: ptr::null_mut(),
     };
-    let flags = if local_machine {
-        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE
-    } else {
-        CRYPTPROTECT_UI_FORBIDDEN
-    };
+    // CurrentUser scope only (`CRYPTPROTECT_LOCAL_MACHINE` is intentionally forbidden).
     let ok = unsafe {
         CryptProtectData(
             &in_blob,
@@ -303,13 +411,13 @@ fn dpapi_protect(plaintext: &[u8], local_machine: bool) -> Result<Vec<u8>, Strin
             &entropy_blob,
             ptr::null_mut(),
             ptr::null_mut(),
-            flags,
+            CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )
     };
     entropy.zeroize();
     if ok == 0 || out_blob.pbData.is_null() {
-        return Err("Gagal menyegel server_identity.key dengan Windows DPAPI.".into());
+        return Err("Failed to seal server_identity.key with Windows CurrentUser DPAPI.".into());
     }
     let sealed = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
@@ -320,8 +428,16 @@ fn dpapi_protect(plaintext: &[u8], local_machine: bool) -> Result<Vec<u8>, Strin
     Ok(sealed)
 }
 
-fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
-    let mut entropy = SERVER_DPAPI_ENTROPY.to_vec();
+#[cfg(windows)]
+fn dpapi_unprotect(sealed: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+    use zeroize::Zeroize;
+
+    let mut entropy = entropy_bytes.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: sealed.len() as u32,
         pbData: sealed.as_ptr() as *mut u8,
@@ -347,15 +463,96 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     };
     entropy.zeroize();
     if ok == 0 || out_blob.pbData.is_null() {
-        return Err("Gagal membuka segel DPAPI server_identity.key.".into());
+        return Err("Failed to unseal DPAPI server_identity.key.".into());
     }
     let plain = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let out = slice.to_vec();
-        // Zero native DPAPI heap allocation before releasing.
         ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
         let _ = LocalFree(out_blob.pbData as *mut std::ffi::c_void);
         out
     };
     Ok(plain)
+}
+
+#[cfg(unix)]
+fn seal_unix_server_identity(seed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    if let Ok(pw) = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE")
+        && !pw.is_empty()
+    {
+        return cescord_crypto::auth::seal_server_key_with_password(seed, pw.as_bytes())
+            .map_err(|e| e.to_string());
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(UNIX_KEY_RAW_MAGIC.len() + seed.len()));
+    out.extend_from_slice(UNIX_KEY_RAW_MAGIC);
+    out.extend_from_slice(seed);
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerIdentity, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if identity_path.exists() {
+        let _ = fs::set_permissions(identity_path, fs::Permissions::from_mode(0o600));
+        let raw = fs::read(identity_path)
+            .map_err(|e| format!("Failed to read server_identity.key: {e}"))?;
+        let (seed, needs_upgrade) = if raw.starts_with(UNIX_KEY_PW_MAGIC) {
+            let pw = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE").map_err(|_| {
+                "CESCORD_SERVER_KEY_PASSPHRASE is required to unlock server_identity.key"
+                    .to_string()
+            })?;
+            (
+                cescord_crypto::auth::open_server_key_with_password(&raw, pw.as_bytes())
+                    .map_err(|e| e.to_string())?,
+                false,
+            )
+        } else if raw.starts_with(UNIX_KEY_RAW_MAGIC) {
+            let s = Zeroizing::new(raw[UNIX_KEY_RAW_MAGIC.len()..].to_vec());
+            let want_pw =
+                std::env::var("CESCORD_SERVER_KEY_PASSPHRASE").is_ok_and(|p| !p.is_empty());
+            (s, want_pw)
+        } else {
+            (Zeroizing::new(raw), true)
+        };
+        let id = HybridServerIdentity::from_seed_bytes(&seed).map_err(|e| e.to_string())?;
+        if needs_upgrade {
+            let sealed = seal_unix_server_identity(&seed)?;
+            write_secret_file_atomic(identity_path, &sealed)
+                .map_err(|e| format!("Failed to upgrade server_identity.key: {e}"))?;
+        }
+        Ok(id)
+    } else {
+        let id = HybridServerIdentity::generate().map_err(|e| e.to_string())?;
+        let seed = id.to_seed_bytes();
+        let sealed = seal_unix_server_identity(&*seed)?;
+        write_secret_file_atomic(identity_path, &sealed)
+            .map_err(|e| format!("Failed to save server_identity.key: {e}"))?;
+        Ok(id)
+    }
+}
+
+#[cfg(unix)]
+fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = path.with_extension("key.tmp");
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        atomic_replace_file(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }

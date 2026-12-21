@@ -1,10 +1,13 @@
 use crate::storage::schema::now_unix_ms;
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+
+pub const MAX_AUDIT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityEventKind {
@@ -18,6 +21,7 @@ pub enum SecurityEventKind {
     UserUnbanned,
     RoleUpdated,
     ActionRateLimited,
+    AuditDropped,
 }
 
 impl SecurityEventKind {
@@ -33,6 +37,7 @@ impl SecurityEventKind {
             Self::UserUnbanned => "UserUnbanned",
             Self::RoleUpdated => "RoleUpdated",
             Self::ActionRateLimited => "ActionRateLimited",
+            Self::AuditDropped => "AuditDropped",
         }
     }
 }
@@ -48,6 +53,7 @@ pub struct SecurityAuditLog {
     max_entries: usize,
     entries: Mutex<VecDeque<SecurityAuditEvent>>,
     file_tx: Option<mpsc::Sender<String>>,
+    dropped_count: Arc<AtomicU64>,
 }
 
 impl Default for SecurityAuditLog {
@@ -56,13 +62,37 @@ impl Default for SecurityAuditLog {
             max_entries: 512,
             entries: Mutex::new(VecDeque::with_capacity(64)),
             file_tx: None,
+            dropped_count: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
+fn rotate_if_oversized(path: &Path, max_bytes: u64, file: &mut Option<fs::File>) {
+    let cur_len = file
+        .as_ref()
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .or_else(|| fs::metadata(path).ok().map(|m| m.len()))
+        .unwrap_or(0);
+    if cur_len < max_bytes {
+        return;
+    }
+    *file = None;
+    let rotated = PathBuf::from(format!("{}.1", path.display()));
+    let _ = fs::remove_file(&rotated);
+    let _ = fs::rename(path, &rotated);
+    *file = OpenOptions::new().create(true).append(true).open(path).ok();
+}
+
 impl SecurityAuditLog {
     pub fn with_jsonl_file(path: PathBuf) -> Self {
+        Self::with_jsonl_file_max_bytes(path, MAX_AUDIT_FILE_BYTES)
+    }
+
+    pub fn with_jsonl_file_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
         let (tx, mut rx) = mpsc::channel::<String>(512);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_worker = Arc::clone(&dropped);
         std::thread::Builder::new()
             .name("cescord-audit-log".into())
             .spawn(move || {
@@ -72,6 +102,21 @@ impl SecurityAuditLog {
                     .open(&path)
                     .ok();
                 while let Some(line) = rx.blocking_recv() {
+                    let lost = dropped_worker.swap(0, Ordering::AcqRel);
+                    if lost > 0 {
+                        rotate_if_oversized(&path, max_bytes, &mut file);
+                        let summary = format!(
+                            "{{\"unix_ms\":{},\"kind\":\"{}\",\"detail\":\"Dropped {} audit log entries due to backpressure\"}}",
+                            now_unix_ms(),
+                            SecurityEventKind::AuditDropped.as_str(),
+                            lost
+                        );
+                        if let Some(f) = file.as_mut() {
+                            let _ = writeln!(f, "{summary}");
+                            let _ = f.flush();
+                        }
+                    }
+                    rotate_if_oversized(&path, max_bytes, &mut file);
                     if let Some(f) = file.as_mut()
                         && writeln!(f, "{line}").is_ok()
                     {
@@ -87,6 +132,7 @@ impl SecurityAuditLog {
             max_entries: 512,
             entries: Mutex::new(VecDeque::with_capacity(64)),
             file_tx: Some(tx),
+            dropped_count: dropped,
         }
     }
 
@@ -100,7 +146,9 @@ impl SecurityAuditLog {
                 kind.as_str(),
                 escape_json(&detail_str)
             );
-            let _ = tx.try_send(line);
+            if tx.try_send(line).is_err() {
+                self.dropped_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Ok(mut guard) = self.entries.lock() {
             if guard.len() >= self.max_entries {
@@ -112,6 +160,10 @@ impl SecurityAuditLog {
                 detail: detail_str,
             });
         }
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> Vec<SecurityAuditEvent> {

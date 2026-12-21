@@ -1,6 +1,7 @@
+use cescord_crypto::CryptoError;
 use cescord_crypto::auth::{
-    hash_password, open_identity_vault, seal_identity_vault, sign_auth_proof, verify_auth_proof,
-    verify_password,
+    export_encrypted_identity_backup, hash_password, import_encrypted_identity_backup,
+    open_identity_vault, seal_identity_vault, sign_auth_proof, verify_auth_proof, verify_password,
 };
 use cescord_crypto::e2ee_text::{
     ChatOpContext, decrypt_attachment_bytes, encrypt_attachment_bytes,
@@ -47,7 +48,10 @@ fn hybrid_handshake_rejects_partial_signature_tamper_and_server_tofu_change() {
     let err = client_finish_handshake(c_st, &s_hello, Some(&fp))
         .err()
         .unwrap();
-    assert!(err.contains("ML-DSA-65"));
+    assert!(
+        err.to_string().contains("ML-DSA-65"),
+        "unexpected error: {err}"
+    );
 
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (mut s_hello, _) = server_respond_handshake(&srv, &c_hello).unwrap();
@@ -55,12 +59,18 @@ fn hybrid_handshake_rejects_partial_signature_tamper_and_server_tofu_change() {
     let err = client_finish_handshake(c_st, &s_hello, Some(&fp))
         .err()
         .unwrap();
-    assert!(err.contains("Ed25519"));
+    assert!(
+        err.to_string().contains("Ed25519"),
+        "unexpected error: {err}"
+    );
 
     let rogue = HybridServerIdentity::generate().unwrap();
     let (c_st, c_hello) = client_begin_handshake().unwrap();
     let (s_hello, _) = server_respond_handshake(&rogue, &c_hello).unwrap();
-    assert!(client_finish_handshake(c_st, &s_hello, Some(&fp)).is_err());
+    assert!(matches!(
+        client_finish_handshake(c_st, &s_hello, Some(&fp)),
+        Err(CryptoError::TofuMismatch { .. })
+    ));
 }
 
 #[test]
@@ -86,14 +96,50 @@ fn transcript_bound_auth_proof_prevents_replay_across_sessions_and_tamper() {
     bad_pq.mldsa65_sig[50] ^= 0x80;
     assert!(verify_auth_proof(&pub_keys, &sk1.transcript_hash, "login:cescr", &bad_pq).is_err());
 
-    let vault = seal_identity_vault(&user, b"super-rahasia-123").unwrap();
-    let restored = open_identity_vault(&vault, b"super-rahasia-123").unwrap();
+    let vault = seal_identity_vault(&user, b"super-secret-123").unwrap();
+    let restored = open_identity_vault(&vault, b"super-secret-123").unwrap();
     assert_eq!(restored.fingerprint(), user.fingerprint());
-    assert!(open_identity_vault(&vault, b"salah").is_err());
+    assert!(open_identity_vault(&vault, b"wrong").is_err());
 
-    let phc = hash_password("super-rahasia-123").unwrap();
-    assert!(verify_password("super-rahasia-123", &phc));
-    assert!(!verify_password("salah", &phc));
+    let phc = hash_password("super-secret-123").unwrap();
+    assert!(verify_password("super-secret-123", &phc));
+    assert!(!verify_password("wrong", &phc));
+}
+
+#[test]
+fn encrypted_identity_backup_roundtrip_preserves_prekey_and_rejects_tamper() {
+    let user = HybridUserIdentity::generate().unwrap();
+    let (spk_sec, spk_pub) = generate_signed_prekey(&user, 42, NOW_MS).unwrap();
+
+    let blob = export_encrypted_identity_backup(&user, &spk_sec, b"migration-pw-99").unwrap();
+    let (restored_id, restored_pk) =
+        import_encrypted_identity_backup(&blob, b"migration-pw-99").unwrap();
+    assert_eq!(restored_id.fingerprint(), user.fingerprint());
+    assert_eq!(restored_pk.prekey_id, 42);
+    assert_eq!(restored_pk.created_at_ms, NOW_MS);
+    assert_eq!(
+        restored_pk.sign_bundle(&restored_id).x25519_pk,
+        spk_pub.x25519_pk
+    );
+
+    // Wrong password must fail
+    assert!(import_encrypted_identity_backup(&blob, b"wrong-pw").is_err());
+
+    // Tampered ciphertext byte must fail
+    let mut tampered = blob.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(import_encrypted_identity_backup(&tampered, b"migration-pw-99").is_err());
+
+    // Trailing byte must fail
+    let mut trailing = blob.to_vec();
+    trailing.push(0xAA);
+    assert!(import_encrypted_identity_backup(&trailing, b"migration-pw-99").is_err());
+
+    // Wrong magic must fail
+    let mut bad_magic = blob.to_vec();
+    bad_magic[0] ^= 0xFF;
+    assert!(import_encrypted_identity_backup(&bad_magic, b"migration-pw-99").is_err());
 }
 
 #[test]
@@ -129,17 +175,17 @@ fn bit_flip_overflow_duplicate_and_signed_prekey_fs_envelopes() {
     let mut overflow_prop = prop.clone();
     overflow_prop.expected_prev_epoch = u64::MAX;
     overflow_prop.new_epoch = u64::MAX;
-    assert!(verify_epoch_proposal_signature(&overflow_prop, &alice_pk, false).is_err());
+    assert!(verify_epoch_proposal_signature(&overflow_prop, &alice_pk).is_err());
 
     // Duplicate recipient_id MUST be rejected even before crypto verification
     let mut dup_prop = prop.clone();
     dup_prop.envelopes.push(prop.envelopes[0].clone());
-    assert!(verify_epoch_proposal_signature(&dup_prop, &alice_pk, false).is_err());
+    assert!(verify_epoch_proposal_signature(&dup_prop, &alice_pk).is_err());
 
-    // Stripping recipient_prekey_id to 0 on live v8 MUST fail
+    // Stripping recipient_prekey_id to 0 on live v9 MUST fail
     let mut zero_prekey_prop = prop.clone();
     zero_prekey_prop.envelopes[0].recipient_prekey_id = 0;
-    assert!(verify_epoch_proposal_signature(&zero_prekey_prop, &alice_pk, false).is_err());
+    assert!(verify_epoch_proposal_signature(&zero_prekey_prop, &alice_pk).is_err());
 
     let b_fp = bob.fingerprint();
     let b_pks = [&b_spk_sec1];
@@ -180,7 +226,6 @@ fn bit_flip_overflow_duplicate_and_signed_prekey_fs_envelopes() {
     assert_eq!(bob_key.digest(), clean_key.digest());
 
     // Prekey FS test: Bob rotates to prekey #2 and drops prekey #1.
-    // Even if an attacker compromises Bob's identity seed + server DB, prekey #1 history cannot unwrap!
     let (b_spk_sec2, b_spk_pub2) = generate_signed_prekey(&bob, 2, NOW_MS + 10_000).unwrap();
     assert!(
         open_epoch_proposal(2, &b_fp, &clean_prop, &alice_pk, &[&b_spk_sec2]).is_err(),
@@ -204,22 +249,22 @@ fn bit_flip_overflow_duplicate_and_signed_prekey_fs_envelopes() {
     assert_eq!(prop2.prev_epoch_hash, chain_hash);
     assert!(open_epoch_proposal(2, &b_fp, &prop2, &alice_pk, &[&b_spk_sec2]).is_ok());
 
-    let (mut att_ct, fkey, fnonce) = encrypt_attachment_bytes(b"rahasia gambar", 10, 1).unwrap();
+    let (mut att_ct, fkey, fnonce) = encrypt_attachment_bytes(b"secret image", 10, 1).unwrap();
     assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 99, 1).is_err());
     assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 2).is_err());
     att_ct[0] ^= 0x01;
     assert!(decrypt_attachment_bytes(&att_ct, &fkey, &fnonce, 10, 1).is_err());
 
     let plain = PlainChatContent {
-        body: "pesan E2EE sangat rahasia".into(),
+        body: "top secret E2EE message".into(),
         reply_to: Some(1),
-        reply_preview: Some("Alice: sebelumnya".into()),
+        reply_preview: Some("Alice: previous".into()),
         attachment: Some(EncryptedAttachmentRef {
             meta: AttachmentMeta {
                 hash: [9u8; 32],
                 filename: "a.bin".into(),
                 mime: "application/octet-stream".into(),
-                size_bytes: 14,
+                size_bytes: 12,
             },
             channel_id: 10,
             sender_id: 1,
@@ -227,17 +272,8 @@ fn bit_flip_overflow_duplicate_and_signed_prekey_fs_envelopes() {
             file_nonce: fnonce,
         }),
     };
-    let payload = seal_chat_payload(
-        &clean_key,
-        &alice,
-        1,
-        1001,
-        0,
-        NOW_MS,
-        ChatOpContext::New,
-        &plain,
-    )
-    .unwrap();
+    let payload =
+        seal_chat_payload(&clean_key, &alice, 1, 0, NOW_MS, ChatOpContext::New, &plain).unwrap();
     assert_eq!((payload.ciphertext.len() - 16) % 128, 0);
 
     for i in 0..payload.ciphertext.len() {
@@ -252,65 +288,76 @@ fn bit_flip_overflow_duplicate_and_signed_prekey_fs_envelopes() {
         open_chat_payload_stateless(&bob_key, &alice_pk, 2, ChatOpContext::New, &payload).is_err()
     );
 
-    let forged_by_bob = seal_chat_payload(
-        &bob_key,
-        &bob,
-        1,
-        5555,
-        0,
-        NOW_MS,
-        ChatOpContext::New,
-        &plain,
-    )
-    .unwrap();
+    let forged_by_bob =
+        seal_chat_payload(&bob_key, &bob, 1, 0, NOW_MS, ChatOpContext::New, &plain).unwrap();
     assert!(
         open_chat_payload_stateless(&clean_key, &alice_pk, 1, ChatOpContext::New, &forged_by_bob)
             .is_err(),
         "group member Bob MUST NOT be able to impersonate Alice"
     );
 
+    let clean_voice = clean_key.derive_voice_epoch_key();
+    let bob_voice = bob_key.derive_voice_epoch_key();
     let vpkt = seal_voice_e2ee(
-        &clean_key,
+        &clean_voice,
         &alice,
         1,
         2002,
         0,
-        &VoicePayloadKind::Soundboard(SoundEffect::LaserKuantum),
+        &VoicePayloadKind::Soundboard(SoundEffect::QuantumZap),
     )
     .unwrap();
     for i in 0..vpkt.ciphertext.len() {
         let mut flipped = vpkt.clone();
         flipped.ciphertext[i] ^= 0x02;
         let mut guard = ReplayWindow::default();
-        assert!(open_voice_e2ee(&bob_key, &alice_pk.ed25519_vk, &flipped, &mut guard).is_err());
+        assert!(open_voice_e2ee(&bob_voice, &alice_pk.ed25519_vk, &flipped, &mut guard).is_err());
     }
     let forged_voice = seal_voice_e2ee(
-        &bob_key,
+        &bob_voice,
         &bob,
         1,
         9999,
         0,
-        &VoicePayloadKind::Soundboard(SoundEffect::LaserKuantum),
+        &VoicePayloadKind::Soundboard(SoundEffect::QuantumZap),
     )
     .unwrap();
     let mut guard = ReplayWindow::default();
-    assert!(open_voice_e2ee(&clean_key, &alice_pk.ed25519_vk, &forged_voice, &mut guard).is_err());
+    assert!(
+        open_voice_e2ee(
+            &clean_voice,
+            &alice_pk.ed25519_vk,
+            &forged_voice,
+            &mut guard
+        )
+        .is_err()
+    );
     drop(a_spk_sec);
 }
 
 #[test]
-fn bounded_symmetric_ratchet_deletes_consumed_keys_and_enforces_4096_cap() {
+fn bounded_symmetric_ratchet_destroys_raw_epoch_key_and_enforces_4096_cap() {
     let alice = HybridUserIdentity::generate().unwrap();
     let alice_pk = alice.public_keys();
     let key = ChannelEpochKey::from_raw(5, 1, [0x42u8; 32]);
     let mut alice_ring = ChannelKeyring::default();
     let mut bob_ring = ChannelKeyring::default();
-    alice_ring.insert_epoch(key.clone());
-    bob_ring.insert_epoch(key);
+    let mut cold_ring = ChannelKeyring::default();
+
+    // Alice has live send authority; Bob only receives; cold_ring mimics restart (my_live_uid = None).
+    alice_ring.install_epoch(key.clone(), &[1, 2], Some(1));
+    bob_ring.install_epoch(key.clone(), &[1, 2], Some(2));
+    cold_ring.install_epoch(key, &[1, 2], None);
+    assert!(alice_ring.has_live_sender_chain(5, 1));
+    assert!(!cold_ring.has_live_sender_chain(5, 1));
+    assert!(
+        cold_ring.next_text_message_key(5, 1).is_err(),
+        "cold-hydrated epoch without live sender chain must force rotation before sending"
+    );
 
     let mut sent = Vec::new();
     for idx in 0..3u64 {
-        let (seq, mkey) = alice_ring.next_text_message_key(5, 1, 1).unwrap();
+        let (seq, mkey) = alice_ring.next_text_message_key(5, 1).unwrap();
         assert_eq!(seq, idx);
         let env = seal_chat_payload_with_key(
             5,
@@ -318,7 +365,6 @@ fn bounded_symmetric_ratchet_deletes_consumed_keys_and_enforces_4096_cap() {
             &mkey,
             &alice,
             1,
-            alice_ring.sender_instance_id(),
             seq,
             NOW_MS + idx,
             ChatOpContext::New,
@@ -335,12 +381,11 @@ fn bounded_symmetric_ratchet_deletes_consumed_keys_and_enforces_4096_cap() {
 
     // Receive out-of-order: #2 first, #0 second, #1 third
     {
-        let (epk, chain) = bob_ring
-            .live_text_chain_mut(5, 1, 1, alice_ring.sender_instance_id())
-            .unwrap();
+        let chain = bob_ring.live_text_chain_mut(5, 1, 1).unwrap();
         assert_eq!(
             open_chat_payload_ratcheted_live(
-                epk,
+                5,
+                1,
                 &alice_pk,
                 1,
                 ChatOpContext::New,
@@ -356,25 +401,35 @@ fn bounded_symmetric_ratchet_deletes_consumed_keys_and_enforces_4096_cap() {
         forged.sender_seq = 99;
         forged.ciphertext[0] ^= 0x55;
         assert!(
-            open_chat_payload_ratcheted_live(epk, &alice_pk, 1, ChatOpContext::New, &forged, chain)
-                .is_err()
+            open_chat_payload_ratcheted_live(
+                5,
+                1,
+                &alice_pk,
+                1,
+                ChatOpContext::New,
+                &forged,
+                chain
+            )
+            .is_err()
         );
         // Replaying #2 must fail (key wiped right after AEAD open)
-        assert!(
+        assert!(matches!(
             open_chat_payload_ratcheted_live(
-                epk,
+                5,
+                1,
                 &alice_pk,
                 1,
                 ChatOpContext::New,
                 &sent[2],
                 chain
-            )
-            .is_err()
-        );
+            ),
+            Err(CryptoError::Replay(_))
+        ));
         // Delayed #0 still unwraps cleanly using skipped key, then #0 key is deleted permanently!
         assert_eq!(
             open_chat_payload_ratcheted_live(
-                epk,
+                5,
+                1,
                 &alice_pk,
                 1,
                 ChatOpContext::New,
@@ -385,17 +440,20 @@ fn bounded_symmetric_ratchet_deletes_consumed_keys_and_enforces_4096_cap() {
             .body,
             "ratchet-0"
         );
-        assert!(
+        assert!(matches!(
             open_chat_payload_ratcheted_live(
-                epk,
+                5,
+                1,
                 &alice_pk,
                 1,
                 ChatOpContext::New,
                 &sent[0],
                 chain
-            )
-            .is_err()
-        );
+            ),
+            Err(CryptoError::Replay(_))
+        ));
+        // Remaining chain state cannot derive consumed seq=0 even if previewed directly.
+        assert!(matches!(chain.preview_key(0), Err(CryptoError::Replay(_))));
     }
 
     // Advance alice_ring up to MAX_RATCHET_STEPS_PER_EPOCH (4096) and verify soft/hard bounds
@@ -403,70 +461,17 @@ fn bounded_symmetric_ratchet_deletes_consumed_keys_and_enforces_4096_cap() {
         if idx >= SOFT_ROTATE_RATCHET_THRESHOLD {
             assert!(alice_ring.needs_proactive_text_rotation(5, 1));
         }
-        alice_ring.next_text_message_key(5, 1, 1).unwrap();
+        alice_ring.next_text_message_key(5, 1).unwrap();
     }
     assert!(alice_ring.is_text_ratchet_exhausted(5, 1));
-    assert!(
-        alice_ring.next_text_message_key(5, 1, 1).is_err(),
-        "Ratchet step >= 4096 must fail cleanly and require epoch rotation"
-    );
+    assert!(matches!(
+        alice_ring.next_text_message_key(5, 1),
+        Err(CryptoError::RatchetExhausted(_))
+    ));
 }
 
 #[test]
-fn reconnect_session_instance_prevents_nonce_reuse_and_udp_direction_blocks_reflection() {
-    let alice = HybridUserIdentity::generate().unwrap();
-    let alice_pk = alice.public_keys();
-    let key = ChannelEpochKey::from_raw(5, 1, [0x42u8; 32]);
-
-    let inst1: u64 = 0x1111_2222_3333_4444;
-    let inst2: u64 = 0xAAAA_BBBB_CCCC_DDDD;
-
-    let m1 = seal_chat_payload(
-        &key,
-        &alice,
-        1,
-        inst1,
-        0,
-        NOW_MS,
-        ChatOpContext::New,
-        &PlainChatContent {
-            body: "sesi pertama".into(),
-            reply_to: None,
-            reply_preview: None,
-            attachment: None,
-        },
-    )
-    .unwrap();
-    let m2 = seal_chat_payload(
-        &key,
-        &alice,
-        1,
-        inst2,
-        0,
-        NOW_MS,
-        ChatOpContext::New,
-        &PlainChatContent {
-            body: "sesi pertama".into(),
-            reply_to: None,
-            reply_preview: None,
-            attachment: None,
-        },
-    )
-    .unwrap();
-    assert_ne!(m1.ciphertext, m2.ciphertext);
-    assert_eq!(
-        open_chat_payload_stateless(&key, &alice_pk, 1, ChatOpContext::New, &m1)
-            .unwrap()
-            .body,
-        "sesi pertama"
-    );
-    assert_eq!(
-        open_chat_payload_stateless(&key, &alice_pk, 1, ChatOpContext::New, &m2)
-            .unwrap()
-            .body,
-        "sesi pertama"
-    );
-
+fn udp_direction_blocks_reflection_and_replay_map_caps_voice_instances() {
     let mut rmap = ReplayMap::default();
     for inst in 1..=6u64 {
         assert!(check_replay_map(&rmap, 5, 1, 1, inst, inst));
@@ -513,14 +518,14 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
     let alice = HybridUserIdentity::generate().unwrap();
     let alice_pk = alice.public_keys();
     let key = ChannelEpochKey::from_raw(5, 1, [0x42u8; 32]);
+    let voice_key = key.derive_voice_epoch_key();
     let mut ring = ChannelKeyring::default();
-    ring.insert_epoch(key.clone());
+    ring.install_epoch(key.clone(), &[1], Some(1));
 
     let msg0 = seal_chat_payload(
         &key,
         &alice,
         1,
-        10,
         0,
         NOW_MS,
         ChatOpContext::New,
@@ -533,32 +538,32 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
     )
     .unwrap();
     {
-        let (ek, ch) = ring.live_text_chain_mut(5, 1, 1, 10).unwrap();
+        let ch = ring.live_text_chain_mut(5, 1, 1).unwrap();
         assert!(
-            open_chat_payload_ratcheted_live(ek, &alice_pk, 1, ChatOpContext::New, &msg0, ch)
+            open_chat_payload_ratcheted_live(5, 1, &alice_pk, 1, ChatOpContext::New, &msg0, ch)
                 .is_ok()
         );
         assert!(
-            open_chat_payload_ratcheted_live(ek, &alice_pk, 1, ChatOpContext::New, &msg0, ch)
+            open_chat_payload_ratcheted_live(5, 1, &alice_pk, 1, ChatOpContext::New, &msg0, ch)
                 .is_err()
         );
     }
 
     let mut voice_guard = ReplayWindow::default();
     let mut forged = seal_voice_e2ee(
-        &key,
+        &voice_key,
         &alice,
         1,
         20,
         9999,
-        &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
+        &VoicePayloadKind::Soundboard(SoundEffect::Quack),
     )
     .unwrap();
     forged.ciphertext[0] ^= 0xAA;
-    assert!(open_voice_e2ee(&key, &alice_pk.ed25519_vk, &forged, &mut voice_guard).is_err());
+    assert!(open_voice_e2ee(&voice_key, &alice_pk.ed25519_vk, &forged, &mut voice_guard).is_err());
 
     let legit0 = seal_voice_e2ee(
-        &key,
+        &voice_key,
         &alice,
         1,
         20,
@@ -566,8 +571,8 @@ fn replay_attacks_and_forged_high_seq_cannot_poison_window() {
         &VoicePayloadKind::Soundboard(SoundEffect::Boing),
     )
     .unwrap();
-    assert!(open_voice_e2ee(&key, &alice_pk.ed25519_vk, &legit0, &mut voice_guard).is_ok());
-    assert!(open_voice_e2ee(&key, &alice_pk.ed25519_vk, &legit0, &mut voice_guard).is_err());
+    assert!(open_voice_e2ee(&voice_key, &alice_pk.ed25519_vk, &legit0, &mut voice_guard).is_ok());
+    assert!(open_voice_e2ee(&voice_key, &alice_pk.ed25519_vk, &legit0, &mut voice_guard).is_err());
 }
 
 #[test]
@@ -597,17 +602,17 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     let k1_eve = open_epoch_proposal(3, &eve.fingerprint(), &p1, &alice_pk, &[&e_sec]).unwrap();
+    let k1_eve_voice = k1_eve.derive_voice_epoch_key();
 
     let msg_ep1 = seal_chat_payload(
         &k1_alice,
         &alice,
         1,
-        101,
         0,
         NOW_MS,
         ChatOpContext::New,
         &PlainChatContent {
-            body: "sebelum eve di-kick".into(),
+            body: "before eve kicked".into(),
             reply_to: None,
             reply_preview: None,
             attachment: None,
@@ -618,7 +623,7 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         open_chat_payload_stateless(&k1_eve, &alice_pk, 1, ChatOpContext::New, &msg_ep1)
             .unwrap()
             .body,
-        "sebelum eve di-kick"
+        "before eve kicked"
     );
 
     let (k2_alice, p2) = create_epoch_proposal(
@@ -632,10 +637,12 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
     )
     .unwrap();
     let k2_bob = open_epoch_proposal(2, &bob.fingerprint(), &p2, &alice_pk, &[&b_sec]).unwrap();
+    let k2_alice_voice = k2_alice.derive_voice_epoch_key();
+    let k2_bob_voice = k2_bob.derive_voice_epoch_key();
     assert!(open_epoch_proposal(3, &eve.fingerprint(), &p2, &alice_pk, &[&e_sec]).is_err());
 
     let mut ring = ChannelKeyring::default();
-    ring.insert_epoch(k2_alice.clone());
+    ring.install_epoch(k2_alice.clone(), &[1, 2], Some(1));
     ring.raise_min_live_epoch(2, 2);
     assert!(!ring.is_epoch_allowed_live(2, 1));
     assert!(ring.is_epoch_allowed_live(2, 2));
@@ -644,12 +651,11 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         &k2_alice,
         &alice,
         1,
-        101,
         0,
         NOW_MS + 5,
         ChatOpContext::New,
         &PlainChatContent {
-            body: "rahasia pasca kick eve".into(),
+            body: "secret after kicking eve".into(),
             reply_to: None,
             reply_preview: None,
             attachment: None,
@@ -660,24 +666,24 @@ fn kicked_member_loses_all_future_text_and_voice_access() {
         open_chat_payload_stateless(&k2_bob, &alice_pk, 1, ChatOpContext::New, &msg_ep2)
             .unwrap()
             .body,
-        "rahasia pasca kick eve"
+        "secret after kicking eve"
     );
     assert!(
         open_chat_payload_stateless(&k1_eve, &alice_pk, 1, ChatOpContext::New, &msg_ep2).is_err()
     );
 
     let voice_ep2 = seal_voice_e2ee(
-        &k2_alice,
+        &k2_alice_voice,
         &alice,
         1,
         101,
         0,
-        &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
+        &VoicePayloadKind::Soundboard(SoundEffect::Quack),
     )
     .unwrap();
     let mut wg = ReplayWindow::default();
-    assert!(open_voice_e2ee(&k1_eve, &alice_pk.ed25519_vk, &voice_ep2, &mut wg).is_err());
-    assert!(open_voice_e2ee(&k2_bob, &alice_pk.ed25519_vk, &voice_ep2, &mut wg).is_ok());
+    assert!(open_voice_e2ee(&k1_eve_voice, &alice_pk.ed25519_vk, &voice_ep2, &mut wg).is_err());
+    assert!(open_voice_e2ee(&k2_bob_voice, &alice_pk.ed25519_vk, &voice_ep2, &mut wg).is_ok());
 }
 
 #[test]
@@ -737,7 +743,6 @@ fn peer_tofu_directory_blocks_key_substitution_and_prekey_rollback() {
 #[test]
 fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
     use cescord_crypto::auth::{EncryptedIdentityVault, open_vault_with_raw_key};
-    use cescord_crypto::group_keys::verify_epoch_proposal_signature;
     use cescord_proto::codec::{decode_client_hello, decode_server_hello};
     use cescord_proto::{EncryptedChatPayload, GroupEpochProposal, VoiceE2eePacket};
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -756,6 +761,7 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
         &[(1, pub_keys.clone(), spk_pub)],
     )
     .unwrap();
+    let voice_key = epoch_key.derive_voice_epoch_key();
 
     let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
     let mut next = || {
@@ -782,7 +788,7 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
         let _ = udp.open_packet(1, &data);
 
         if let Ok(prop) = postcard::from_bytes::<GroupEpochProposal>(&data) {
-            let _ = verify_epoch_proposal_signature(&prop, &pub_keys, false);
+            let _ = verify_epoch_proposal_signature(&prop, &pub_keys);
             let _ = open_epoch_proposal(1, &user_id.fingerprint(), &prop, &pub_keys, &[&spk_sec]);
         }
         if let Ok(chat_env) = postcard::from_bytes::<EncryptedChatPayload>(&data) {
@@ -806,11 +812,12 @@ fn deterministic_crypto_transport_and_e2ee_fuzz_never_panics() {
         }
         if let Ok(voice_pkt) = postcard::from_bytes::<VoiceE2eePacket>(&data) {
             let mut rw = ReplayWindow::default();
-            let _ = open_voice_e2ee(&epoch_key, &pub_keys.ed25519_vk, &voice_pkt, &mut rw);
+            let _ = open_voice_e2ee(&voice_key, &pub_keys.ed25519_vk, &voice_pkt, &mut rw);
         }
         if let Ok(vault) = postcard::from_bytes::<EncryptedIdentityVault>(&data) {
             let _ = open_vault_with_raw_key(&vault, &[0x22u8; 32]);
         }
+        let _ = import_encrypted_identity_backup(&data, b"pw");
         let _ = decrypt_attachment_bytes(&data, &[0x11u8; 32], &[0x02u8; 12], 2, 1);
     }
 }
@@ -826,12 +833,11 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
         &key,
         &alice,
         1,
-        555,
         1,
         NOW_MS,
         ChatOpContext::New,
         &PlainChatContent {
-            body: "Gas, setuju banget!".into(),
+            body: "Agreed!".into(),
             reply_to: None,
             reply_preview: None,
             attachment: None,
@@ -859,7 +865,6 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
         &key,
         &alice,
         1,
-        555,
         2,
         NOW_MS + 1000,
         ChatOpContext::Edit {
@@ -867,9 +872,9 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
             edit_revision: 1,
         },
         &PlainChatContent {
-            body: "Edit sah pesan 10".into(),
+            body: "Legitimate edit for message 10".into(),
             reply_to: None,
-            reply_preview: Some("Bob: cek".into()),
+            reply_preview: Some("Bob: check".into()),
             attachment: None,
         },
     )
@@ -920,7 +925,6 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
             &key,
             &alice,
             1,
-            555,
             3,
             NOW_MS,
             ChatOpContext::Edit {
@@ -928,7 +932,7 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
                 edit_revision: 1,
             },
             &PlainChatContent {
-                body: "nol invalid".into(),
+                body: "zero invalid".into(),
                 reply_to: None,
                 reply_preview: None,
                 attachment: None,
@@ -941,7 +945,6 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
             &key,
             &alice,
             1,
-            555,
             3,
             0,
             ChatOpContext::New,

@@ -25,14 +25,12 @@ pub struct PlainChatContent {
     pub attachment: Option<EncryptedAttachmentRef>,
 }
 
-/// Server-blind AEAD payload bound to operation context (`New` vs `Edit(message_id)`),
-/// monotonic `edit_revision`, sender-signed `signed_at_unix_ms`, and
-/// `(channel_id, epoch, sender_id, sender_instance_id, sender_seq)`, dual-signed
+/// Server-blind AEAD payload bound to operation context (`New` vs `Edit(message_id, edit_revision)`),
+/// sender-signed `signed_at_unix_ms`, and `(channel_id, epoch, sender_id, sender_seq)`, dual-signed
 /// by the sender (`Ed25519 + ML-DSA-65`) to block impersonation and edit rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedChatPayload {
     pub epoch: EpochId,
-    pub sender_instance_id: u64,
     pub sender_seq: u64,
     pub edit_revision: u32,
     pub signed_at_unix_ms: u64,

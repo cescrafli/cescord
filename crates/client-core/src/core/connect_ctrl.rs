@@ -1,12 +1,14 @@
 use crate::core::state::{AppController, AuthTab, SessionMode};
 use crate::net::{AuthRequest, ClientEvent, connect_client, spawn_local_server};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
+
+const MAX_IDENTITY_BACKUP_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum LocalServerPlan {
@@ -51,6 +53,7 @@ impl AppController {
             password_input: String::new(),
             password_confirm_input: String::new(),
             invite_code_input: String::new(),
+            host_allow_lan: false,
             duck_color_rgb: [245, 195, 65],
             saved_session,
             banner_message: None,
@@ -63,8 +66,8 @@ impl AppController {
             pending_verified_safety: HashSet::new(),
             pending_epoch_hashes: HashMap::new(),
             pending_epoch_prev_hashes: HashMap::new(),
-            pending_epoch_secrets: HashMap::new(),
             pending_edit_revisions: HashMap::new(),
+            pending_strict_ephemeral_fs: false,
             pending_conn: None,
             pending_auth: None,
             pending_connect_task: None,
@@ -77,12 +80,12 @@ impl AppController {
 
     pub fn build_auth_request(&self) -> Result<AuthRequest, String> {
         if self.username_input.trim().is_empty() || self.password_input.is_empty() {
-            return Err("Username dan password wajib diisi.".into());
+            return Err("Username and password are required.".into());
         }
         if matches!(self.auth_tab, AuthTab::Register)
             && self.password_input != self.password_confirm_input
         {
-            return Err("Konfirmasi password tidak cocok.".into());
+            return Err("Password confirmation does not match.".into());
         }
         match self.auth_tab {
             AuthTab::Login => Ok(AuthRequest::Login {
@@ -104,6 +107,44 @@ impl AppController {
         self.password_confirm_input.zeroize();
     }
 
+    /// Imports an encrypted `.cescord-id` backup file into the local DPAPI vault so login succeeds on a new PC.
+    pub fn import_identity_backup_file(&mut self, path: &Path) -> Result<(), String> {
+        let addr = self.server_addr_input.trim().to_string();
+        let uname = self.username_input.trim().to_string();
+        if addr.is_empty() || uname.is_empty() || self.password_input.is_empty() {
+            return Err(
+                "Enter Server Address, Username, and backup Password before importing.".into(),
+            );
+        }
+        let store = match self.trust_store.clone() {
+            Some(s) => s,
+            None => {
+                let s = Arc::new(crate::store::TofuTrustStore::open(
+                    &self.data_root.join("client"),
+                )?);
+                self.trust_store = Some(Arc::clone(&s));
+                s
+            }
+        };
+        let bytes = crate::core::transfer_ctrl::read_bounded_attachment_file(
+            path,
+            MAX_IDENTITY_BACKUP_BYTES,
+        )?;
+        let fp = store.get_pinned(&addr).ok().flatten();
+        store.import_identity_backup_into_store(
+            &addr,
+            fp.as_ref(),
+            &uname,
+            &self.password_input,
+            &bytes,
+        )?;
+        self.banner_message = Some((
+            format!("Identity backup imported for @{uname}. You can now log in."),
+            false,
+        ));
+        Ok(())
+    }
+
     fn spawn_connect_worker(
         &mut self,
         initial_addr: String,
@@ -111,7 +152,6 @@ impl AppController {
         accept_changed_tofu: bool,
         local_plan: LocalServerPlan,
     ) {
-        self.clear_password_buffers();
         self.manual_disconnect = false;
         self.next_reconnect_at = None;
         if let Some(prev) = self.pending_connect_task.take() {
@@ -128,8 +168,8 @@ impl AppController {
         self.pending_verified_safety.clear();
         self.pending_epoch_hashes.clear();
         self.pending_epoch_prev_hashes.clear();
-        self.pending_epoch_secrets.clear();
         self.pending_edit_revisions.clear();
+        self.pending_strict_ephemeral_fs = false;
         self.pending_auth = Some(auth.clone());
         self.server_addr_input = initial_addr.clone();
         self.session = SessionMode::Connecting(initial_addr.clone());
@@ -138,6 +178,7 @@ impl AppController {
         let store = self.trust_store.clone();
         let data_root = self.data_root.clone();
         let wakeup = Arc::clone(&self.wakeup);
+        let allow_lan = self.host_allow_lan;
 
         let handle = self.rt.spawn(async move {
             let mut target_addr = initial_addr;
@@ -167,8 +208,10 @@ impl AppController {
 
             if should_spawn {
                 let sdir = data_root.join("server");
-                match tokio::task::spawn_blocking(move || spawn_local_server(&sdir, "CesCord HQ"))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    spawn_local_server(&sdir, "CesCord HQ", allow_lan)
+                })
+                .await
                 {
                     Ok(Ok(proc)) => {
                         target_addr = proc.tcp_addr.clone();
@@ -184,14 +227,14 @@ impl AppController {
                     }
                     Ok(Err(e)) => {
                         let _ = tx.send(ClientEvent::Disconnected(format!(
-                            "Gagal menyalakan server lokal: {e}"
+                            "Failed to start local server: {e}"
                         )));
                         crate::notify_wakeup_slot(&wakeup);
                         return;
                     }
                     Err(e) => {
                         let _ = tx.send(ClientEvent::Disconnected(format!(
-                            "Gagal join worker server lokal: {e}"
+                            "Failed to join local server worker: {e}"
                         )));
                         crate::notify_wakeup_slot(&wakeup);
                         return;
@@ -260,7 +303,7 @@ impl AppController {
     pub fn begin_connect(&mut self, auth: AuthRequest, accept_changed_tofu: bool) {
         let addr = self.server_addr_input.trim().to_string();
         if addr.is_empty() {
-            self.banner_message = Some(("Alamat server tidak boleh kosong.".into(), true));
+            self.banner_message = Some(("Server address cannot be empty.".into(), true));
             return;
         }
         self.spawn_connect_worker(addr, auth, accept_changed_tofu, LocalServerPlan::None);

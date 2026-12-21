@@ -149,7 +149,8 @@ fn live_local_server_subprocess_ready_and_stdin_watchdog_exit() {
 
     // 2. Verify `spawn_local_server` subprocess startup + metadata parsing + clean teardown.
     let host_dir = temp_test_dir("srv_host_smoke");
-    let proc = spawn_local_server(&host_dir, "Smoke Local Host").expect("spawn_local_server");
+    let proc =
+        spawn_local_server(&host_dir, "Smoke Local Host", false).expect("spawn_local_server");
     assert!(!proc.tcp_addr.is_empty());
     assert!(proc.udp_port > 0);
     assert!(proc.expected_fingerprint.is_some());
@@ -220,7 +221,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
                 sa.conn.send(ControlClientFrame::GetInviteCode);
                 requested_invite = true;
             }
-            if let Some(ref code) = sa.invite_code {
+            if let Some(ref code) = sa.moderation.invite_code {
                 break code.clone();
             }
         }
@@ -281,8 +282,8 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         let _ = bob.process_events();
         if let (SessionMode::Connected(sa), SessionMode::Connected(sb)) =
             (&alice_app.controller().session, &bob.session)
-            && sa.keyring.active_epoch(2) >= 1
-            && sb.keyring.active_epoch(2) >= 1
+            && sa.e2ee.keyring.active_epoch(2) >= 1
+            && sb.e2ee.keyring.active_epoch(2) >= 1
         {
             break;
         }
@@ -317,10 +318,10 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
             .expect("Alice sent E2EE message");
         save_edited_message(sa, 2, mid, "Edited **E2EE** message".into());
         for kind in [
-            ReactionKind::Kwek,
-            ReactionKind::Ngakak,
-            ReactionKind::Turu,
-            ReactionKind::Api,
+            ReactionKind::Quack,
+            ReactionKind::Laugh,
+            ReactionKind::Sleep,
+            ReactionKind::Fire,
         ] {
             sa.conn.send(ControlClientFrame::ToggleReaction {
                 channel_id: 2,
@@ -416,7 +417,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         let voice_ch = sa
             .channels
             .iter()
-            .find(|c| c.kind == ChannelKind::WarungSuara)
+            .find(|c| c.kind == ChannelKind::Voice)
             .map(|c| c.id)
             .unwrap_or(4);
         join_voice_channel(sa, voice_ch);

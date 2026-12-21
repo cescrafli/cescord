@@ -96,7 +96,7 @@ pub(crate) fn render_auth_screen(
                                             .color(STATUS_DND),
                                     );
                                     ui.label(format!(
-                                        "Identitas Ed25519 + ML-DSA-65 server {} berubah!\nLama: {}\nBaru: {}",
+                                        "Server Ed25519 + ML-DSA-65 identity for {} changed!\nExpected: {}\nReceived: {}",
                                         conflict.addr,
                                         format_fingerprint_short(&conflict.expected),
                                         format_fingerprint_short(&conflict.received)
@@ -264,7 +264,7 @@ pub(crate) fn render_auth_screen(
                             }
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("INVITE CODE (KOSONGKAN UNTUK OWNER PERTAMA)")
+                                RichText::new("INVITE CODE (LEAVE BLANK FOR FIRST OWNER)")
                                     .size(11.0)
                                     .strong()
                                     .color(TEXT_MUTED),
@@ -280,7 +280,30 @@ pub(crate) fn render_auth_screen(
                             }
                         }
 
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
+                        ui.checkbox(
+                            &mut ctrl.host_allow_lan,
+                            "Allow LAN Connections (TCP 0.0.0.0:4242 / UDP 4243)",
+                        );
+                        if ctrl.auth_tab == AuthTab::Login {
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 26.0],
+                                    Button::new("Import Identity Backup (.cescord-id)")
+                                        .fill(BG_SECONDARY),
+                                )
+                                .clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("CesCord Identity Backup", &["cescord-id"])
+                                    .pick_file()
+                                && let Err(err) = ctrl.import_identity_backup_file(&path)
+                            {
+                                ctrl.banner_message = Some((err, true));
+                            }
+                        }
+
+                        ui.add_space(10.0);
                         ui.add_enabled_ui(!connecting, |ui| {
                             if ui
                                 .add_sized(

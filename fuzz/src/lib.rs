@@ -143,7 +143,7 @@ fn default_seeds() -> Vec<Vec<u8>> {
         vec![0xFF, 0x7F, 88, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0xBB, 0, 0, 0x7F, 0x80],
         b"@user@domain.com \\*escaped\\* **bold** **nested \\*\\* bold** `code` ```rust\nfn x(){}\n```"
             .to_vec(),
-        "🦆🦀✨ **teks** @hansip #warung".as_bytes().to_vec(),
+        "🦆🦀✨ **text** @mod #general".as_bytes().to_vec(),
     ];
 
     // Seed valid postcard v7 wire frames, handshakes, and signed E2EE payloads using the SAME
@@ -185,20 +185,20 @@ fn default_seeds() -> Vec<Vec<u8>> {
     }
 
     let (user_id, _pk, _spk_sec, ep_key, prop) = fuzz_epoch_fixture();
+    let voice_key = ep_key.derive_voice_epoch_key();
     if let Ok(b) = postcard::to_allocvec(prop) {
         seeds.push(b);
     }
     let plain = PlainChatContent {
-        body: "valid v8 seed".into(),
+        body: "valid v9 seed".into(),
         reply_to: None,
-        reply_preview: Some("Alice: cek".into()),
+        reply_preview: Some("Alice: check".into()),
         attachment: None,
     };
     if let Ok(env) = seal_chat_payload(
         ep_key,
         user_id,
         1,
-        42,
         0,
         1_700_000_000_000,
         ChatOpContext::New,
@@ -219,7 +219,6 @@ fn default_seeds() -> Vec<Vec<u8>> {
         ep_key,
         user_id,
         1,
-        42,
         1,
         1_700_000_001_000,
         ChatOpContext::Edit {
@@ -241,23 +240,23 @@ fn default_seeds() -> Vec<Vec<u8>> {
     }
     if let Ok(b) = postcard::to_allocvec(&ControlServerFrame::AttachmentDownloadFailed {
         hash: [0x22u8; 32],
-        reason: "Batas unduhan".into(),
+        reason: "Download limit".into(),
     }) {
         seeds.push(b);
     }
     if let Ok(b) = postcard::to_allocvec(&ControlServerFrame::AttachmentUploadFailed {
         transfer_id: 9,
-        reason: "Batas unggahan".into(),
+        reason: "Upload limit".into(),
     }) {
         seeds.push(b);
     }
     if let Ok(vpkt) = seal_voice_e2ee(
-        ep_key,
+        &voice_key,
         user_id,
         1,
         42,
         0,
-        &VoicePayloadKind::Soundboard(SoundEffect::Kwek),
+        &VoicePayloadKind::Soundboard(SoundEffect::Quack),
     ) {
         if let Ok(b) = postcard::to_allocvec(&vpkt) {
             seeds.push(b);
@@ -266,8 +265,14 @@ fn default_seeds() -> Vec<Vec<u8>> {
             seeds.push(b);
         }
     }
-    if let Ok(eos_pkt) = seal_voice_e2ee(ep_key, user_id, 1, 42, 1, &VoicePayloadKind::EndOfSpeech)
-        && let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(eos_pkt))
+    if let Ok(eos_pkt) = seal_voice_e2ee(
+        &voice_key,
+        user_id,
+        1,
+        42,
+        1,
+        &VoicePayloadKind::EndOfSpeech,
+    ) && let Ok(b) = postcard::to_allocvec(&UdpVoiceWire::E2eeFrame(eos_pkt))
     {
         seeds.push(b);
     }
@@ -497,18 +502,17 @@ mod tests {
         let (id, pk, spk_sec, ep_key, prop) = fuzz_epoch_fixture();
         let keys = fuzz_transport_keys();
 
-        let verified_prop =
-            cescord_crypto::group_keys::verify_epoch_proposal_signature(prop, pk, false)
-                .expect("fuzz epoch proposal sig must verify");
+        let verified_prop = cescord_crypto::group_keys::verify_epoch_proposal_signature(prop, pk)
+            .expect("fuzz epoch proposal sig must verify");
         let unwrapped_ep = cescord_crypto::group_keys::unwrap_verified_epoch_proposal(
             verified_prop,
             1,
             &id.fingerprint(),
             &[spk_sec],
-            None,
         )
         .expect("fuzz prekey epoch unwrap must succeed");
         assert_eq!(unwrapped_ep.digest(), ep_key.digest());
+        let voice_key = ep_key.derive_voice_epoch_key();
 
         let chat_ok = seeds.iter().any(|s| {
             decode_bounded::<EncryptedChatPayload>(s, MAX_SERVER_FRAME_LEN)
@@ -548,7 +552,7 @@ mod tests {
         let voice_ok = seeds.iter().any(|s| {
             decode_bounded::<VoiceE2eePacket>(s, MAX_UDP_PACKET_LEN)
                 .ok()
-                .and_then(|v| open_voice_e2ee_stateless(ep_key, &pk.ed25519_vk, &v).ok())
+                .and_then(|v| open_voice_e2ee_stateless(&voice_key, &pk.ed25519_vk, &v).ok())
                 .is_some()
         });
         assert!(

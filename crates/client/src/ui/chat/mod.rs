@@ -14,8 +14,8 @@ pub(crate) fn render_security_and_status_banners(
     ui: &mut egui::Ui,
     banner: &mut Option<(String, bool)>,
 ) {
-    if !sess.equivocation_alerts.is_empty()
-        && let Some(alert) = sess.equivocation_alerts.last().cloned()
+    if !sess.moderation.equivocation_alerts.is_empty()
+        && let Some(alert) = sess.moderation.equivocation_alerts.last().cloned()
     {
         Frame::NONE
             .fill(STATUS_DND.linear_multiply(0.24))
@@ -25,7 +25,7 @@ pub(crate) fn render_security_and_status_banners(
                     ui.colored_label(STATUS_DND, alert);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("Dismiss").clicked() {
-                            sess.equivocation_alerts.clear();
+                            sess.moderation.equivocation_alerts.clear();
                         }
                     });
                 });

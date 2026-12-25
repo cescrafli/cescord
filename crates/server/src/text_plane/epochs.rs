@@ -1,4 +1,4 @@
-use super::{check_cost, check_cost_with_error};
+use super::check_cost_with_error;
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::TokenBucket;
 use crate::rooms::{OutboundTx, SharedState};
@@ -37,7 +37,7 @@ pub(super) async fn handle_epoch_frame(
             let res = tokio::task::spawn_blocking(move || {
                 let outcome = st.storage.epochs().propose_epoch_cas(prop)?;
                 let ch = st.storage.topology().get_channel(channel_id)?;
-                Ok::<_, String>((outcome, ch))
+                Ok::<_, crate::storage::StorageError>((outcome, ch))
             })
             .await
             .map_err(|e| format!("DB worker error: {e}"));
@@ -79,7 +79,15 @@ pub(super) async fn handle_epoch_frame(
                         })
                         .await;
                 }
-                Ok(Err(message)) | Err(message) => {
+                Ok(Err(err)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::EpochProposal(channel_id),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(message) => {
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::EpochProposal(channel_id),
@@ -93,34 +101,69 @@ pub(super) async fn handle_epoch_frame(
             channel_id,
             from_epoch,
         } => {
-            if !check_cost(bucket, 1.5, state, user_profile.id, "epoch sync", out_tx).await {
+            if !check_cost_with_error(
+                bucket,
+                1.5,
+                state,
+                user_profile.id,
+                "epoch sync",
+                out_tx,
+                |message| ControlServerFrame::ScopedActionError {
+                    scope: ActionErrorScope::EpochProposal(channel_id),
+                    message,
+                },
+            )
+            .await
+            {
                 return;
             }
             let st = Arc::clone(state);
             let uid = user_profile.id;
-            let epochs_opt = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 let ch = st
                     .storage
                     .topology()
-                    .get_channel(channel_id)
-                    .ok()
-                    .flatten()?;
+                    .get_channel(channel_id)?
+                    .ok_or_else(|| {
+                        crate::storage::StorageError::ChannelNotFound("Channel not found.".into())
+                    })?;
                 if !ch.allows_user(uid) {
-                    return None;
+                    return Err(crate::storage::StorageError::Unauthorized(
+                        "Not authorized to view epochs for this channel.".into(),
+                    ));
                 }
-                st.storage
-                    .epochs()
-                    .load_channel_epochs_byte_bounded(channel_id, from_epoch, 2 * 1024 * 1024, 64)
-                    .ok()
+                st.storage.epochs().load_channel_epochs_byte_bounded(
+                    channel_id,
+                    from_epoch,
+                    2 * 1024 * 1024,
+                    64,
+                )
             })
             .await
-            .ok()
-            .flatten();
+            .map_err(|e| format!("DB worker error: {e}"));
 
-            if let Some(epochs) = epochs_opt {
-                let _ = out_tx
-                    .send(ControlServerFrame::ChannelEpochs { channel_id, epochs })
-                    .await;
+            match res {
+                Ok(Ok(epochs)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ChannelEpochs { channel_id, epochs })
+                        .await;
+                }
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::EpochProposal(channel_id),
+                            message: e.to_string(),
+                        })
+                        .await;
+                }
+                Err(message) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::EpochProposal(channel_id),
+                            message,
+                        })
+                        .await;
+                }
             }
         }
         _ => {}

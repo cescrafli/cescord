@@ -84,6 +84,11 @@ impl PeerTrustDirectory {
             TofuDecision::VerifiedMatch => {
                 self.conflicts.remove(&bundle.user_id);
                 self.record_verified_prekey(&bundle);
+                if bundle.signed_prekey.is_none()
+                    && let Some(prev_pk) = self.verified_prekeys.get(&bundle.user_id).cloned()
+                {
+                    bundle.signed_prekey = Some(prev_pk);
+                }
                 self.verified_bundles.insert(bundle.user_id, bundle);
             }
             TofuDecision::KeyMismatch { expected, received } => {

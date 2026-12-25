@@ -174,7 +174,7 @@ pub fn spawn_local_server(
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "Gagal menjalankan proses server lokal '{}': {e}",
+            "Failed to launch local server process '{}': {e}",
             bin.display()
         )
     })?;
@@ -186,7 +186,7 @@ pub fn spawn_local_server(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Gagal membaca stdout server lokal.".to_string())?;
+        .ok_or_else(|| "Failed to capture local server stdout.".to_string())?;
     let stderr = child.stderr.take();
 
     let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
@@ -236,7 +236,7 @@ pub fn spawn_local_server(
                 }
             }
         })
-        .map_err(|e| format!("Gagal spawn stdout reader: {e}"))?;
+        .map_err(|e| format!("Failed to spawn stdout reader: {e}"))?;
 
     match rx.recv_timeout(Duration::from_secs(8)) {
         Ok((bind_tcp_addr, udp_port, expected_fingerprint)) => {

@@ -1,3 +1,5 @@
+use crate::rooms::role_rank;
+use crate::storage::StorageError;
 use crate::storage::schema::{
     BANNED_USERS_TABLE, META_TABLE, SESSIONS_TABLE, StoredBanRecord, StoredSession, StoredUser,
     USER_BUNDLES_TABLE, USER_SESSIONS_TABLE, USERNAMES_TABLE, USERS_TABLE, alloc_id, encode_row,
@@ -42,6 +44,32 @@ fn invite_code_matches(provided: &str, stored_bytes: &[u8]) -> bool {
         && blake3::hash(trimmed_in.as_bytes()) == blake3::hash(trimmed_stored.as_bytes())
 }
 
+fn replace_user_session_tx(
+    write_txn: &redb::WriteTransaction,
+    user_id: UserId,
+    now_ms: u64,
+) -> Result<SecretToken, StorageError> {
+    let token = SecretToken::new(random_bytes::<32>()?);
+    let t_digest = token_digest(token.as_bytes());
+    let sess = StoredSession {
+        user_id,
+        expires_unix_ms: now_ms.saturating_add(30 * 24 * 3600 * 1000),
+    };
+    let mut sessions = write_txn.open_table(SESSIONS_TABLE)?;
+    let mut user_sessions = write_txn.open_table(USER_SESSIONS_TABLE)?;
+    let old_digests: Vec<[u8; 32]> = user_sessions
+        .range((user_id, &[0u8; 32])..=(user_id, &[0xFFu8; 32]))?
+        .map(|res| res.map(|(k, _)| *k.value().1))
+        .collect::<Result<Vec<_>, _>>()?;
+    for d in old_digests {
+        user_sessions.remove((user_id, &d))?;
+        sessions.remove(&d)?;
+    }
+    sessions.insert(&t_digest, encode_row(&sess)?.as_slice())?;
+    user_sessions.insert((user_id, &t_digest), ())?;
+    Ok(token)
+}
+
 impl<'a> UsersRepo<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn register_user(
@@ -56,7 +84,7 @@ impl<'a> UsersRepo<'a> {
         signed_prekey: &SignedPrekeyBundle,
         transcript_hash: &[u8; 32],
         auth_proof: &AuthProof,
-    ) -> Result<(UserProfile, SecretToken, UserPublicBundle), String> {
+    ) -> Result<(UserProfile, SecretToken, UserPublicBundle), StorageError> {
         let clean_user = username.trim();
         if clean_user.len() < 2
             || clean_user.len() > MAX_USERNAME_LEN
@@ -64,60 +92,56 @@ impl<'a> UsersRepo<'a> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            return Err(format!(
+            return Err(StorageError::Validation(format!(
                 "Username must be 2-{MAX_USERNAME_LEN} characters (letters, digits, _, -)."
-            ));
+            )));
         }
         if password.chars().count() < 6 || password.len() > MAX_PASSWORD_LEN {
-            return Err(format!("Password must be 6-{MAX_PASSWORD_LEN} characters."));
+            return Err(StorageError::Validation(format!(
+                "Password must be 6-{MAX_PASSWORD_LEN} characters."
+            )));
         }
         if invite_code.len() > MAX_INVITE_CODE_LEN {
-            return Err("Invite code exceeds maximum length.".into());
+            return Err(StorageError::Validation(
+                "Invite code exceeds maximum length.".into(),
+            ));
         }
 
         let lower = clean_user.to_ascii_lowercase();
         {
-            let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-            let users_tbl = read_txn
-                .open_table(USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let banned_tbl = read_txn
-                .open_table(BANNED_USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let total_users = users_tbl.len().map_err(|e| e.to_string())?;
-            let banned_count = banned_tbl.len().map_err(|e| e.to_string())?;
+            let read_txn = self.db.begin_read()?;
+            let users_tbl = read_txn.open_table(USERS_TABLE)?;
+            let banned_tbl = read_txn.open_table(BANNED_USERS_TABLE)?;
+            let total_users = users_tbl.len()?;
+            let banned_count = banned_tbl.len()?;
             if total_users.saturating_sub(banned_count) >= MAX_MEMBERS_PER_EPOCH as u64 {
-                return Err(format!(
+                return Err(StorageError::QuotaExceeded(format!(
                     "Server reached maximum capacity of {MAX_MEMBERS_PER_EPOCH} active members."
-                ));
+                )));
             }
             if total_users > 0 && !allow_open_registration {
-                let meta = read_txn.open_table(META_TABLE).map_err(|e| e.to_string())?;
-                let stored = meta
-                    .get("invite_code")
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "Server invite code is not configured.".to_string())?;
+                let meta = read_txn.open_table(META_TABLE)?;
+                let stored = meta.get("invite_code")?.ok_or_else(|| {
+                    StorageError::Unauthorized("Server invite code is not configured.".into())
+                })?;
                 if !invite_code_matches(invite_code, stored.value()) {
-                    return Err("Invalid or empty server invite code.".into());
+                    return Err(StorageError::Unauthorized(
+                        "Invalid or empty server invite code.".into(),
+                    ));
                 }
             }
-            let usernames = read_txn
-                .open_table(USERNAMES_TABLE)
-                .map_err(|e| e.to_string())?;
-            if usernames
-                .get(lower.as_str())
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
-                return Err("Username is already taken.".into());
+            let usernames = read_txn.open_table(USERNAMES_TABLE)?;
+            if usernames.get(lower.as_str())?.is_some() {
+                return Err(StorageError::Validation(
+                    "Username is already taken.".into(),
+                ));
             }
         }
 
-        validate_public_identity_keys(public_keys).map_err(|e| e.to_string())?;
-        verify_signed_prekey(public_keys, signed_prekey).map_err(|e| e.to_string())?;
+        validate_public_identity_keys(public_keys)?;
+        verify_signed_prekey(public_keys, signed_prekey)?;
         let context = format!("register:{lower}");
-        verify_auth_proof(public_keys, transcript_hash, &context, auth_proof)
-            .map_err(|e| e.to_string())?;
+        verify_auth_proof(public_keys, transcript_hash, &context, auth_proof)?;
 
         let trimmed_disp: String = display_name
             .trim()
@@ -130,50 +154,39 @@ impl<'a> UsersRepo<'a> {
         } else {
             trimmed_disp
         };
-        let password_phc = hash_password(password).map_err(|e| e.to_string())?;
-        let token = SecretToken::new(random_bytes::<32>().map_err(|e| e.to_string())?);
-        let t_digest = token_digest(token.as_bytes());
-        let expires = now_unix_ms().saturating_add(30 * 24 * 3600 * 1000);
+        let password_phc = hash_password(password)?;
+        let now = now_unix_ms();
 
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write()?;
         let user_id = {
-            let users_ro = write_txn
-                .open_table(USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let banned_ro = write_txn
-                .open_table(BANNED_USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let total_users = users_ro.len().map_err(|e| e.to_string())?;
-            let banned_count = banned_ro.len().map_err(|e| e.to_string())?;
+            let users_ro = write_txn.open_table(USERS_TABLE)?;
+            let banned_ro = write_txn.open_table(BANNED_USERS_TABLE)?;
+            let total_users = users_ro.len()?;
+            let banned_count = banned_ro.len()?;
             drop(users_ro);
             drop(banned_ro);
 
             if total_users.saturating_sub(banned_count) >= MAX_MEMBERS_PER_EPOCH as u64 {
-                return Err(format!(
+                return Err(StorageError::QuotaExceeded(format!(
                     "Server reached maximum capacity of {MAX_MEMBERS_PER_EPOCH} active members."
-                ));
+                )));
             }
             if total_users > 0 && !allow_open_registration {
-                let meta_ro = write_txn
-                    .open_table(META_TABLE)
-                    .map_err(|e| e.to_string())?;
-                let stored = meta_ro
-                    .get("invite_code")
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "Server invite code is not configured.".to_string())?;
+                let meta_ro = write_txn.open_table(META_TABLE)?;
+                let stored = meta_ro.get("invite_code")?.ok_or_else(|| {
+                    StorageError::Unauthorized("Server invite code is not configured.".into())
+                })?;
                 if !invite_code_matches(invite_code, stored.value()) {
-                    return Err("Invalid server invite code.".into());
+                    return Err(StorageError::Unauthorized(
+                        "Invalid server invite code.".into(),
+                    ));
                 }
             }
-            let usernames = write_txn
-                .open_table(USERNAMES_TABLE)
-                .map_err(|e| e.to_string())?;
-            if usernames
-                .get(lower.as_str())
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
-                return Err("Username is already taken.".into());
+            let usernames = write_txn.open_table(USERNAMES_TABLE)?;
+            if usernames.get(lower.as_str())?.is_some() {
+                return Err(StorageError::Validation(
+                    "Username is already taken.".into(),
+                ));
             }
             alloc_id(&write_txn, "next_user_id")?
         };
@@ -199,43 +212,19 @@ impl<'a> UsersRepo<'a> {
             signed_prekey: Some(signed_prekey.clone()),
         };
 
-        {
-            let mut users = write_txn
-                .open_table(USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            users
-                .insert(user_id, encode_row(&stored)?.as_slice())
-                .map_err(|e| e.to_string())?;
-            let mut usernames = write_txn
-                .open_table(USERNAMES_TABLE)
-                .map_err(|e| e.to_string())?;
-            usernames
-                .insert(lower.as_str(), user_id)
-                .map_err(|e| e.to_string())?;
-            let mut bundles = write_txn
-                .open_table(USER_BUNDLES_TABLE)
-                .map_err(|e| e.to_string())?;
-            bundles
-                .insert(user_id, encode_row(&bundle)?.as_slice())
-                .map_err(|e| e.to_string())?;
-            let mut sessions = write_txn
-                .open_table(SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let sess = StoredSession {
-                user_id,
-                expires_unix_ms: expires,
-            };
-            sessions
-                .insert(&t_digest, encode_row(&sess)?.as_slice())
-                .map_err(|e| e.to_string())?;
-            let mut user_sessions = write_txn
-                .open_table(USER_SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
-            user_sessions
-                .insert((user_id, &t_digest), ())
-                .map_err(|e| e.to_string())?;
-        }
-        write_txn.commit().map_err(|e| e.to_string())?;
+        let token = {
+            let mut users = write_txn.open_table(USERS_TABLE)?;
+            users.insert(user_id, encode_row(&stored)?.as_slice())?;
+            let mut usernames = write_txn.open_table(USERNAMES_TABLE)?;
+            usernames.insert(lower.as_str(), user_id)?;
+            let mut bundles = write_txn.open_table(USER_BUNDLES_TABLE)?;
+            bundles.insert(user_id, encode_row(&bundle)?.as_slice())?;
+            drop(users);
+            drop(usernames);
+            drop(bundles);
+            replace_user_session_tx(&write_txn, user_id, now)?
+        };
+        write_txn.commit()?;
         Ok((stored.to_profile(true), token, bundle))
     }
 
@@ -245,52 +234,46 @@ impl<'a> UsersRepo<'a> {
         password: &str,
         transcript_hash: &[u8; 32],
         auth_proof: &AuthProof,
-    ) -> Result<(UserProfile, SecretToken), String> {
+    ) -> Result<(UserProfile, SecretToken), StorageError> {
         if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
-            return Err("Invalid username or password.".into());
+            return Err(StorageError::Unauthorized(
+                "Invalid username or password.".into(),
+            ));
         }
         let lower = username.trim().to_ascii_lowercase();
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let usernames = read_txn
-            .open_table(USERNAMES_TABLE)
-            .map_err(|e| e.to_string())?;
-        let Some(uid_guard) = usernames.get(lower.as_str()).map_err(|e| e.to_string())? else {
+        let read_txn = self.db.begin_read()?;
+        let usernames = read_txn.open_table(USERNAMES_TABLE)?;
+        let Some(uid_guard) = usernames.get(lower.as_str())? else {
             drop(usernames);
             drop(read_txn);
             let _ = verify_password(password, dummy_argon2_phc());
-            return Err("Invalid username or password.".into());
+            return Err(StorageError::Unauthorized(
+                "Invalid username or password.".into(),
+            ));
         };
         let user_id = uid_guard.value();
         drop(uid_guard);
 
-        let banned = read_txn
-            .open_table(BANNED_USERS_TABLE)
-            .map_err(|e| e.to_string())?;
-        let is_user_banned = banned.get(user_id).map_err(|e| e.to_string())?.is_some();
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+        let is_user_banned = banned.get(user_id)?.is_some();
 
-        let users = read_txn
-            .open_table(USERS_TABLE)
-            .map_err(|e| e.to_string())?;
+        let users = read_txn.open_table(USERS_TABLE)?;
         let stored: StoredUser = postcard::from_bytes(
             users
-                .get(user_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "User record not found.".to_string())?
+                .get(user_id)?
+                .ok_or_else(|| StorageError::Unauthorized("User record not found.".into()))?
                 .value(),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
-        let bundles = read_txn
-            .open_table(USER_BUNDLES_TABLE)
-            .map_err(|e| e.to_string())?;
+        let bundles = read_txn.open_table(USER_BUNDLES_TABLE)?;
         let bundle: UserPublicBundle = postcard::from_bytes(
             bundles
-                .get(user_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "User public E2EE key bundle not registered.".to_string())?
+                .get(user_id)?
+                .ok_or_else(|| {
+                    StorageError::Unauthorized("User public E2EE key bundle not registered.".into())
+                })?
                 .value(),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         drop(read_txn);
 
         let context = format!("login:{lower}");
@@ -298,51 +281,30 @@ impl<'a> UsersRepo<'a> {
         let proof_ok =
             verify_auth_proof(&bundle.keys, transcript_hash, &context, auth_proof).is_ok();
         if !pw_ok || !proof_ok {
-            return Err("Invalid username, password, or identity proof.".into());
+            return Err(StorageError::Unauthorized(
+                "Invalid username, password, or identity proof.".into(),
+            ));
         }
         if is_user_banned {
-            return Err("Your account has been kicked and banned from this server.".into());
+            return Err(StorageError::Unauthorized(
+                "Your account has been kicked and banned from this server.".into(),
+            ));
         }
 
-        let now = now_unix_ms();
-        let token = SecretToken::new(random_bytes::<32>().map_err(|e| e.to_string())?);
-        let t_digest = token_digest(token.as_bytes());
-        let sess = StoredSession {
-            user_id,
-            expires_unix_ms: now.saturating_add(30 * 24 * 3600 * 1000),
-        };
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut sessions = write_txn
-                .open_table(SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
-            sessions
-                .insert(&t_digest, encode_row(&sess)?.as_slice())
-                .map_err(|e| e.to_string())?;
-            let mut user_sessions = write_txn
-                .open_table(USER_SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
-            user_sessions
-                .insert((user_id, &t_digest), ())
-                .map_err(|e| e.to_string())?;
-        }
-        write_txn.commit().map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write()?;
+        let token = replace_user_session_tx(&write_txn, user_id, now_unix_ms())?;
+        write_txn.commit()?;
         Ok((stored.to_profile(true), token))
     }
 
-    pub fn gc_expired_sessions(&self) -> Result<usize, String> {
+    pub fn gc_expired_sessions(&self) -> Result<usize, StorageError> {
         let now = now_unix_ms();
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write()?;
         let removed_count = {
-            let mut sessions = write_txn
-                .open_table(SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let mut user_sessions = write_txn
-                .open_table(USER_SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
+            let mut sessions = write_txn.open_table(SESSIONS_TABLE)?;
+            let mut user_sessions = write_txn.open_table(USER_SESSIONS_TABLE)?;
             let expired: Vec<(u64, [u8; 32])> = sessions
-                .iter()
-                .map_err(|e| e.to_string())?
+                .iter()?
                 .filter_map(|e| {
                     let (k, v) = e.ok()?;
                     let s: StoredSession = postcard::from_bytes(v.value()).ok()?;
@@ -351,33 +313,31 @@ impl<'a> UsersRepo<'a> {
                 .collect();
             let cnt = expired.len();
             for (uid, ek) in expired {
-                let _ = sessions.remove(&ek);
-                let _ = user_sessions.remove((uid, &ek));
+                sessions.remove(&ek)?;
+                user_sessions.remove((uid, &ek))?;
             }
             cnt
         };
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(removed_count)
     }
 
+    /// Validates a session token + PQC auth proof, burns ALL prior tokens (including the presented one),
+    /// and issues a single fresh rotated token atomically so cloned DBs cannot ping-pong logins.
     pub fn login_token_signed(
         &self,
         token: &[u8; 32],
         transcript_hash: &[u8; 32],
         auth_proof: &AuthProof,
-    ) -> Result<UserProfile, String> {
+    ) -> Result<(UserProfile, SecretToken), StorageError> {
         let t_digest = token_digest(token);
         let now = now_unix_ms();
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let sessions = read_txn
-            .open_table(SESSIONS_TABLE)
-            .map_err(|e| e.to_string())?;
+        let read_txn = self.db.begin_read()?;
+        let sessions = read_txn.open_table(SESSIONS_TABLE)?;
         let raw_sess = sessions
-            .get(&t_digest)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Session is invalid or expired.".to_string())?;
-        let sess: StoredSession =
-            postcard::from_bytes(raw_sess.value()).map_err(|e| e.to_string())?;
+            .get(&t_digest)?
+            .ok_or_else(|| StorageError::Unauthorized("Session is invalid or expired.".into()))?;
+        let sess: StoredSession = postcard::from_bytes(raw_sess.value())?;
         drop(raw_sess);
         if sess.expires_unix_ms < now {
             let uid = sess.user_id;
@@ -392,46 +352,51 @@ impl<'a> UsersRepo<'a> {
                 }
                 let _ = wtx.commit();
             }
-            return Err("Session has expired. Please log in again.".into());
+            return Err(StorageError::Unauthorized(
+                "Session has expired. Please log in again.".into(),
+            ));
         }
 
-        let banned = read_txn
-            .open_table(BANNED_USERS_TABLE)
-            .map_err(|e| e.to_string())?;
-        if banned
-            .get(sess.user_id)
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
-            return Err("Your account has been kicked and banned from this server.".into());
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+        if banned.get(sess.user_id)?.is_some() {
+            return Err(StorageError::Unauthorized(
+                "Your account has been kicked and banned from this server.".into(),
+            ));
         }
 
-        let users = read_txn
-            .open_table(USERS_TABLE)
-            .map_err(|e| e.to_string())?;
+        let users = read_txn.open_table(USERS_TABLE)?;
         let raw_user = users
-            .get(sess.user_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Account no longer exists.".to_string())?;
-        let stored: StoredUser =
-            postcard::from_bytes(raw_user.value()).map_err(|e| e.to_string())?;
+            .get(sess.user_id)?
+            .ok_or_else(|| StorageError::Unauthorized("Account no longer exists.".into()))?;
+        let stored: StoredUser = postcard::from_bytes(raw_user.value())?;
 
-        let bundles = read_txn
-            .open_table(USER_BUNDLES_TABLE)
-            .map_err(|e| e.to_string())?;
+        let bundles = read_txn.open_table(USER_BUNDLES_TABLE)?;
         let bundle: UserPublicBundle = postcard::from_bytes(
             bundles
-                .get(sess.user_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "User public E2EE key bundle not registered.".to_string())?
+                .get(sess.user_id)?
+                .ok_or_else(|| {
+                    StorageError::Unauthorized("User public E2EE key bundle not registered.".into())
+                })?
                 .value(),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
+        drop(read_txn);
 
         let context = format!("token:{}", stored.username.to_ascii_lowercase());
-        verify_auth_proof(&bundle.keys, transcript_hash, &context, auth_proof)
-            .map_err(|e| e.to_string())?;
-        Ok(stored.to_profile(true))
+        verify_auth_proof(&bundle.keys, transcript_hash, &context, auth_proof)?;
+
+        let write_txn = self.db.begin_write()?;
+        let rotated = {
+            let sessions_check = write_txn.open_table(SESSIONS_TABLE)?;
+            if sessions_check.get(&t_digest)?.is_none() {
+                return Err(StorageError::Unauthorized(
+                    "Session token was already rotated or revoked.".into(),
+                ));
+            }
+            drop(sessions_check);
+            replace_user_session_tx(&write_txn, sess.user_id, now)?
+        };
+        write_txn.commit()?;
+        Ok((stored.to_profile(true), rotated))
     }
 
     pub fn ban_user(
@@ -439,7 +404,17 @@ impl<'a> UsersRepo<'a> {
         target_user_id: UserId,
         actor_name: &str,
         reason: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), StorageError> {
+        self.ban_user_authorized(target_user_id, Role::Owner, actor_name, reason)
+    }
+
+    pub fn ban_user_authorized(
+        &self,
+        target_user_id: UserId,
+        actor_role: Role,
+        actor_name: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
         let rec = StoredBanRecord {
             user_id: target_user_id,
             banned_by: actor_name
@@ -455,70 +430,61 @@ impl<'a> UsersRepo<'a> {
             banned_at_ms: now_unix_ms(),
         };
         let bytes = encode_row(&rec)?;
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write()?;
         {
-            let mut banned = write_txn
-                .open_table(BANNED_USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            banned
-                .insert(target_user_id, bytes.as_slice())
-                .map_err(|e| e.to_string())?;
+            let users = write_txn.open_table(USERS_TABLE)?;
+            let raw_t = users
+                .get(target_user_id)?
+                .ok_or_else(|| StorageError::Validation("Target user not found.".into()))?;
+            let target: StoredUser = postcard::from_bytes(raw_t.value())?;
+            if role_rank(actor_role) <= role_rank(target.role) {
+                return Err(StorageError::Unauthorized(
+                    "Cannot kick a user with equal or higher role.".into(),
+                ));
+            }
+            let mut banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            banned.insert(target_user_id, bytes.as_slice())?;
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(())
     }
 
-    pub fn unban_user(&self, target_user_id: UserId) -> Result<(), String> {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+    pub fn unban_user(&self, target_user_id: UserId) -> Result<(), StorageError> {
+        let write_txn = self.db.begin_write()?;
         let existed = {
-            let users_ro = write_txn
-                .open_table(USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let mut banned = write_txn
-                .open_table(BANNED_USERS_TABLE)
-                .map_err(|e| e.to_string())?;
-            if banned
-                .get(target_user_id)
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
+            let users_ro = write_txn.open_table(USERS_TABLE)?;
+            let mut banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(target_user_id)?.is_none() {
                 false
             } else {
-                let total_users = users_ro.len().map_err(|e| e.to_string())?;
-                let banned_count = banned.len().map_err(|e| e.to_string())?;
+                let total_users = users_ro.len()?;
+                let banned_count = banned.len()?;
                 if total_users.saturating_sub(banned_count) >= MAX_MEMBERS_PER_EPOCH as u64 {
-                    return Err(format!(
+                    return Err(StorageError::QuotaExceeded(format!(
                         "Cannot unban user because active member count reached {MAX_MEMBERS_PER_EPOCH}."
-                    ));
+                    )));
                 }
-                banned
-                    .remove(target_user_id)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
+                banned.remove(target_user_id)?.is_some()
             }
         };
         if !existed {
-            return Err("That user is not currently banned.".into());
+            return Err(StorageError::Validation(
+                "That user is not currently banned.".into(),
+            ));
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(())
     }
 
-    pub fn list_banned_users(&self) -> Result<Vec<BannedUserInfo>, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let banned = read_txn
-            .open_table(BANNED_USERS_TABLE)
-            .map_err(|e| e.to_string())?;
-        let users = read_txn
-            .open_table(USERS_TABLE)
-            .map_err(|e| e.to_string())?;
+    pub fn list_banned_users(&self) -> Result<Vec<BannedUserInfo>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+        let users = read_txn.open_table(USERS_TABLE)?;
         let mut out = Vec::new();
-        for entry in banned.iter().map_err(|e| e.to_string())? {
-            let (uid_g, val) = entry.map_err(|e| e.to_string())?;
-            let rec: StoredBanRecord =
-                postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
-            let (username, display_name) = if let Some(raw_u) =
-                users.get(uid_g.value()).map_err(|e| e.to_string())?
+        for entry in banned.iter()? {
+            let (uid_g, val) = entry?;
+            let rec: StoredBanRecord = postcard::from_bytes(val.value())?;
+            let (username, display_name) = if let Some(raw_u) = users.get(uid_g.value())?
                 && let Ok(u) = postcard::from_bytes::<StoredUser>(raw_u.value())
             {
                 (u.username, u.display_name)
@@ -540,36 +506,34 @@ impl<'a> UsersRepo<'a> {
         Ok(out)
     }
 
-    pub fn get_invite_code(&self) -> Result<String, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let meta = read_txn.open_table(META_TABLE).map_err(|e| e.to_string())?;
+    pub fn get_invite_code(&self) -> Result<String, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
         let g = meta
-            .get("invite_code")
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Invite code is not set.".to_string())?;
+            .get("invite_code")?
+            .ok_or_else(|| StorageError::Validation("Invite code is not set.".into()))?;
         std::str::from_utf8(g.value())
             .map(|s| s.to_string())
-            .map_err(|_| "Corrupted invite code encoding.".to_string())
+            .map_err(|_| StorageError::Postcard("Corrupted invite code encoding.".into()))
     }
 
-    pub fn set_invite_code(&self, code: &str) -> Result<(), String> {
+    pub fn set_invite_code(&self, code: &str) -> Result<(), StorageError> {
         let clean = code.trim();
         if clean.is_empty() || clean.len() > MAX_INVITE_CODE_LEN {
-            return Err("Invalid invite code length (1..=64).".into());
+            return Err(StorageError::Validation(
+                "Invalid invite code length (1..=64).".into(),
+            ));
         }
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write()?;
         {
-            let mut meta = write_txn
-                .open_table(META_TABLE)
-                .map_err(|e| e.to_string())?;
-            meta.insert("invite_code", clean.as_bytes())
-                .map_err(|e| e.to_string())?;
+            let mut meta = write_txn.open_table(META_TABLE)?;
+            meta.insert("invite_code", clean.as_bytes())?;
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(())
     }
 
-    pub fn rotate_invite_code(&self) -> Result<String, String> {
+    pub fn rotate_invite_code(&self) -> Result<String, StorageError> {
         let new_code = generate_invite_code()?;
         self.set_invite_code(&new_code)?;
         Ok(new_code)
@@ -579,62 +543,83 @@ impl<'a> UsersRepo<'a> {
         &self,
         user_id: UserId,
         spk: SignedPrekeyBundle,
-    ) -> Result<UserPublicBundle, String> {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+    ) -> Result<UserPublicBundle, StorageError> {
+        let write_txn = self.db.begin_write()?;
         let updated = {
-            let mut bundles = write_txn
-                .open_table(USER_BUNDLES_TABLE)
-                .map_err(|e| e.to_string())?;
-            let raw = bundles
-                .get(user_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "User identity bundle not found.".to_string())?;
-            let mut bundle: UserPublicBundle =
-                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+            let mut bundles = write_txn.open_table(USER_BUNDLES_TABLE)?;
+            let raw = bundles.get(user_id)?.ok_or_else(|| {
+                StorageError::Validation("User identity bundle not found.".into())
+            })?;
+            let mut bundle: UserPublicBundle = postcard::from_bytes(raw.value())?;
             drop(raw);
 
-            verify_signed_prekey(&bundle.keys, &spk).map_err(|e| e.to_string())?;
+            verify_signed_prekey(&bundle.keys, &spk)?;
             if let Some(ref prev) = bundle.signed_prekey
                 && spk.prekey_id <= prev.prekey_id
             {
-                return Err("New SignedPrekey must have a strictly higher prekey_id.".into());
+                return Err(StorageError::Validation(
+                    "New SignedPrekey must have a strictly higher prekey_id.".into(),
+                ));
             }
             bundle.signed_prekey = Some(spk);
             bundle.key_version = bundle.key_version.saturating_add(1);
-            bundles
-                .insert(user_id, encode_row(&bundle)?.as_slice())
-                .map_err(|e| e.to_string())?;
+            bundles.insert(user_id, encode_row(&bundle)?.as_slice())?;
             bundle
         };
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(updated)
     }
 
-    pub fn is_banned(&self, user_id: UserId) -> Result<bool, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let banned = read_txn
-            .open_table(BANNED_USERS_TABLE)
-            .map_err(|e| e.to_string())?;
-        Ok(banned.get(user_id).map_err(|e| e.to_string())?.is_some())
+    pub fn is_banned(&self, user_id: UserId) -> Result<bool, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+        Ok(banned.get(user_id)?.is_some())
     }
 
-    pub fn set_user_role(&self, target_user_id: UserId, role: Role) -> Result<UserProfile, String> {
-        self.update_user(target_user_id, |u| u.role = role)
+    pub fn set_user_role(
+        &self,
+        target_user_id: UserId,
+        role: Role,
+    ) -> Result<UserProfile, StorageError> {
+        let write_txn = self.db.begin_write()?;
+        let updated = {
+            let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(target_user_id)?.is_some() {
+                return Err(StorageError::Validation(
+                    "Cannot change role of a banned user.".into(),
+                ));
+            }
+            drop(banned);
+            let mut users = write_txn.open_table(USERS_TABLE)?;
+            let raw = users
+                .get(target_user_id)?
+                .ok_or_else(|| StorageError::Validation("User not found.".into()))?;
+            let mut stored: StoredUser = postcard::from_bytes(raw.value())?;
+            drop(raw);
+            stored.role = role;
+            let bytes = encode_row(&stored)?;
+            users.insert(target_user_id, bytes.as_slice())?;
+            stored.to_profile(true)
+        };
+        write_txn.commit()?;
+        Ok(updated)
     }
 
-    pub fn get_user_profile(&self, user_id: UserId) -> Result<Option<UserProfile>, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let users = read_txn
-            .open_table(USERS_TABLE)
-            .map_err(|e| e.to_string())?;
-        let Some(raw) = users.get(user_id).map_err(|e| e.to_string())? else {
+    pub fn get_user_profile(&self, user_id: UserId) -> Result<Option<UserProfile>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let users = read_txn.open_table(USERS_TABLE)?;
+        let Some(raw) = users.get(user_id)? else {
             return Ok(None);
         };
-        let stored: StoredUser = postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+        let stored: StoredUser = postcard::from_bytes(raw.value())?;
         Ok(Some(stored.to_profile(false)))
     }
 
-    pub fn update_status(&self, user_id: UserId, status_line: &str) -> Result<UserProfile, String> {
+    pub fn update_status(
+        &self,
+        user_id: UserId,
+        status_line: &str,
+    ) -> Result<UserProfile, StorageError> {
         let clean: String = status_line
             .trim()
             .chars()
@@ -648,109 +633,83 @@ impl<'a> UsersRepo<'a> {
         &self,
         user_id: UserId,
         presence: PresenceStatus,
-    ) -> Result<UserProfile, String> {
+    ) -> Result<UserProfile, StorageError> {
         self.update_user(user_id, |u| u.presence = presence)
     }
 
-    fn update_user<F>(&self, user_id: UserId, mutate: F) -> Result<UserProfile, String>
+    fn update_user<F>(&self, user_id: UserId, mutate: F) -> Result<UserProfile, StorageError>
     where
         F: FnOnce(&mut StoredUser),
     {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write()?;
         let updated = {
-            let mut users = write_txn
-                .open_table(USERS_TABLE)
-                .map_err(|e| e.to_string())?;
+            let mut users = write_txn.open_table(USERS_TABLE)?;
             let raw = users
-                .get(user_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "User not found.".to_string())?;
-            let mut stored: StoredUser =
-                postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?;
+                .get(user_id)?
+                .ok_or_else(|| StorageError::Validation("User not found.".into()))?;
+            let mut stored: StoredUser = postcard::from_bytes(raw.value())?;
             drop(raw);
             mutate(&mut stored);
             let bytes = encode_row(&stored)?;
-            users
-                .insert(user_id, bytes.as_slice())
-                .map_err(|e| e.to_string())?;
+            users.insert(user_id, bytes.as_slice())?;
             stored.to_profile(true)
         };
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(updated)
     }
 
-    pub fn get_bundle(&self, user_id: UserId) -> Result<Option<UserPublicBundle>, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let bundles = read_txn
-            .open_table(USER_BUNDLES_TABLE)
-            .map_err(|e| e.to_string())?;
-        let Some(raw) = bundles.get(user_id).map_err(|e| e.to_string())? else {
+    pub fn get_bundle(&self, user_id: UserId) -> Result<Option<UserPublicBundle>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let bundles = read_txn.open_table(USER_BUNDLES_TABLE)?;
+        let Some(raw) = bundles.get(user_id)? else {
             return Ok(None);
         };
-        Ok(Some(
-            postcard::from_bytes(raw.value()).map_err(|e| e.to_string())?,
-        ))
+        Ok(Some(postcard::from_bytes(raw.value())?))
     }
 
-    pub fn list_all_users(&self) -> Result<Vec<UserProfile>, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let users = read_txn
-            .open_table(USERS_TABLE)
-            .map_err(|e| e.to_string())?;
-        let banned = read_txn
-            .open_table(BANNED_USERS_TABLE)
-            .map_err(|e| e.to_string())?;
+    pub fn list_all_users(&self) -> Result<Vec<UserProfile>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let users = read_txn.open_table(USERS_TABLE)?;
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
         let mut out = Vec::new();
-        for entry in users.iter().map_err(|e| e.to_string())? {
-            let (uid, val) = entry.map_err(|e| e.to_string())?;
-            if banned
-                .get(uid.value())
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
+        for entry in users.iter()? {
+            let (uid, val) = entry?;
+            if banned.get(uid.value())?.is_some() {
                 continue;
             }
-            let stored: StoredUser =
-                postcard::from_bytes(val.value()).map_err(|e| e.to_string())?;
+            let stored: StoredUser = postcard::from_bytes(val.value())?;
             out.push(stored.to_profile(false));
         }
         Ok(out)
     }
 
-    pub fn list_all_bundles(&self) -> Result<Vec<UserPublicBundle>, String> {
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let bundles = read_txn
-            .open_table(USER_BUNDLES_TABLE)
-            .map_err(|e| e.to_string())?;
+    pub fn list_all_bundles(&self) -> Result<Vec<UserPublicBundle>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let bundles = read_txn.open_table(USER_BUNDLES_TABLE)?;
         let mut out = Vec::new();
-        for entry in bundles.iter().map_err(|e| e.to_string())? {
-            let (_, val) = entry.map_err(|e| e.to_string())?;
-            out.push(postcard::from_bytes(val.value()).map_err(|e| e.to_string())?);
+        for entry in bundles.iter()? {
+            let (_, val) = entry?;
+            out.push(postcard::from_bytes(val.value())?);
         }
         Ok(out)
     }
 
     /// Revokes all active session tokens for a user in O(k) via `USER_SESSIONS_TABLE` range scan.
-    pub fn revoke_user_sessions(&self, target_user_id: UserId) -> Result<(), String> {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+    pub fn revoke_user_sessions(&self, target_user_id: UserId) -> Result<(), StorageError> {
+        let write_txn = self.db.begin_write()?;
         {
-            let mut sessions = write_txn
-                .open_table(SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
-            let mut user_sessions = write_txn
-                .open_table(USER_SESSIONS_TABLE)
-                .map_err(|e| e.to_string())?;
+            let mut sessions = write_txn.open_table(SESSIONS_TABLE)?;
+            let mut user_sessions = write_txn.open_table(USER_SESSIONS_TABLE)?;
             let digests: Vec<[u8; 32]> = user_sessions
-                .range((target_user_id, &[0u8; 32])..=(target_user_id, &[0xFFu8; 32]))
-                .map_err(|e| e.to_string())?
-                .filter_map(|res| res.ok().map(|(k, _)| *k.value().1))
-                .collect();
+                .range((target_user_id, &[0u8; 32])..=(target_user_id, &[0xFFu8; 32]))?
+                .map(|res| res.map(|(k, _)| *k.value().1))
+                .collect::<Result<Vec<_>, _>>()?;
             for digest in digests {
-                let _ = user_sessions.remove((target_user_id, &digest));
-                let _ = sessions.remove(&digest);
+                user_sessions.remove((target_user_id, &digest))?;
+                sessions.remove(&digest)?;
             }
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
+        write_txn.commit()?;
         Ok(())
     }
 }

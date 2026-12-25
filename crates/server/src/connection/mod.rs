@@ -79,13 +79,14 @@ pub async fn run_tcp_accept_loop(
 
 async fn handle_tcp_client(
     stream: TcpStream,
-    _peer_ip: IpAddr,
+    peer_ip: IpAddr,
     conn_id: u64,
     state: Arc<SharedState>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let Some(authed) = handshake_auth::perform_handshake_and_auth(
         stream,
+        peer_ip,
         conn_id,
         Arc::clone(&state),
         shutdown_rx.clone(),

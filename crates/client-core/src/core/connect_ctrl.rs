@@ -1,6 +1,5 @@
 use crate::core::state::{AppController, AuthTab, SessionMode};
 use crate::net::{AuthRequest, ClientEvent, connect_client, spawn_local_server};
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -49,7 +48,7 @@ impl AppController {
             auth_tab,
             server_addr_input,
             username_input,
-            display_name_input: "Bos Bebek".into(),
+            display_name_input: "Quantum Duck".into(),
             password_input: String::new(),
             password_confirm_input: String::new(),
             invite_code_input: String::new(),
@@ -58,19 +57,11 @@ impl AppController {
             saved_session,
             banner_message: None,
             tofu_conflict: None,
-            pending_identity: None,
-            pending_prekey_secrets: Vec::new(),
-            pending_active_prekey: None,
-            pending_prekey_grace_count: 0,
-            pending_pinned_peers: Vec::new(),
-            pending_verified_safety: HashSet::new(),
-            pending_epoch_hashes: HashMap::new(),
-            pending_epoch_prev_hashes: HashMap::new(),
-            pending_edit_revisions: HashMap::new(),
-            pending_strict_ephemeral_fs: false,
+            pending_session: None,
             pending_conn: None,
             pending_auth: None,
             pending_connect_task: None,
+            backup_import_busy: false,
             reconnect_attempts: 0,
             next_reconnect_at: None,
             manual_disconnect: false,
@@ -145,6 +136,52 @@ impl AppController {
         Ok(())
     }
 
+    pub fn spawn_import_identity_backup_from_path(&mut self, path: PathBuf) {
+        if self.backup_import_busy {
+            return;
+        }
+        let addr = self.server_addr_input.trim().to_string();
+        let uname = self.username_input.trim().to_string();
+        if addr.is_empty() || uname.is_empty() || self.password_input.is_empty() {
+            self.banner_message = Some((
+                "Enter Server Address, Username, and backup Password before importing.".into(),
+                true,
+            ));
+            return;
+        }
+        let pw = zeroize::Zeroizing::new(self.password_input.clone());
+        let data_root = self.data_root.clone();
+        let store_opt = self.trust_store.clone();
+        let tx = self.event_tx.clone();
+        let wakeup = Arc::clone(&self.wakeup);
+        self.backup_import_busy = true;
+        self.rt.spawn_blocking(move || {
+            let res = (|| -> Result<String, String> {
+                let store = match store_opt {
+                    Some(s) => s,
+                    None => Arc::new(crate::store::TofuTrustStore::open(
+                        &data_root.join("client"),
+                    )?),
+                };
+                let bytes = crate::core::transfer_ctrl::read_bounded_attachment_file(
+                    &path,
+                    MAX_IDENTITY_BACKUP_BYTES,
+                )?;
+                let fp = store.get_pinned(&addr).ok().flatten();
+                store.import_identity_backup_into_store(&addr, fp.as_ref(), &uname, &pw, &bytes)?;
+                Ok(format!(
+                    "Identity backup imported for @{uname}. You can now log in."
+                ))
+            })();
+            let (message, is_err) = match res {
+                Ok(ok_msg) => (ok_msg, false),
+                Err(err_msg) => (err_msg, true),
+            };
+            let _ = tx.send(crate::net::ClientEvent::AuthNotice { message, is_err });
+            crate::notify_wakeup_slot(&wakeup);
+        });
+    }
+
     fn spawn_connect_worker(
         &mut self,
         initial_addr: String,
@@ -160,16 +197,7 @@ impl AppController {
         self.banner_message = None;
         self.tofu_conflict = None;
         self.pending_conn = None;
-        self.pending_identity = None;
-        self.pending_prekey_secrets.clear();
-        self.pending_active_prekey = None;
-        self.pending_prekey_grace_count = 0;
-        self.pending_pinned_peers.clear();
-        self.pending_verified_safety.clear();
-        self.pending_epoch_hashes.clear();
-        self.pending_epoch_prev_hashes.clear();
-        self.pending_edit_revisions.clear();
-        self.pending_strict_ephemeral_fs = false;
+        self.pending_session = None;
         self.pending_auth = Some(auth.clone());
         self.server_addr_input = initial_addr.clone();
         self.session = SessionMode::Connecting(initial_addr.clone());
@@ -268,10 +296,14 @@ impl AppController {
                 return;
             }
         };
-        if let Some(ref proc) = self.local_server {
+        if let Some(ref proc) = self.local_server
+            && proc.allow_lan == self.host_allow_lan
+        {
             let addr = proc.tcp_addr.clone();
             self.spawn_connect_worker(addr, auth, false, LocalServerPlan::None);
         } else {
+            // Restart managed local server if the user toggled `host_allow_lan`.
+            self.local_server = None;
             self.spawn_connect_worker(
                 "127.0.0.1:4242".into(),
                 auth,

@@ -1,11 +1,12 @@
 use crate::core::e2ee_ctrl::{
-    drive_paced_e2ee_queues, ensure_channel_epoch, ingest_bundles_into_directory,
-    process_pending_kick_rotations, reconcile_prekey_with_server, send_epoch_sync_request,
+    drive_paced_e2ee_queues, ingest_bundles_into_directory, process_pending_kick_rotations,
+    reconcile_prekey_with_server, send_epoch_sync_request,
 };
 use crate::core::frame_handlers::handle_server_frame;
 use crate::core::state::{
     ActiveSession, AppController, DecodedImageReady, E2eeSessionState, HistorySyncState,
-    ModerationState, SessionMode, TofuConflict, TransferState, UiViewState, ViewMode,
+    ModerationState, PendingSessionContext, SessionMode, TofuConflict, TransferState, UiViewState,
+    ViewMode,
 };
 use crate::core::transfer_ctrl::{handle_bg_op_result, prune_stale_downloads, pump_download_queue};
 use crate::net::ClientEvent;
@@ -16,7 +17,7 @@ use cescord_proto::{
     UserProfile,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -46,16 +47,18 @@ impl AppController {
                     strict_ephemeral_fs,
                     ..
                 } => {
-                    self.pending_identity = Some(*identity);
-                    self.pending_prekey_secrets = prekey_secrets;
-                    self.pending_active_prekey = active_prekey;
-                    self.pending_prekey_grace_count = prekey_grace_count;
-                    self.pending_pinned_peers = pinned_peers;
-                    self.pending_verified_safety = verified_safety_peers;
-                    self.pending_epoch_hashes = persisted_epoch_hashes;
-                    self.pending_epoch_prev_hashes = persisted_epoch_prev_hashes;
-                    self.pending_edit_revisions = persisted_edit_revisions;
-                    self.pending_strict_ephemeral_fs = strict_ephemeral_fs;
+                    self.pending_session = Some(PendingSessionContext {
+                        identity: *identity,
+                        prekey_secrets,
+                        active_prekey,
+                        prekey_grace_count,
+                        pinned_peers,
+                        verified_safety: verified_safety_peers,
+                        epoch_hashes: persisted_epoch_hashes,
+                        epoch_prev_hashes: persisted_epoch_prev_hashes,
+                        edit_revisions: persisted_edit_revisions,
+                        strict_ephemeral_fs,
+                    });
                 }
                 ClientEvent::Connected(conn) => {
                     if let SessionMode::Connected(ref mut sess) = self.session {
@@ -103,7 +106,7 @@ impl AppController {
 
                     if !self.manual_disconnect
                         && self.tofu_conflict.is_none()
-                        && was_connected
+                        && (was_connected || self.reconnect_attempts > 0)
                         && self.saved_session.is_some()
                     {
                         let delay_secs = (2u64 << self.reconnect_attempts.min(5)).min(60);
@@ -115,6 +118,12 @@ impl AppController {
                     } else if self.tofu_conflict.is_none() {
                         self.pending_auth = None;
                         self.banner_message = Some((reason, true));
+                    }
+                }
+                ClientEvent::AuthNotice { message, is_err } => {
+                    self.backup_import_busy = false;
+                    if !message.is_empty() {
+                        self.banner_message = Some((message, is_err));
                     }
                 }
                 ClientEvent::Server(ControlServerFrame::AuthOk { user, snapshot, .. }) => {
@@ -159,8 +168,8 @@ impl AppController {
         self.clear_password_buffers();
         self.pending_auth = None;
         self.tofu_conflict = None;
-        let (Some(conn), Some(user_identity)) =
-            (self.pending_conn.take(), self.pending_identity.take())
+        let (Some(conn), Some(pending_ctx)) =
+            (self.pending_conn.take(), self.pending_session.take())
         else {
             self.banner_message = Some((
                 "Connection dropped while initializing E2EE session.".into(),
@@ -169,6 +178,7 @@ impl AppController {
             self.session = SessionMode::Disconnected;
             return;
         };
+        let user_identity = pending_ctx.identity;
         self.pending_connect_task = None;
         self.reconnect_attempts = 0;
         self.next_reconnect_at = None;
@@ -179,20 +189,16 @@ impl AppController {
 
         let server_scope = crate::store::fp_scope_key(&conn.server_fingerprint);
         let mut peer_trust = PeerTrustDirectory::default();
-        let pins = std::mem::take(&mut self.pending_pinned_peers);
-        peer_trust.seed_pinned(pins);
-        let mut verified_safety_peers = std::mem::take(&mut self.pending_verified_safety);
-        let persisted_hashes: HashMap<(ChannelId, EpochId), [u8; 32]> =
-            std::mem::take(&mut self.pending_epoch_hashes);
-        let persisted_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]> =
-            std::mem::take(&mut self.pending_epoch_prev_hashes);
-        let prekey_secrets = std::mem::take(&mut self.pending_prekey_secrets);
-        let active_prekey = self.pending_active_prekey.take();
-        let prekey_grace_count = std::mem::take(&mut self.pending_prekey_grace_count);
-        let persisted_edit_revisions = std::mem::take(&mut self.pending_edit_revisions);
+        peer_trust.seed_pinned(pending_ctx.pinned_peers);
+        let mut verified_safety_peers = pending_ctx.verified_safety;
+        let persisted_hashes = pending_ctx.epoch_hashes;
+        let persisted_prev_hashes = pending_ctx.epoch_prev_hashes;
+        let prekey_secrets = pending_ctx.prekey_secrets;
+        let active_prekey = pending_ctx.active_prekey;
+        let prekey_grace_count = pending_ctx.prekey_grace_count;
+        let persisted_edit_revisions = pending_ctx.edit_revisions;
         let edit_revision_order = persisted_edit_revisions.keys().copied().collect();
-        let strict_ephemeral_fs = self.pending_strict_ephemeral_fs;
-        self.pending_strict_ephemeral_fs = false;
+        let strict_ephemeral_fs = pending_ctx.strict_ephemeral_fs;
         ingest_bundles_into_directory(
             &snapshot.peer_bundles,
             &mut peer_trust,
@@ -253,11 +259,16 @@ impl AppController {
                 active_prekey,
                 prekey_grace_count,
                 prekey_publish_confirmed: true,
+                prekey_fast_forwarded_once: false,
+                prekey_recovery_halted: false,
                 last_prekey_publish_attempt: None,
                 strict_ephemeral_fs,
                 epoch_hashes: persisted_hashes,
                 epoch_prev_hashes: persisted_prev_hashes,
                 epoch_rosters: HashMap::new(),
+                epoch_meta_order: VecDeque::new(),
+                session_boot_epochs: known_server_epochs.clone(),
+                own_sent_epochs_seen: HashSet::new(),
                 known_server_epochs,
                 proposed_epoch_keys: HashMap::new(),
                 pending_epochs: HashMap::new(),
@@ -271,6 +282,7 @@ impl AppController {
                 last_paced_rotation_at: now - Duration::from_secs(1),
                 epoch_proposal_inflight: HashMap::new(),
                 pending_epoch_rechecks: HashMap::new(),
+                persist_lock: Arc::new(StdMutex::new(())),
                 persist_gen: 0,
                 persist_done_tx,
                 persist_done_rx,
@@ -347,20 +359,14 @@ impl AppController {
 
         reconcile_prekey_with_server(&mut sess, &snapshot.peer_bundles);
 
-        // Prioritize the currently selected channel immediately; pace remaining channels cleanly
-        // so servers with >26 channels/DMs never trip the connection's initial burst quota.
-        let mut selected_has_epoch = false;
+        // Prioritize syncing the active channel immediately; lazy rotate-on-send creates Genesis/new epochs only when transmitting.
         for &(cid, active_ep) in &snapshot.active_channel_epochs {
             let from_ep = active_ep.max(1);
             if cid == selected_channel {
-                selected_has_epoch = true;
                 send_epoch_sync_request(&mut sess, cid, from_ep);
             } else {
                 sess.e2ee.queued_epoch_syncs.push_back((cid, from_ep));
             }
-        }
-        if !selected_has_epoch {
-            ensure_channel_epoch(&mut sess, selected_channel, false);
         }
         if sess
             .history

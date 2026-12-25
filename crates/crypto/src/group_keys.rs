@@ -636,6 +636,7 @@ pub struct ReplayWindow {
     highest: u64,
     mask_lo: u64,
     mask_hi: u64,
+    last_activity_tick: u64,
 }
 
 impl ReplayWindow {
@@ -716,6 +717,13 @@ pub fn commit_replay_map(
     seq: u64,
 ) {
     let key = (channel_id, epoch, sender_id, sender_instance_id);
+    let next_tick = map
+        .iter()
+        .filter(|((c, e, s, _), _)| *c == channel_id && *e == epoch && *s == sender_id)
+        .map(|(_, w)| w.last_activity_tick)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     if !map.contains_key(&key) {
         let count = map
             .keys()
@@ -725,13 +733,15 @@ pub fn commit_replay_map(
             && let Some(evict) = map
                 .iter()
                 .filter(|((c, e, s, _), _)| *c == channel_id && *e == epoch && *s == sender_id)
-                .min_by_key(|(_, w)| w.highest)
+                .min_by_key(|(_, w)| (w.last_activity_tick, w.highest))
                 .map(|(k, _)| *k)
         {
             map.remove(&evict);
         }
     }
-    map.entry(key).or_default().commit(seq);
+    let window = map.entry(key).or_default();
+    window.last_activity_tick = next_tick;
+    window.commit(seq);
 }
 
 /// Client-side live E2EE keyring guaranteeing intra-epoch RAM forward secrecy:
@@ -776,16 +786,22 @@ impl ChannelKeyring {
     }
 
     /// Consumes `epoch_key`, seeds per-member `ReceiverChainState`s for `roster`, derives an isolated
-    /// `VoiceEpochKey`, initializes `SenderChainState` ONLY if `my_live_uid` is `Some(uid)`,
-    /// and immediately zeroizes `epoch_key` on drop.
+    /// `VoiceEpochKey`, initializes `SenderChainState` ONLY if `my_live_uid` is `Some(uid)` and `ep >= active`,
+    /// and immediately zeroizes `epoch_key` on drop. Returns `None` if `epoch_key` is already below the
+    /// active-1 / post-kick pruning floor.
     pub fn install_epoch(
         &mut self,
         epoch_key: ChannelEpochKey,
         roster: &[UserId],
         my_live_uid: Option<UserId>,
-    ) -> VoiceEpochKey {
+    ) -> Option<VoiceEpochKey> {
         let cid = epoch_key.channel_id;
         let ep = epoch_key.epoch;
+        let prev_active = self.active_epoch(cid);
+        let floor = prev_active.saturating_sub(1).max(self.min_live_epoch(cid));
+        if ep < floor {
+            return None;
+        }
         let voice_key = epoch_key.derive_voice_epoch_key();
         self.voice_keys.insert((cid, ep), voice_key.clone());
         self.installed_epochs.insert((cid, ep));
@@ -794,7 +810,9 @@ impl ChannelKeyring {
                 .entry((cid, ep, uid))
                 .or_insert_with(|| ReceiverChainState::new(epoch_key.init_text_chain_key(uid)));
         }
-        if let Some(my_uid) = my_live_uid {
+        if ep >= prev_active
+            && let Some(my_uid) = my_live_uid
+        {
             self.tx_text_chains
                 .entry((cid, ep))
                 .or_insert_with(|| SenderChainState {
@@ -808,7 +826,7 @@ impl ChannelKeyring {
         }
         drop(epoch_key);
         self.prune_to_active_plus_one(cid);
-        voice_key
+        Some(voice_key)
     }
 
     pub fn has_epoch(&self, channel_id: ChannelId, epoch: EpochId) -> bool {
@@ -841,12 +859,18 @@ impl ChannelKeyring {
             .retain(|(cid, ep), _| *cid != channel_id || *ep >= min_keep_epoch);
     }
 
+    pub fn drop_sender_chain(&mut self, channel_id: ChannelId, epoch: EpochId) {
+        self.tx_text_chains.remove(&(channel_id, epoch));
+    }
+
     fn prune_to_active_plus_one(&mut self, channel_id: ChannelId) {
         let active = self.active_epoch(channel_id);
         let floor = active
             .saturating_sub(1)
             .max(self.min_live_epoch(channel_id));
         self.prune_replay_below(channel_id, floor);
+        self.tx_text_chains
+            .retain(|(cid, ep), _| *cid != channel_id || *ep == active);
     }
 
     /// Removes all non-active epoch chains and voice subkeys from RAM while keeping the live epoch operational.

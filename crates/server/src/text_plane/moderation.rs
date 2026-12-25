@@ -1,5 +1,5 @@
 use crate::audit::SecurityEventKind;
-use crate::rooms::{OutboundTx, SharedState, role_rank};
+use crate::rooms::{OutboundTx, SharedState};
 use cescord_proto::{ActionErrorScope, ControlClientFrame, ControlServerFrame, Role, UserProfile};
 use std::sync::Arc;
 
@@ -31,7 +31,12 @@ pub async fn handle_moderation_frame(
                         })
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -58,7 +63,12 @@ pub async fn handle_moderation_frame(
                         })
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -83,7 +93,15 @@ pub async fn handle_moderation_frame(
 
             match res {
                 Ok(Ok(g)) => state.broadcast(ControlServerFrame::GuildCreated(g)).await,
-                Ok(Err(message)) | Err(message) => {
+                Ok(Err(err)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::CreateGuild,
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(message) => {
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::CreateGuild,
@@ -121,11 +139,22 @@ pub async fn handle_moderation_frame(
 
             match res {
                 Ok(Ok(ch)) => {
+                    if ch.kind == cescord_proto::ChannelKind::Voice {
+                        state.voice_channels.write().await.insert(ch.id);
+                    }
                     state
                         .broadcast(ControlServerFrame::ChannelCreated(ch))
                         .await;
                 }
-                Ok(Err(message)) | Err(message) => {
+                Ok(Err(err)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::CreateChannel,
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(message) => {
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::CreateChannel,
@@ -149,7 +178,7 @@ pub async fn handle_moderation_frame(
             let res = tokio::task::spawn_blocking(move || {
                 let blobs = st.storage.topology().delete_channel(channel_id)?;
                 let _ = st.storage.blobs().delete_if_unreferenced(&blobs);
-                Ok::<_, String>(())
+                Ok::<_, crate::storage::StorageError>(())
             })
             .await
             .map_err(|e| e.to_string());
@@ -166,7 +195,12 @@ pub async fn handle_moderation_frame(
                         .broadcast(ControlServerFrame::ChannelDeleted(channel_id))
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -181,33 +215,20 @@ pub async fn handle_moderation_frame(
                     .await;
                 return Ok(());
             }
-            let st = Arc::clone(state);
-            let target_opt =
-                tokio::task::spawn_blocking(move || st.storage.users().get_user_profile(user_id))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten();
-
-            let Some(target) = target_opt else {
+            if let Err(err) = state
+                .kick_and_ban_user(
+                    user_id,
+                    user_profile.role,
+                    &user_profile.display_name,
+                    &reason,
+                )
+                .await
+            {
                 let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Target user not found.".into(),
-                    ))
-                    .await;
-                return Ok(());
-            };
-            if role_rank(user_profile.role) <= role_rank(target.role) {
-                let _ = out_tx
-                    .send(ControlServerFrame::ActionError(
-                        "Cannot kick a user with equal or higher role.".into(),
-                    ))
+                    .send(ControlServerFrame::ActionError(err.to_string()))
                     .await;
                 return Ok(());
             }
-            state
-                .kick_and_ban_user(user_id, &user_profile.display_name, &reason)
-                .await;
             let st_b = Arc::clone(state);
             if let Ok(Ok(banned)) =
                 tokio::task::spawn_blocking(move || st_b.storage.users().list_banned_users()).await
@@ -249,7 +270,12 @@ pub async fn handle_moderation_frame(
                             .await;
                     }
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -291,7 +317,12 @@ pub async fn handle_moderation_frame(
                     );
                     state.broadcast_presence_delta(user_id).await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }

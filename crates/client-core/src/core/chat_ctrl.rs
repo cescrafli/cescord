@@ -112,6 +112,7 @@ pub fn save_edited_message(
     let write = QueuedE2eeWrite::Edit {
         message_id,
         content,
+        backup_draft: Some(new_body),
     };
     if ensure_channel_epoch(sess, ch_id, false) {
         if let Err(err) = encrypt_and_send_now(sess, ch_id, write) {
@@ -141,7 +142,6 @@ pub fn switch_text_or_dm_channel(sess: &mut ActiveSession, ch_id: ChannelId, is_
     sess.ui.show_voice_stage = false;
     sess.unread_counts.remove(&ch_id);
     prioritize_channel_epoch_sync(sess, ch_id);
-    ensure_channel_epoch(sess, ch_id, false);
     if sess.history.loaded_history_channels.insert(ch_id) {
         sess.history
             .history_load_inflight
@@ -261,6 +261,7 @@ fn encrypt_and_send_now(
         QueuedE2eeWrite::Edit {
             message_id,
             content,
+            backup_draft,
         } => {
             let cur_rev = sess
                 .messages
@@ -276,27 +277,38 @@ fn encrypt_and_send_now(
                         .unwrap_or(0),
                 );
             let edit_revision = cur_rev.saturating_add(1).max(1);
-            let envelope = seal_chat_payload_with_key(
-                ch_id,
-                ep,
-                &msg_key,
-                &sess.user_identity,
-                my_id,
-                seq,
-                signed_at_ms,
-                ChatOpContext::Edit {
-                    message_id,
-                    edit_revision,
-                },
-                &content,
-            )
-            .map_err(|e| e.to_string())?;
-            sess.conn
-                .try_send_checked(ControlClientFrame::EditMessage {
+            let send_res = (|| -> Result<(), String> {
+                let envelope = seal_chat_payload_with_key(
+                    ch_id,
+                    ep,
+                    &msg_key,
+                    &sess.user_identity,
+                    my_id,
+                    seq,
+                    signed_at_ms,
+                    ChatOpContext::Edit {
+                        message_id,
+                        edit_revision,
+                    },
+                    &content,
+                )
+                .map_err(|e| e.to_string())?;
+                sess.conn.try_send_checked(ControlClientFrame::EditMessage {
                     channel_id: ch_id,
                     message_id,
                     envelope,
-                })?;
+                })
+            })();
+            if let Err(err) = send_res {
+                if let Some(draft) = backup_draft
+                    && sess.ui.editing_message.is_none()
+                    && sess.selected_channel == ch_id
+                {
+                    sess.ui.editing_message = Some((ch_id, message_id));
+                    sess.ui.editing_draft = draft;
+                }
+                return Err(err);
+            }
         }
     }
     if proactive_rotate {
@@ -380,7 +392,10 @@ fn queue_edit_retry(
         .iter_mut()
         .find(|e| e.channel_id == channel_id && e.message_id == message_id)
     {
-        if edited_at_ms >= slot.edited_at_ms {
+        // Compare authenticated `edit_revision` (never untrusted server `edited_at_ms`).
+        if (envelope.edit_revision, envelope.signed_at_unix_ms)
+            >= (slot.envelope.edit_revision, slot.envelope.signed_at_unix_ms)
+        {
             slot.edited_at_ms = edited_at_ms;
             slot.envelope = envelope;
         }
@@ -427,14 +442,19 @@ pub fn decrypt_edit_into_message(
         .edit_revisions
         .get(&(channel_id, message_id))
         .copied();
-    if (incoming_rev < prev_edit_rev)
-        || (incoming_rev == prev_edit_rev && !prev_locked)
-        || ledger_entry.is_some_and(|(rec_rev, rec_ts)| {
-            incoming_rev < rec_rev
-                || (incoming_rev == rec_rev && envelope.signed_at_unix_ms != rec_ts)
-        })
-    {
+    if incoming_rev < prev_edit_rev || (incoming_rev == prev_edit_rev && !prev_locked) {
         return;
+    }
+    if let Some((rec_rev, rec_ts)) = ledger_entry {
+        if incoming_rev < rec_rev {
+            return;
+        }
+        if incoming_rev == rec_rev && envelope.signed_at_unix_ms != rec_ts {
+            sess.moderation.record_alert(format!(
+                "SECURITY WARNING: Conflicting timestamp for edit revision #{incoming_rev} on channel #{channel_id} message #{message_id}."
+            ));
+            return;
+        }
     }
 
     if !sess
@@ -485,8 +505,8 @@ pub fn decrypt_edit_into_message(
     };
 
     match decrypted {
-        Ok(Some(plain)) => {
-            let valid_att = validated_attachment(plain.attachment, channel_id, sender_id);
+        Ok(Some(mut plain)) => {
+            let valid_att = validated_attachment(plain.attachment.take(), channel_id, sender_id);
             if let Some(ref att) = valid_att {
                 sess.transfers
                     .insert_attachment_key(att.meta.hash, att.clone());
@@ -499,8 +519,8 @@ pub fn decrypt_edit_into_message(
             {
                 msg.edited_at_ms = Some(auth_ts);
                 msg.edit_revision = incoming_rev;
-                msg.body = plain.body;
-                msg.reply_preview = plain.reply_preview;
+                msg.body = std::mem::take(&mut plain.body);
+                msg.reply_preview = plain.reply_preview.take();
                 msg.attachment = valid_att;
                 msg.locked_notice = None;
                 sess.history
@@ -669,7 +689,7 @@ pub(crate) fn decrypt_live_msg(
                 Err(e) => Err(e.to_string()),
             };
             match res {
-                Ok(plain) => {
+                Ok(mut plain) => {
                     if let Err(err) = sess.history.verify_and_record_seq(
                         raw.channel_id,
                         env.epoch,
@@ -687,8 +707,16 @@ pub(crate) fn decrypt_live_msg(
                             Some(err),
                         ));
                     }
-                    let valid_att =
-                        validated_attachment(plain.attachment, raw.channel_id, raw.sender_id);
+                    if raw.sender_id == sess.me.id {
+                        sess.e2ee
+                            .own_sent_epochs_seen
+                            .insert((raw.channel_id, env.epoch));
+                    }
+                    let valid_att = validated_attachment(
+                        plain.attachment.take(),
+                        raw.channel_id,
+                        raw.sender_id,
+                    );
                     if let Some(ref att) = valid_att {
                         sess.transfers
                             .insert_attachment_key(att.meta.hash, att.clone());
@@ -696,9 +724,9 @@ pub(crate) fn decrypt_live_msg(
                     Ok(build_decrypted_msg(
                         raw,
                         0,
-                        plain.body,
+                        std::mem::take(&mut plain.body),
                         plain.reply_to,
-                        plain.reply_preview,
+                        plain.reply_preview.take(),
                         valid_att,
                         None,
                     ))

@@ -22,6 +22,7 @@ pub(crate) fn render_settings_overlay(
     ram_mb: f64,
     fps: f32,
     hosted_info: Option<&(String, u16, bool)>,
+    banner: &mut Option<(String, bool)>,
 ) -> bool {
     let Some(mut active_tab) = sess.ui.settings_tab else {
         return false;
@@ -118,7 +119,25 @@ pub(crate) fn render_settings_overlay(
                     }
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(10.0);
+            if let Some((msg, is_err)) = banner.clone() {
+                let col = if is_err { STATUS_DND } else { STATUS_ONLINE };
+                Frame::NONE
+                    .fill(col.linear_multiply(0.18))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(col, msg);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Dismiss").clicked() {
+                                    *banner = None;
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
+            }
 
             ScrollArea::vertical().show(ui, |ui| match active_tab {
                 SettingsTab::Account => render_account_tab(sess, ui, hosted_info),
@@ -245,46 +264,59 @@ fn render_account_tab(
                     .clicked()
                     && let Some(ref st) = sess.trust_store
                 {
-                    let pw = std::mem::take(&mut sess.ui.backup_export_pw);
-                    let res = st.export_identity_backup_from_store(
-                        &sess.server_addr,
-                        Some(&sess.conn.server_fingerprint),
-                        &sess.me.username,
-                        &pw,
-                    );
-                    drop(pw);
-                    match res {
-                        Ok(blob) => {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("CesCord Identity Backup", &["cescord-id"])
-                                .set_file_name(format!("{}.cescord-id", sess.me.username))
-                                .save_file()
-                            {
-                                match std::fs::write(&path, blob.as_slice()) {
-                                    Ok(()) => {
-                                        sess.pending_banner_notice = Some(format!(
+                    let pw = sess.ui.take_backup_export_pw_zeroizing();
+                    let store = std::sync::Arc::clone(st);
+                    let addr = sess.server_addr.clone();
+                    let fp = sess.conn.server_fingerprint;
+                    let uname = sess.me.username.clone();
+                    let tx = sess.bg_tx.clone();
+                    let wakeup = std::sync::Arc::clone(&sess.wakeup);
+                    sess.rt_handle.spawn(async move {
+                        let export_uname = uname.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            store.export_identity_backup_from_store(
+                                &addr,
+                                Some(&fp),
+                                &export_uname,
+                                &pw,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("Backup export worker error: {e}"))
+                        .and_then(|r| r);
+
+                        let blob = match res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = tx.send(cescord_client_core::core::BgOpResult::Error(e));
+                                cescord_client_core::notify_wakeup_slot(&wakeup);
+                                return;
+                            }
+                        };
+                        if let Some(handle) = rfd::AsyncFileDialog::new()
+                            .add_filter("CesCord Identity Backup", &["cescord-id"])
+                            .set_file_name(format!("{uname}.cescord-id"))
+                            .save_file()
+                            .await
+                        {
+                            match handle.write(blob.as_slice()).await {
+                                Ok(()) => {
+                                    let _ = tx.send(cescord_client_core::core::BgOpResult::Notice(
+                                        format!(
                                             "Encrypted identity backup saved to {}",
-                                            path.display()
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        let _ = sess.bg_tx.send(
-                                            cescord_client_core::core::BgOpResult::Error(format!(
-                                                "Failed to save backup file: {e}"
-                                            )),
-                                        );
-                                        sess.notify_wakeup();
-                                    }
+                                            handle.path().display()
+                                        ),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(cescord_client_core::core::BgOpResult::Error(
+                                        format!("Failed to save backup file: {e}"),
+                                    ));
                                 }
                             }
+                            cescord_client_core::notify_wakeup_slot(&wakeup);
                         }
-                        Err(e) => {
-                            let _ = sess
-                                .bg_tx
-                                .send(cescord_client_core::core::BgOpResult::Error(e));
-                            sess.notify_wakeup();
-                        }
-                    }
+                    });
                 }
             });
 
@@ -314,13 +346,19 @@ fn render_account_tab(
                         sess.conn.send(ControlClientFrame::RotateInviteCode);
                     }
                 });
+            }
 
+            if sess.can_moderate() {
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new("BANNED USERS MANAGEMENT")
-                        .size(11.0)
-                        .strong()
-                        .color(TEXT_MUTED),
+                    RichText::new(if sess.me.role == Role::Owner {
+                        "BANNED USERS MANAGEMENT"
+                    } else {
+                        "BANNED USERS (READ-ONLY)"
+                    })
+                    .size(11.0)
+                    .strong()
+                    .color(TEXT_MUTED),
                 );
                 if sess.moderation.banned_users.is_empty() {
                     ui.label(
@@ -336,7 +374,7 @@ fn render_account_tab(
                                 "@{} ({}) - {}",
                                 b.username, b.display_name, b.reason
                             ));
-                            if ui.small_button("Unban").clicked() {
+                            if sess.me.role == Role::Owner && ui.small_button("Unban").clicked() {
                                 unban_uid = Some(b.user_id);
                             }
                         });

@@ -102,7 +102,7 @@ pub fn render_bottom_dock(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                                                 RichText::new(eff.label()).size(11.0),
                                             ),
                                         )
-                                        .on_disabled_hover_text("Unmute untuk soundboard")
+                                        .on_disabled_hover_text("Unmute to use soundboard")
                                         .clicked()
                                     {
                                         if let Some(ref voice) = sess.voice {

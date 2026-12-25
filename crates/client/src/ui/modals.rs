@@ -91,6 +91,8 @@ pub(crate) fn render_workspace_modals(
                         ChannelKind::DirectMessage => switch_text_or_dm_channel(sess, ch.id, true),
                         ChannelKind::Text => {
                             sess.selected_guild = ch.guild_id;
+                            sess.view_mode =
+                                cescord_client_core::core::state::ViewMode::Guild(ch.guild_id);
                             switch_text_or_dm_channel(sess, ch.id, false);
                         }
                     }
@@ -150,8 +152,12 @@ pub(crate) fn render_workspace_modals(
                             && ui
                                 .add(Button::new("Mark Safety Number Verified").fill(STATUS_ONLINE))
                                 .clicked()
+                            && let Err(err) = verify_peer_safety_number(sess, data_root, peer.id)
                         {
-                            let _ = verify_peer_safety_number(sess, data_root, peer.id);
+                            let _ = sess
+                                .bg_tx
+                                .send(cescord_client_core::core::BgOpResult::Error(err));
+                            sess.notify_wakeup();
                         }
                     } else if sess.e2ee.peer_trust.has_conflict(peer.id) {
                         ui.colored_label(
@@ -358,7 +364,7 @@ pub(crate) fn render_workspace_modals(
                     .inner_margin(14.0),
             )
             .show(ctx, |ui| {
-                ui.label("Server Name (min 2 karakter):");
+                ui.label("Server Name (min 2 characters):");
                 ui.text_edit_singleline(&mut sess.ui.new_guild_name);
                 ui.label("Motto / Description:");
                 ui.text_edit_singleline(&mut sess.ui.new_guild_motto);
@@ -409,7 +415,7 @@ pub(crate) fn render_workspace_modals(
                 });
                 ui.label("Category:");
                 ui.text_edit_singleline(&mut sess.ui.new_channel_category);
-                ui.label("Channel Name (min 2 karakter):");
+                ui.label("Channel Name (min 2 characters):");
                 ui.text_edit_singleline(&mut sess.ui.new_channel_name);
                 ui.label("Topic:");
                 ui.text_edit_singleline(&mut sess.ui.new_channel_topic);

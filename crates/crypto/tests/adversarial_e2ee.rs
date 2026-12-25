@@ -958,3 +958,80 @@ fn chat_context_blocks_new_to_edit_and_cross_message_id_and_edit_revision_substi
         .is_err()
     );
 }
+
+#[test]
+fn v9_1_pruned_install_lru_eviction_zero_argon_check_and_tofu_prekey_preserve() {
+    use cescord_crypto::auth::{open_vault_with_raw_key, seal_vault_with_raw_key};
+    use cescord_crypto::identity::generate_signed_prekey;
+
+    let alice = HybridUserIdentity::generate().unwrap();
+    let cloned = alice.clone();
+    assert_eq!(alice.fingerprint(), cloned.fingerprint());
+    assert!(generate_signed_prekey(&alice, 1, 0).is_err());
+
+    // open_vault_with_raw_key rejects tampered non-zero Argon2 parameters.
+    let raw_key = [0x33u8; 32];
+    let mut raw_vault = seal_vault_with_raw_key(&alice, &raw_key).unwrap();
+    assert!(open_vault_with_raw_key(&raw_vault, &raw_key).is_ok());
+    raw_vault.m_cost_kib = 1024;
+    assert!(open_vault_with_raw_key(&raw_vault, &raw_key).is_err());
+
+    // ChannelKeyring drops sender chains on active-1 and returns None for pruned epochs.
+    let mut ring = ChannelKeyring::default();
+    assert!(
+        ring.install_epoch(ChannelEpochKey::from_raw(7, 3, [0x03; 32]), &[1], Some(1))
+            .is_some()
+    );
+    assert!(
+        ring.install_epoch(ChannelEpochKey::from_raw(7, 4, [0x04; 32]), &[1], Some(1))
+            .is_some()
+    );
+    assert!(
+        !ring.has_live_sender_chain(7, 3),
+        "active-1 epoch must never retain live sender chain"
+    );
+    assert!(ring.has_live_sender_chain(7, 4));
+    assert!(
+        ring.install_epoch(ChannelEpochKey::from_raw(7, 2, [0x02; 32]), &[1], Some(1))
+            .is_none(),
+        "installing already-pruned epoch < active-1 must return None"
+    );
+
+    // LRU eviction preserves brand-new seq=0 session when 4 older high-seq sessions exist.
+    let mut rmap = ReplayMap::default();
+    commit_replay_map(&mut rmap, 1, 1, 10, 100, 500);
+    commit_replay_map(&mut rmap, 1, 1, 10, 101, 600);
+    commit_replay_map(&mut rmap, 1, 1, 10, 102, 700);
+    commit_replay_map(&mut rmap, 1, 1, 10, 103, 800);
+    // Touch 100 so 101 becomes least-recently-active.
+    commit_replay_map(&mut rmap, 1, 1, 10, 100, 501);
+    // Brand-new session 200 at seq=0 evicts 101, and fresh 201 keeps 200 intact!
+    commit_replay_map(&mut rmap, 1, 1, 10, 200, 0);
+    assert!(!rmap.contains_key(&(1, 1, 10, 101)));
+    assert!(rmap.contains_key(&(1, 1, 10, 200)));
+    assert!(!check_replay_map(&rmap, 1, 1, 10, 200, 0));
+
+    // PeerTrustDirectory preserves verified prekey when server sends matching bundle with None.
+    let bob = HybridUserIdentity::generate().unwrap();
+    let (_, bob_spk) = generate_signed_prekey(&bob, 3, NOW_MS).unwrap();
+    let mut dir = PeerTrustDirectory::default();
+    assert_eq!(
+        dir.ingest_bundle(UserPublicBundle {
+            user_id: 2,
+            key_version: 1,
+            keys: bob.public_keys(),
+            signed_prekey: Some(bob_spk.clone()),
+        }),
+        TofuDecision::FirstUsePin
+    );
+    assert_eq!(
+        dir.ingest_bundle(UserPublicBundle {
+            user_id: 2,
+            key_version: 2,
+            keys: bob.public_keys(),
+            signed_prekey: None,
+        }),
+        TofuDecision::VerifiedMatch
+    );
+    assert_eq!(dir.get_verified_prekey(2).unwrap().prekey_id, 3);
+}

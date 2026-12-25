@@ -1,5 +1,5 @@
 use crate::audio::VoiceEngine;
-use crate::core::e2ee_ctrl::ensure_channel_epoch;
+use crate::core::e2ee_ctrl::ensure_channel_epoch_for_voice;
 use crate::core::state::ActiveSession;
 use cescord_proto::{ChannelId, ControlClientFrame};
 
@@ -37,7 +37,7 @@ fn maybe_stop_voice_engine(sess: &mut ActiveSession) {
 }
 
 pub fn join_voice_channel(sess: &mut ActiveSession, ch_id: ChannelId) {
-    ensure_channel_epoch(sess, ch_id, false);
+    ensure_channel_epoch_for_voice(sess, ch_id);
     ensure_voice_engine_running(sess);
     let ep = sess.e2ee.keyring.active_epoch(ch_id);
     if let Some(voice_key) = sess.e2ee.keyring.get_voice_key(ch_id, ep).cloned() {

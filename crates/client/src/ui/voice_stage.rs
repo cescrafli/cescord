@@ -160,7 +160,7 @@ pub(crate) fn render_voice_stage(
                                                     .corner_radius(17.0),
                                             )
                                             .on_disabled_hover_text(
-                                                "Unmute untuk memutar soundboard ke room",
+                                                "Unmute to play soundboard in the room",
                                             )
                                             .clicked()
                                         {
@@ -200,7 +200,7 @@ pub(crate) fn render_voice_stage(
 
             ui.centered_and_justified(|ui| {
                 if !has_participants {
-                    ui.label(RichText::new("Menunggu sambungan voice...").color(TEXT_MUTED));
+                    ui.label(RichText::new("Waiting for voice connection...").color(TEXT_MUTED));
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {

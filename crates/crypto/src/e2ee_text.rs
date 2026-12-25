@@ -154,6 +154,12 @@ fn unpad_bucket(padded: &[u8]) -> Result<&[u8], CryptoError> {
             "corrupted payload length inside E2EE padding".into(),
         ));
     }
+    let pad_nonzero = padded[4 + raw_len..].iter().fold(0u8, |acc, &b| acc | b);
+    if pad_nonzero != 0 {
+        return Err(CryptoError::InvalidInput(
+            "non-zero trailing bytes inside E2EE padding".into(),
+        ));
+    }
     Ok(&padded[4..4 + raw_len])
 }
 

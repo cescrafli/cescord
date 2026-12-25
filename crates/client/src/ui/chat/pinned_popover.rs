@@ -8,12 +8,18 @@ use std::sync::Arc;
 pub fn render_pinned_popover(sess: &mut ActiveSession, caches: &mut UiCaches, ui: &mut egui::Ui) {
     let mut open = sess.ui.show_pinned_popover;
     let ch_id = sess.selected_channel;
-    let pinned: Vec<_> = sess
+    let pinned_indices: Vec<usize> = sess
         .messages
         .get(&ch_id)
-        .map(|list| list.iter().filter(|m| m.pinned).cloned().collect())
+        .map(|list| {
+            list.iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.pinned.then_some(i))
+                .collect()
+        })
         .unwrap_or_default();
 
+    let mut unpin_id = None;
     egui::Window::new("Pinned Messages")
         .open(&mut open)
         .resizable(true)
@@ -25,13 +31,14 @@ pub fn render_pinned_popover(sess: &mut ActiveSession, caches: &mut UiCaches, ui
                 .inner_margin(12.0),
         )
         .show(ui.ctx(), |ui| {
-            if pinned.is_empty() {
+            if pinned_indices.is_empty() {
                 ui.label(
-                    RichText::new("Belum ada pesan yang di-pin di channel ini.").color(TEXT_MUTED),
+                    RichText::new("No pinned messages in this channel yet.").color(TEXT_MUTED),
                 );
-            } else {
+            } else if let Some(list) = sess.messages.get(&ch_id) {
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for pm in pinned {
+                    for idx in pinned_indices {
+                        let Some(pm) = list.get(idx) else { continue };
                         Frame::NONE
                             .fill(BG_SECONDARY)
                             .corner_radius(6.0)
@@ -45,10 +52,7 @@ pub fn render_pinned_popover(sess: &mut ActiveSession, caches: &mut UiCaches, ui
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui.small_button("Unpin").clicked() {
-                                            sess.conn.send(ControlClientFrame::TogglePinMessage {
-                                                channel_id: ch_id,
-                                                message_id: pm.id,
-                                            });
+                                            unpin_id = Some(pm.id);
                                         }
                                     });
                                 });
@@ -60,5 +64,11 @@ pub fn render_pinned_popover(sess: &mut ActiveSession, caches: &mut UiCaches, ui
                 });
             }
         });
+    if let Some(mid) = unpin_id {
+        sess.conn.send(ControlClientFrame::TogglePinMessage {
+            channel_id: ch_id,
+            message_id: mid,
+        });
+    }
     sess.ui.show_pinned_popover = open;
 }

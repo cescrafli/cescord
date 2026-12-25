@@ -108,7 +108,7 @@ pub(super) async fn handle_transfer_frame(
         } => {
             if !check_cost_with_error(
                 bucket,
-                4.0,
+                1.5 + (total_bytes as f64 / (1024.0 * 1024.0)) * 0.5,
                 state,
                 user_profile.id,
                 "upload attachment",
@@ -199,23 +199,8 @@ pub(super) async fn handle_transfer_frame(
                 .await;
         }
         ControlClientFrame::UploadAttachmentChunk { transfer_id, data } => {
-            if !check_cost_with_error(
-                bucket,
-                0.02,
-                state,
-                user_profile.id,
-                "upload chunk",
-                out_tx,
-                |reason| ControlServerFrame::AttachmentUploadFailed {
-                    transfer_id,
-                    reason,
-                },
-            )
-            .await
-            {
-                pending_uploads.remove(&transfer_id);
-                return;
-            }
+            // Total upload token budget was charged upfront in `UploadAttachmentStart` so active
+            // chat traffic during an 8 MiB upload can never kill an authorized in-flight transfer.
             let Some(mut up) = pending_uploads.remove(&transfer_id) else {
                 send_upload_failed(out_tx, transfer_id, "No active upload transfer.").await;
                 return;
@@ -252,7 +237,10 @@ pub(super) async fn handle_transfer_frame(
                             .send(ControlServerFrame::AttachmentUploaded { transfer_id, meta })
                             .await;
                     }
-                    Ok(Err(e)) | Err(e) => {
+                    Ok(Err(e)) => {
+                        send_upload_failed(out_tx, transfer_id, e.to_string()).await;
+                    }
+                    Err(e) => {
                         send_upload_failed(out_tx, transfer_id, e).await;
                     }
                 }
@@ -385,7 +373,15 @@ pub(super) async fn handle_transfer_frame(
                             }
                         }
                     }
-                    Ok(Err(e)) | Err(e) => {
+                    Ok(Err(e)) => {
+                        let _ = tx
+                            .send_non_evicting(ControlServerFrame::AttachmentDownloadFailed {
+                                hash,
+                                reason: e.to_string(),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
                         let _ = tx
                             .send_non_evicting(ControlServerFrame::AttachmentDownloadFailed {
                                 hash,

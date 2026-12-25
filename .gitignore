@@ -121,4 +121,3 @@ $RECYCLE.BIN/
 # Temporary audit/bundle text exports & fuzz outputs
 batch*.txt
 /fuzz/artifacts/
-fuzz/Cargo.lock

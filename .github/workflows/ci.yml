@@ -41,7 +41,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting and Clippy for cross-platform crates
-        run: cargo clippy -p cescord-proto -p cescord-crypto -p cescord-server --all-targets -- -D warnings
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p cescord-proto -p cescord-crypto -p cescord-server --all-targets -- -D warnings
 
       - name: Run cross-platform protocol, crypto, and server tests
         run: cargo test -p cescord-proto -p cescord-crypto -p cescord-server
@@ -70,6 +72,21 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+  linux-libfuzzer-nightly:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Run coverage-guided libFuzzer across all 5 targets
+        run: |
+          cd fuzz
+          for t in fuzz_protocol fuzz_markdown fuzz_crypto_transport fuzz_crypto_e2ee fuzz_audio_codec; do
+            cargo fuzz run "$t" -- -runs=15000 -max_total_time=20
+          done
+
   security-audit:
     runs-on: windows-latest
     steps:
@@ -77,4 +94,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-deny
       - name: Audit dependencies, licenses, and bans
-        run: cargo deny check advisories bans sources licenses
+        run: |
+          cargo deny check advisories bans sources licenses
+          cargo deny check --manifest-path fuzz/Cargo.toml advisories bans sources licenses

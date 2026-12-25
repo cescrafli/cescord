@@ -16,7 +16,7 @@ pub const USER_VAULT_TABLE: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("user_vaults");
 pub const CLIENT_SESSION_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("client_session");
-pub const EPOCH_HASHES_TABLE: TableDefinition<(&str, u64, u64), &[u8; 32]> =
+const LEGACY_EPOCH_HASHES_TABLE: TableDefinition<(&str, u64, u64), &[u8; 32]> =
     TableDefinition::new("epoch_hashes");
 pub const EPOCH_CHAIN_V6_TABLE: TableDefinition<(&str, u64, u64), &[u8; 64]> =
     TableDefinition::new("epoch_chain_v6");
@@ -34,10 +34,10 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
     if let Ok(rtx) = db.begin_read()
         && let Ok(meta) = rtx.open_table(CLIENT_META_TABLE)
         && let Ok(Some(g)) = meta.get("schema_version")
-        && g.value().len() >= 4
+        && g.value().len() == 4
     {
         let mut b = [0u8; 4];
-        b.copy_from_slice(&g.value()[..4]);
+        b.copy_from_slice(g.value());
         if u32::from_le_bytes(b) == CLIENT_SCHEMA_VERSION {
             return Ok(());
         }
@@ -64,7 +64,7 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
             .open_table(CLIENT_SESSION_TABLE)
             .map_err(|e| e.to_string())?;
         let _ = wtx
-            .open_table(EPOCH_HASHES_TABLE)
+            .open_table(LEGACY_EPOCH_HASHES_TABLE)
             .map_err(|e| e.to_string())?;
         let _ = wtx
             .open_table(EPOCH_CHAIN_V6_TABLE)
@@ -79,18 +79,21 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
             .open_table(MESSAGE_EDIT_LEDGER_TABLE)
             .map_err(|e| e.to_string())?;
 
-        let ver = meta
-            .get("schema_version")
-            .map_err(|e| e.to_string())?
-            .map(|g| {
-                let mut b = [0u8; 4];
-                if g.value().len() >= 4 {
-                    b.copy_from_slice(&g.value()[..4]);
-                    u32::from_le_bytes(b)
-                } else {
-                    0
+        let ver = match meta.get("schema_version").map_err(|e| e.to_string())? {
+            None => None,
+            Some(g) => {
+                let raw = g.value();
+                if raw.len() != 4 {
+                    return Err(format!(
+                        "Client database schema_version metadata is corrupted ({} bytes).",
+                        raw.len()
+                    ));
                 }
-            });
+                let mut b = [0u8; 4];
+                b.copy_from_slice(raw);
+                Some(u32::from_le_bytes(b))
+            }
+        };
 
         let has_old_pins = servers.len().map_err(|e| e.to_string())? > 0;
         drop(servers);
@@ -116,6 +119,11 @@ pub fn ensure_client_migrated(db: &Database) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             }
             Some(v) if v == CLIENT_SCHEMA_VERSION => {}
+            Some(v) if v < 2 => {
+                return Err(format!(
+                    "Client database schema version (v{v}) is corrupted or unsupported."
+                ));
+            }
             Some(v) => {
                 return Err(format!(
                     "Client database schema version (v{v}) is newer than this app (v{CLIENT_SCHEMA_VERSION})."
@@ -132,23 +140,22 @@ fn migrate_client_to_v8(wtx: &WriteTransaction, from_ver: u32) -> Result<(), Str
         let mut sess_tbl = wtx
             .open_table(CLIENT_SESSION_TABLE)
             .map_err(|e| e.to_string())?;
-        let _ = sess_tbl.remove("last");
+        sess_tbl.remove("last").map_err(|e| e.to_string())?;
     }
     if from_ver <= 5 {
         let mut legacy_ep = wtx
-            .open_table(EPOCH_HASHES_TABLE)
+            .open_table(LEGACY_EPOCH_HASHES_TABLE)
             .map_err(|e| e.to_string())?;
-        let keys: Vec<(String, u64, u64)> = legacy_ep
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| {
-                let (k, _) = r.ok()?;
-                let (s, c, e) = k.value();
-                Some((s.to_string(), c, e))
-            })
-            .collect();
+        let mut keys = Vec::new();
+        for row in legacy_ep.iter().map_err(|e| e.to_string())? {
+            let (k, _) = row.map_err(|e| e.to_string())?;
+            let (s, c, e) = k.value();
+            keys.push((s.to_string(), c, e));
+        }
         for (s, c, e) in keys {
-            let _ = legacy_ep.remove((s.as_str(), c, e));
+            legacy_ep
+                .remove((s.as_str(), c, e))
+                .map_err(|e| e.to_string())?;
         }
     }
     // Wire v9 resets epoch wrap/signature domains and removes `sender_instance_id` from chat payloads.
@@ -157,51 +164,46 @@ fn migrate_client_to_v8(wtx: &WriteTransaction, from_ver: u32) -> Result<(), Str
         let mut chain = wtx
             .open_table(EPOCH_CHAIN_V6_TABLE)
             .map_err(|e| e.to_string())?;
-        let ckeys: Vec<(String, u64, u64)> = chain
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| {
-                let (k, _) = r.ok()?;
-                let (s, c, e) = k.value();
-                Some((s.to_string(), c, e))
-            })
-            .collect();
+        let mut ckeys = Vec::new();
+        for row in chain.iter().map_err(|e| e.to_string())? {
+            let (k, _) = row.map_err(|e| e.to_string())?;
+            let (s, c, e) = k.value();
+            ckeys.push((s.to_string(), c, e));
+        }
         for (s, c, e) in ckeys {
-            let _ = chain.remove((s.as_str(), c, e));
+            chain
+                .remove((s.as_str(), c, e))
+                .map_err(|e| e.to_string())?;
         }
         drop(chain);
 
         let mut secs = wtx
             .open_table(EPOCH_SECRETS_DPAPI_TABLE)
             .map_err(|e| e.to_string())?;
-        let skeys: Vec<(String, u64, u64)> = secs
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| {
-                let (k, _) = r.ok()?;
-                let (s, c, e) = k.value();
-                Some((s.to_string(), c, e))
-            })
-            .collect();
+        let mut skeys = Vec::new();
+        for row in secs.iter().map_err(|e| e.to_string())? {
+            let (k, _) = row.map_err(|e| e.to_string())?;
+            let (s, c, e) = k.value();
+            skeys.push((s.to_string(), c, e));
+        }
         for (s, c, e) in skeys {
-            let _ = secs.remove((s.as_str(), c, e));
+            secs.remove((s.as_str(), c, e)).map_err(|e| e.to_string())?;
         }
         drop(secs);
 
         let mut edits = wtx
             .open_table(MESSAGE_EDIT_LEDGER_TABLE)
             .map_err(|e| e.to_string())?;
-        let ekeys: Vec<(String, u64, u64)> = edits
-            .iter()
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| {
-                let (k, _) = r.ok()?;
-                let (s, c, m) = k.value();
-                Some((s.to_string(), c, m))
-            })
-            .collect();
+        let mut ekeys = Vec::new();
+        for row in edits.iter().map_err(|e| e.to_string())? {
+            let (k, _) = row.map_err(|e| e.to_string())?;
+            let (s, c, m) = k.value();
+            ekeys.push((s.to_string(), c, m));
+        }
         for (s, c, m) in ekeys {
-            let _ = edits.remove((s.as_str(), c, m));
+            edits
+                .remove((s.as_str(), c, m))
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(())

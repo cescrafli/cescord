@@ -77,14 +77,18 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             !app1.password_input.is_empty(),
             "password buffer must be preserved during connect until AuthOk so failures don't clear it"
         );
-        pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
-        })
-        .await;
+        pump_until(&mut app1, |a| matches!(a.session, SessionMode::Connected(_))).await;
         assert!(
             app1.password_input.is_empty(),
             "password buffer must be zeroized right after AuthOk"
         );
+        if let SessionMode::Connected(ref mut s) = app1.session {
+            ensure_channel_epoch(s, 2, false);
+        }
+        pump_until(&mut app1, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
+        })
+        .await;
 
         let mut app2 = AppController::new(Arc::clone(&rt_owned), c2_root.clone());
         app2.server_addr_input = addr.clone();
@@ -446,6 +450,8 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         }
 
         // 4. Test KICK MEMBER: Ketua kicks Eve (uid=3) -> Eve disconnects, banned, epoch advances, min_live_epoch enforced!
+        let tofu3_pre = app3.trust_store.clone().unwrap();
+        let (saved3_pre, eve_tok_pre) = tofu3_pre.load_last_session().unwrap().unwrap();
         let (eve_identity, eve_prekeys) = {
             let SessionMode::Connected(ref s3) = app3.session else {
                 panic!()
@@ -502,19 +508,22 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         })
         .await;
 
-        // Verify Eve's saved token was revoked & sealed key is not raw plaintext in SavedClientSession
+        // Verify Eve's saved session was wiped locally on Kicked AND the captured token was revoked on server.
         {
             let tofu3 = app3.trust_store.clone().unwrap();
-            let (saved3, eve_tok) = tofu3.load_last_session().unwrap().unwrap();
-            assert!(!saved3.sealed_auto_key.is_empty());
-            assert!(!saved3.sealed_token.is_empty());
+            assert!(
+                tofu3.load_last_session().unwrap().is_none(),
+                "Kicked client must clear saved auto-login session"
+            );
+            assert!(!saved3_pre.sealed_auto_key.is_empty());
+            assert!(!saved3_pre.sealed_token.is_empty());
             let (eve_tx, _) = mpsc::unbounded_channel();
             assert!(
                 connect_client(
                     &addr,
                     AuthRequest::LoginWithToken {
                         username: "eve".into(),
-                        token: eve_tok,
+                        token: eve_tok_pre,
                     },
                     Some(tofu3),
                     false,
@@ -554,6 +563,18 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             matches!(f, ControlServerFrame::ChannelEpochs { channel_id: 2, .. })
         })
         .await;
+        drop(raw_client);
+        // Under strict single-account takeover, the raw probe replaced app2 and Kicked cleared auto-login; re-login with password.
+        pump_until(&mut app2, |a| matches!(a.session, SessionMode::Disconnected)).await;
+        app2.auth_tab = AuthTab::Login;
+        app2.username_input = "warga".into();
+        app2.password_input = "pass-warga-pqc".into();
+        let relogin_req = app2.build_auth_request().unwrap();
+        app2.begin_connect(relogin_req, false);
+        pump_until(&mut app2, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        if let SessionMode::Connected(ref mut s2) = app2.session {
+            cescord_client_core::core::e2ee_ctrl::send_epoch_sync_request(s2, 5, 1);
+        }
         if let ControlServerFrame::ChannelEpochs { epochs, .. } = ep_frame {
             let post_prop = epochs
                 .into_iter()
@@ -737,7 +758,6 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         let _ = MessageBody::SystemNotice(String::new());
 
         rogue.shutdown_graceful().await;
-        drop(raw_client);
         drop(app1);
         drop(app2);
         drop(app3);
@@ -823,8 +843,15 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
 
         // Establish Channel 2 AND Channel 3 while online, then rotate Channel 2 across 90 epochs while Hansip sleeps/relogins!
         if let SessionMode::Connected(ref mut s) = owner.session {
+            ensure_channel_epoch(s, 2, false);
+            ensure_channel_epoch(s, 3, false);
+        }
+        pump_until(&mut owner, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.keyring.active_epoch(3) >= 1)
+        })
+        .await;
+        if let SessionMode::Connected(ref mut s) = owner.session {
             ensure_channel_epoch(s, 2, true);
-            ensure_channel_epoch(s, 3, true);
         }
         pump_until(&mut owner, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 2 && s.e2ee.keyring.active_epoch(3) >= 1)
@@ -996,12 +1023,16 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
         .await;
 
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.peer_trust.get_verified_prekey(2).is_ok())
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_prekey(2).is_ok())
         })
         .await;
         if let SessionMode::Connected(ref mut sa) = alice.session {
             let _ = ensure_channel_epoch(sa, 2, false);
         }
+        pump_until(&mut alice, |a| {
+            matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
+        })
+        .await;
         pump_until(&mut bob, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1 && s.e2ee.peer_trust.get_verified_prekey(1).is_ok())
         })
@@ -1120,7 +1151,7 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
                 .trust_store
                 .as_ref()
                 .unwrap()
-                .load_epoch_secrets(&sa.server_scope)
+                .load_epoch_secrets_for_ids(&sa.server_scope, &[(2, 1), (2, 2)])
                 .unwrap();
             assert!(
                 disk.is_empty(),
@@ -1144,7 +1175,9 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             let st = sa.trust_store.as_ref().unwrap();
             assert!(st.get_strict_ephemeral_fs(&sa.server_scope).unwrap());
             assert!(
-                st.load_epoch_secrets(&sa.server_scope).unwrap().is_empty(),
+                st.load_epoch_secrets_for_ids(&sa.server_scope, &[(2, 1), (2, 2), (2, 3)])
+                    .unwrap()
+                    .is_empty(),
                 "Strict Ephemeral FS Mode must never write new epoch secrets to DPAPI disk cache"
             );
             let dummy_env = cescord_proto::EncryptedChatPayload {

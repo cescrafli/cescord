@@ -39,7 +39,7 @@ pub struct AuthProof {
 }
 
 /// Per-recipient Hybrid KEM (`X25519 + ML-KEM-768`) wrapped `ChannelEpochKey`.
-/// `recipient_prekey_id >= 1` identifies the target rotating signed prekey (`0` only in migrated v7 DBs).
+/// `recipient_prekey_id >= 1` strictly identifies the target rotating signed prekey in v9.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrappedMemberKey {
     pub recipient_id: UserId,

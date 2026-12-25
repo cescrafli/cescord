@@ -52,7 +52,8 @@ pub struct SecurityAuditEvent {
 pub struct SecurityAuditLog {
     max_entries: usize,
     entries: Mutex<VecDeque<SecurityAuditEvent>>,
-    file_tx: Option<mpsc::Sender<String>>,
+    file_tx: Mutex<Option<mpsc::Sender<String>>>,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     dropped_count: Arc<AtomicU64>,
 }
 
@@ -61,7 +62,8 @@ impl Default for SecurityAuditLog {
         Self {
             max_entries: 512,
             entries: Mutex::new(VecDeque::with_capacity(64)),
-            file_tx: None,
+            file_tx: Mutex::new(None),
+            worker_handle: Mutex::new(None),
             dropped_count: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -80,7 +82,19 @@ fn rotate_if_oversized(path: &Path, max_bytes: u64, file: &mut Option<fs::File>)
     *file = None;
     let rotated = PathBuf::from(format!("{}.1", path.display()));
     let _ = fs::remove_file(&rotated);
-    let _ = fs::rename(path, &rotated);
+    if fs::rename(path, &rotated).is_err() {
+        let fallback = PathBuf::from(format!("{}.1.{}", path.display(), std::process::id()));
+        if fs::rename(path, &fallback).is_err() {
+            // If antivirus holds both files open on Windows, truncate in place to bound disk growth.
+            *file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .ok();
+            return;
+        }
+    }
     *file = OpenOptions::new().create(true).append(true).open(path).ok();
 }
 
@@ -93,7 +107,7 @@ impl SecurityAuditLog {
         let (tx, mut rx) = mpsc::channel::<String>(512);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_worker = Arc::clone(&dropped);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("cescord-audit-log".into())
             .spawn(move || {
                 let mut file = OpenOptions::new()
@@ -131,15 +145,29 @@ impl SecurityAuditLog {
         Self {
             max_entries: 512,
             entries: Mutex::new(VecDeque::with_capacity(64)),
-            file_tx: Some(tx),
+            file_tx: Mutex::new(Some(tx)),
+            worker_handle: Mutex::new(handle),
             dropped_count: dropped,
+        }
+    }
+
+    pub fn flush_and_close(&self) {
+        if let Ok(mut tx_guard) = self.file_tx.lock() {
+            tx_guard.take();
+        }
+        if let Ok(mut h_guard) = self.worker_handle.lock()
+            && let Some(h) = h_guard.take()
+        {
+            let _ = h.join();
         }
     }
 
     pub fn record(&self, kind: SecurityEventKind, detail: impl Into<String>) {
         let unix_ms = now_unix_ms();
         let detail_str = detail.into();
-        if let Some(tx) = &self.file_tx {
+        if let Ok(tx_guard) = self.file_tx.lock()
+            && let Some(tx) = tx_guard.as_ref()
+        {
             let line = format!(
                 "{{\"unix_ms\":{},\"kind\":\"{}\",\"detail\":\"{}\"}}",
                 unix_ms,

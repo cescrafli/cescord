@@ -45,12 +45,11 @@ fn load_bounded_history_with_epochs(
         Vec<cescord_proto::SignedGroupEpoch>,
         Vec<cescord_proto::EncryptedChatMessage>,
     ),
-    String,
+    crate::storage::StorageError,
 > {
     let mut messages = storage
         .messages()
-        .load_messages(channel_id, before_message_id, limit)
-        .unwrap_or_default();
+        .load_messages(channel_id, before_message_id, limit)?;
     bound_messages_for_wire(&mut messages, MAX_HISTORY_MESSAGES_BYTES);
     let mut needed_epochs: BTreeSet<u64> = messages
         .iter()
@@ -60,14 +59,15 @@ fn load_bounded_history_with_epochs(
         })
         .collect();
     if before_message_id.is_none()
-        && let Ok(Some(latest)) = storage.epochs().latest_channel_epoch(channel_id)
+        && let Some(latest) = storage.epochs().latest_channel_epoch(channel_id)?
     {
         needed_epochs.insert(latest.proposal.new_epoch);
     }
-    let epochs = storage
-        .epochs()
-        .load_specific_epochs_byte_bounded(channel_id, &needed_epochs, MAX_HISTORY_EPOCHS_BYTES)
-        .unwrap_or_default();
+    let epochs = storage.epochs().load_specific_epochs_byte_bounded(
+        channel_id,
+        &needed_epochs,
+        MAX_HISTORY_EPOCHS_BYTES,
+    )?;
     Ok((epochs, messages))
 }
 
@@ -106,7 +106,12 @@ pub(super) async fn handle_message_frame(
                         .broadcast_for_channel(&ch, ControlServerFrame::MessageAdded(msg))
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -144,7 +149,12 @@ pub(super) async fn handle_message_frame(
                         )
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -179,7 +189,12 @@ pub(super) async fn handle_message_frame(
                         )
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -208,7 +223,7 @@ pub(super) async fn handle_message_frame(
                     .messages()
                     .delete_message(channel_id, message_id, &prof)?;
                 let _ = st.storage.blobs().delete_if_unreferenced(&deleted_blobs);
-                Ok::<_, String>(ch)
+                Ok::<_, crate::storage::StorageError>(ch)
             })
             .await
             .map_err(|e| format!("DB worker error: {e}"));
@@ -225,7 +240,12 @@ pub(super) async fn handle_message_frame(
                         )
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -261,7 +281,12 @@ pub(super) async fn handle_message_frame(
                         )
                         .await;
                 }
-                Ok(Err(e)) | Err(e) => {
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .await;
+                }
+                Err(e) => {
                     let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                 }
             }
@@ -317,7 +342,7 @@ pub(super) async fn handle_message_frame(
                     st.storage.topology().open_or_create_dm(uid, peer_user_id)?;
                 let (epochs, messages) =
                     load_bounded_history_with_epochs(&st.storage, channel.id, None, 50)?;
-                Ok::<_, String>((channel, newly_created, epochs, messages))
+                Ok::<_, crate::storage::StorageError>((channel, newly_created, epochs, messages))
             })
             .await
             .map_err(|e| format!("DB worker error: {e}"));
@@ -347,7 +372,15 @@ pub(super) async fn handle_message_frame(
                             .await;
                     }
                 }
-                Ok(Err(message)) | Err(message) => {
+                Ok(Err(err)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::OpenDm,
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(message) => {
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::OpenDm,
@@ -384,11 +417,14 @@ pub(super) async fn handle_message_frame(
                 let ch = st
                     .storage
                     .topology()
-                    .get_channel(channel_id)
-                    .ok()
-                    .flatten()?;
+                    .get_channel(channel_id)?
+                    .ok_or_else(|| {
+                        crate::storage::StorageError::ChannelNotFound("Channel not found.".into())
+                    })?;
                 if !ch.allows_user(uid) {
-                    return None;
+                    return Err(crate::storage::StorageError::Unauthorized(
+                        "Not authorized to read messages in this channel.".into(),
+                    ));
                 }
                 let bounded = (limit as usize).clamp(1, 100);
                 load_bounded_history_with_epochs(
@@ -397,20 +433,36 @@ pub(super) async fn handle_message_frame(
                     Some(before_message_id),
                     bounded,
                 )
-                .ok()
             })
             .await
-            .ok()
-            .flatten();
+            .map_err(|e| format!("DB worker error: {e}"));
 
-            if let Some((epochs, messages)) = loaded {
-                let _ = out_tx
-                    .send(ControlServerFrame::OlderMessages {
-                        channel_id,
-                        epochs,
-                        messages,
-                    })
-                    .await;
+            match loaded {
+                Ok(Ok((epochs, messages))) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::OlderMessages {
+                            channel_id,
+                            epochs,
+                            messages,
+                        })
+                        .await;
+                }
+                Ok(Err(e)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::HistoryLoad(channel_id),
+                            message: e.to_string(),
+                        })
+                        .await;
+                }
+                Err(message) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::ScopedActionError {
+                            scope: ActionErrorScope::HistoryLoad(channel_id),
+                            message,
+                        })
+                        .await;
+                }
             }
         }
         _ => {}

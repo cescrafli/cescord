@@ -9,7 +9,8 @@ pub use bridging::{
 };
 pub use epochs::{
     apply_signed_epoch, apply_signed_epoch_with_mode, authorized_verified_recipients,
-    drain_pending_epochs, ensure_channel_epoch, ingest_epoch_batch_smart,
+    drain_pending_epochs, ensure_channel_epoch, ensure_channel_epoch_for_voice,
+    ingest_epoch_batch_smart,
 };
 pub use kick_rotation::{
     check_kick_rotation_after_sync, drive_paced_e2ee_queues, process_pending_kick_rotations,
@@ -94,11 +95,24 @@ pub fn accept_peer_tofu_conflict(sess: &mut ActiveSession, data_root: &Path, use
                 .voice_crypto
                 .set_peer_ed25519_key(user_id, pk.ed25519_vk);
         }
-        if let Some(ref st) = sess.trust_store {
-            let _ = st.pin_peer(&sess.server_scope, user_id, &new_fp);
-        } else if let Ok(st) = TofuTrustStore::open(&data_root.join("client")) {
-            let _ = st.pin_peer(&sess.server_scope, user_id, &new_fp);
-        }
+        let store_opt = sess.trust_store.clone();
+        let fallback_dir = data_root.join("client");
+        let scope = sess.server_scope.clone();
+        let tx = sess.bg_tx.clone();
+        let wakeup = Arc::clone(&sess.wakeup);
+        sess.rt_handle.spawn_blocking(move || {
+            let res = match store_opt {
+                Some(st) => st.pin_peer(&scope, user_id, &new_fp),
+                None => TofuTrustStore::open(&fallback_dir)
+                    .and_then(|st| st.pin_peer(&scope, user_id, &new_fp)),
+            };
+            if let Err(e) = res {
+                let _ = tx.send(crate::core::state::BgOpResult::Error(format!(
+                    "Failed to persist peer TOFU approval: {e}"
+                )));
+                crate::notify_wakeup_slot(&wakeup);
+            }
+        });
     }
 }
 
@@ -123,12 +137,24 @@ pub fn verify_peer_safety_number(
         .get_verified_keys(peer_id)
         .map_err(|e| format!("Peer key is not verified yet: {e}"))?;
     let fp = user_bundle_fingerprint(peer_keys);
-    if let Some(ref st) = sess.trust_store {
-        st.mark_safety_verified(&sess.server_scope, peer_id, &fp)?;
-    } else {
-        let store = TofuTrustStore::open(&data_root.join("client"))?;
-        store.mark_safety_verified(&sess.server_scope, peer_id, &fp)?;
-    }
     sess.e2ee.verified_safety_peers.insert(peer_id);
+    let store_opt = sess.trust_store.clone();
+    let fallback_dir = data_root.join("client");
+    let scope = sess.server_scope.clone();
+    let tx = sess.bg_tx.clone();
+    let wakeup = Arc::clone(&sess.wakeup);
+    sess.rt_handle.spawn_blocking(move || {
+        let res = match store_opt {
+            Some(st) => st.mark_safety_verified(&scope, peer_id, &fp),
+            None => TofuTrustStore::open(&fallback_dir)
+                .and_then(|st| st.mark_safety_verified(&scope, peer_id, &fp)),
+        };
+        if let Err(e) = res {
+            let _ = tx.send(crate::core::state::BgOpResult::Error(format!(
+                "Failed to persist Safety Number verification: {e}"
+            )));
+            crate::notify_wakeup_slot(&wakeup);
+        }
+    });
     Ok(())
 }

@@ -73,17 +73,6 @@ pub struct EncryptedIdentityVault {
     pub ciphertext: Vec<u8>,
 }
 
-/// Portable password-encrypted identity + signed prekey backup (`.cescord-id`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct IdentityBackupEnvelope {
-    m_cost_kib: u32,
-    t_cost: u32,
-    p_cost: u32,
-    salt: [u8; 16],
-    nonce: [u8; 12],
-    ciphertext: Vec<u8>,
-}
-
 fn derive_vault_key(
     secret: &[u8],
     salt: &[u8; 16],
@@ -117,9 +106,11 @@ fn derive_vault_key(
     Ok(key)
 }
 
-pub fn seal_identity_vault(
-    identity: &HybridUserIdentity,
+fn seal_argon2_vault_envelope(
+    plaintext: &[u8],
     secret: &[u8],
+    aad: &[u8],
+    aead_err: &'static str,
 ) -> Result<EncryptedIdentityVault, CryptoError> {
     let salt = random_bytes::<16>()?;
     let nonce_bytes = random_bytes::<12>()?;
@@ -127,17 +118,15 @@ pub fn seal_identity_vault(
     let t_cost = Params::DEFAULT_T_COST;
     let p_cost = Params::DEFAULT_P_COST;
     let key = derive_vault_key(secret, &salt, m_cost_kib, t_cost, p_cost)?;
-    let cipher = ChaCha20Poly1305::new((&*key).into());
-    let plain = identity.to_secret_bytes();
-    let ciphertext = cipher
+    let ciphertext = ChaCha20Poly1305::new((&*key).into())
         .encrypt(
             &Nonce::from(nonce_bytes),
             Payload {
-                msg: &plain[..],
-                aad: DOMAIN_PASSWORD_VAULT_AAD,
+                msg: plaintext,
+                aad,
             },
         )
-        .map_err(|_| CryptoError::Aead("identity vault encryption failed"))?;
+        .map_err(|_| CryptoError::Aead(aead_err))?;
     Ok(EncryptedIdentityVault {
         m_cost_kib,
         t_cost,
@@ -148,29 +137,88 @@ pub fn seal_identity_vault(
     })
 }
 
+fn open_argon2_vault_envelope(
+    env: &EncryptedIdentityVault,
+    secret: &[u8],
+    aad: &[u8],
+    err_msg: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let key = derive_vault_key(secret, &env.salt, env.m_cost_kib, env.t_cost, env.p_cost)?;
+    let plain = ChaCha20Poly1305::new((&*key).into())
+        .decrypt(
+            &Nonce::from(env.nonce),
+            Payload {
+                msg: &env.ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::Vault(err_msg.into()))?;
+    Ok(Zeroizing::new(plain))
+}
+
+fn seal_tagged_argon2_blob(
+    magic: &[u8],
+    plaintext: &[u8],
+    password: &[u8],
+    aead_err: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let env = seal_argon2_vault_envelope(plaintext, password, magic, aead_err)?;
+    let encoded =
+        postcard::to_allocvec(&env).map_err(|e| CryptoError::Vault(format!("encode: {e}")))?;
+    let mut out = Zeroizing::new(Vec::with_capacity(magic.len() + encoded.len()));
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+fn open_tagged_argon2_blob(
+    magic: &[u8],
+    blob: &[u8],
+    max_len: Option<usize>,
+    password: &[u8],
+    header_err: &'static str,
+    decrypt_err: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if blob.len() < magic.len()
+        || max_len.is_some_and(|m| blob.len() > m)
+        || !blob.starts_with(magic)
+    {
+        return Err(CryptoError::Vault(header_err.into()));
+    }
+    let (env, rest): (EncryptedIdentityVault, &[u8]) =
+        postcard::take_from_bytes(&blob[magic.len()..])
+            .map_err(|e| CryptoError::Vault(format!("decode failed: {e}")))?;
+    if !rest.is_empty() {
+        return Err(CryptoError::Vault(
+            "encrypted envelope contains trailing bytes".into(),
+        ));
+    }
+    open_argon2_vault_envelope(&env, password, magic, decrypt_err)
+}
+
+pub fn seal_identity_vault(
+    identity: &HybridUserIdentity,
+    secret: &[u8],
+) -> Result<EncryptedIdentityVault, CryptoError> {
+    let plain = identity.to_secret_bytes();
+    seal_argon2_vault_envelope(
+        &plain[..],
+        secret,
+        DOMAIN_PASSWORD_VAULT_AAD,
+        "identity vault encryption failed",
+    )
+}
+
 pub fn open_identity_vault(
     vault: &EncryptedIdentityVault,
     secret: &[u8],
 ) -> Result<HybridUserIdentity, CryptoError> {
-    let key = derive_vault_key(
+    let plain = open_argon2_vault_envelope(
+        vault,
         secret,
-        &vault.salt,
-        vault.m_cost_kib,
-        vault.t_cost,
-        vault.p_cost,
+        DOMAIN_PASSWORD_VAULT_AAD,
+        "wrong password or corrupted identity vault",
     )?;
-    let cipher = ChaCha20Poly1305::new((&*key).into());
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(
-                &Nonce::from(vault.nonce),
-                Payload {
-                    msg: &vault.ciphertext,
-                    aad: DOMAIN_PASSWORD_VAULT_AAD,
-                },
-            )
-            .map_err(|_| CryptoError::Vault("wrong password or corrupted identity vault".into()))?,
-    );
     HybridUserIdentity::from_secret_bytes(&plain)
 }
 
@@ -181,45 +229,17 @@ pub fn export_encrypted_identity_backup(
     active_prekey: &HybridSignedPrekeySecret,
     password: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let salt = random_bytes::<16>()?;
-    let nonce_bytes = random_bytes::<12>()?;
-    let m_cost_kib = Params::DEFAULT_M_COST;
-    let t_cost = Params::DEFAULT_T_COST;
-    let p_cost = Params::DEFAULT_P_COST;
-    let key = derive_vault_key(password, &salt, m_cost_kib, t_cost, p_cost)?;
-
     let mut plain = Zeroizing::new([0u8; 272]);
     let id_bytes = identity.to_secret_bytes();
     let pk_bytes = active_prekey.to_secret_bytes();
     plain[..160].copy_from_slice(&id_bytes[..]);
     plain[160..272].copy_from_slice(&pk_bytes[..]);
-
-    let ciphertext = ChaCha20Poly1305::new((&*key).into())
-        .encrypt(
-            &Nonce::from(nonce_bytes),
-            Payload {
-                msg: &plain[..],
-                aad: IDENTITY_BACKUP_MAGIC,
-            },
-        )
-        .map_err(|_| CryptoError::Aead("identity backup encryption failed"))?;
-
-    let env = IdentityBackupEnvelope {
-        m_cost_kib,
-        t_cost,
-        p_cost,
-        salt,
-        nonce: nonce_bytes,
-        ciphertext,
-    };
-    let encoded = postcard::to_allocvec(&env)
-        .map_err(|e| CryptoError::Vault(format!("backup encode: {e}")))?;
-    let mut out = Zeroizing::new(Vec::with_capacity(
-        IDENTITY_BACKUP_MAGIC.len() + encoded.len(),
-    ));
-    out.extend_from_slice(IDENTITY_BACKUP_MAGIC);
-    out.extend_from_slice(&encoded);
-    Ok(out)
+    seal_tagged_argon2_blob(
+        IDENTITY_BACKUP_MAGIC,
+        &plain[..],
+        password,
+        "identity backup encryption failed",
+    )
 }
 
 /// Imports a `.cescord-id` portable backup produced by `export_encrypted_identity_backup`.
@@ -227,36 +247,14 @@ pub fn import_encrypted_identity_backup(
     blob: &[u8],
     password: &[u8],
 ) -> Result<(HybridUserIdentity, HybridSignedPrekeySecret), CryptoError> {
-    if blob.len() < IDENTITY_BACKUP_MAGIC.len()
-        || blob.len() > MAX_BACKUP_FILE_LEN
-        || !blob.starts_with(IDENTITY_BACKUP_MAGIC)
-    {
-        return Err(CryptoError::Vault(
-            "invalid identity backup file header".into(),
-        ));
-    }
-    let (env, rest): (IdentityBackupEnvelope, &[u8]) =
-        postcard::take_from_bytes(&blob[IDENTITY_BACKUP_MAGIC.len()..])
-            .map_err(|e| CryptoError::Vault(format!("backup decode failed: {e}")))?;
-    if !rest.is_empty() {
-        return Err(CryptoError::Vault(
-            "backup file contains trailing bytes".into(),
-        ));
-    }
-    let key = derive_vault_key(password, &env.salt, env.m_cost_kib, env.t_cost, env.p_cost)?;
-    let plain = Zeroizing::new(
-        ChaCha20Poly1305::new((&*key).into())
-            .decrypt(
-                &Nonce::from(env.nonce),
-                Payload {
-                    msg: &env.ciphertext,
-                    aad: IDENTITY_BACKUP_MAGIC,
-                },
-            )
-            .map_err(|_| {
-                CryptoError::Vault("wrong password or corrupted identity backup file".into())
-            })?,
-    );
+    let plain = open_tagged_argon2_blob(
+        IDENTITY_BACKUP_MAGIC,
+        blob,
+        Some(MAX_BACKUP_FILE_LEN),
+        password,
+        "invalid identity backup file header",
+        "wrong password or corrupted identity backup file",
+    )?;
     if plain.len() != 272 {
         return Err(CryptoError::Vault(
             "unexpected identity backup payload length".into(),
@@ -275,37 +273,12 @@ pub fn seal_server_key_with_password(
     seed: &[u8],
     password: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let salt = random_bytes::<16>()?;
-    let nonce_bytes = random_bytes::<12>()?;
-    let m_cost_kib = Params::DEFAULT_M_COST;
-    let t_cost = Params::DEFAULT_T_COST;
-    let p_cost = Params::DEFAULT_P_COST;
-    let key = derive_vault_key(password, &salt, m_cost_kib, t_cost, p_cost)?;
-    let ciphertext = ChaCha20Poly1305::new((&*key).into())
-        .encrypt(
-            &Nonce::from(nonce_bytes),
-            Payload {
-                msg: seed,
-                aad: SERVER_KEY_PW_MAGIC,
-            },
-        )
-        .map_err(|_| CryptoError::Aead("server key encryption failed"))?;
-    let env = IdentityBackupEnvelope {
-        m_cost_kib,
-        t_cost,
-        p_cost,
-        salt,
-        nonce: nonce_bytes,
-        ciphertext,
-    };
-    let encoded = postcard::to_allocvec(&env)
-        .map_err(|e| CryptoError::Vault(format!("server key encode failed: {e}")))?;
-    let mut out = Zeroizing::new(Vec::with_capacity(
-        SERVER_KEY_PW_MAGIC.len() + encoded.len(),
-    ));
-    out.extend_from_slice(SERVER_KEY_PW_MAGIC);
-    out.extend_from_slice(&encoded);
-    Ok(out)
+    seal_tagged_argon2_blob(
+        SERVER_KEY_PW_MAGIC,
+        seed,
+        password,
+        "server key encryption failed",
+    )
 }
 
 /// Opens a server identity seed sealed by `seal_server_key_with_password`.
@@ -313,34 +286,14 @@ pub fn open_server_key_with_password(
     blob: &[u8],
     password: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    if blob.len() < SERVER_KEY_PW_MAGIC.len() || !blob.starts_with(SERVER_KEY_PW_MAGIC) {
-        return Err(CryptoError::Vault(
-            "invalid encrypted server key header".into(),
-        ));
-    }
-    let (env, rest): (IdentityBackupEnvelope, &[u8]) =
-        postcard::take_from_bytes(&blob[SERVER_KEY_PW_MAGIC.len()..])
-            .map_err(|e| CryptoError::Vault(format!("server key decode failed: {e}")))?;
-    if !rest.is_empty() {
-        return Err(CryptoError::Vault(
-            "encrypted server key has trailing bytes".into(),
-        ));
-    }
-    let key = derive_vault_key(password, &env.salt, env.m_cost_kib, env.t_cost, env.p_cost)?;
-    let plain = Zeroizing::new(
-        ChaCha20Poly1305::new((&*key).into())
-            .decrypt(
-                &Nonce::from(env.nonce),
-                Payload {
-                    msg: &env.ciphertext,
-                    aad: SERVER_KEY_PW_MAGIC,
-                },
-            )
-            .map_err(|_| {
-                CryptoError::Vault("wrong server key passphrase or corrupted key file".into())
-            })?,
-    );
-    Ok(plain)
+    open_tagged_argon2_blob(
+        SERVER_KEY_PW_MAGIC,
+        blob,
+        None,
+        password,
+        "invalid encrypted server key header",
+        "wrong server key passphrase or corrupted key file",
+    )
 }
 
 /// Encrypts a local key vault with a raw 32-byte key protected by the OS keystore.
@@ -380,6 +333,11 @@ pub fn open_vault_with_raw_key(
     vault: &EncryptedIdentityVault,
     raw_key: &[u8; 32],
 ) -> Result<HybridUserIdentity, CryptoError> {
+    if vault.m_cost_kib != 0 || vault.t_cost != 0 || vault.p_cost != 0 {
+        return Err(CryptoError::Vault(
+            "raw-key session vault must carry zero Argon2id parameters".into(),
+        ));
+    }
     let mut derived = Zeroizing::new([0u8; 32]);
     let mut h = Hasher::new_derive_key("CesCord-v5-SessionVault");
     h.update(raw_key);

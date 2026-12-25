@@ -21,6 +21,7 @@ use cescord_proto::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpStream, UdpSocket};
@@ -227,17 +228,28 @@ impl ClientConnection {
         if matches!(frame, ControlClientFrame::LeaveVoice) {
             self.voice_crypto.clear_active_channel();
         }
-        if matches!(frame, ControlClientFrame::RekeyNotice)
-            && let Ok(mut guard) = self.last_rekey_sent.lock()
-        {
-            if guard.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                return Err("Harap tunggu 2 detik sebelum rotasi kunci transport lagi.".into());
+        if matches!(frame, ControlClientFrame::RekeyNotice) {
+            let throttled = self
+                .last_rekey_sent
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some_and(|t| t.elapsed() < Duration::from_secs(2)));
+            if throttled {
+                return Err(
+                    "Please wait 2 seconds before rotating the transport key again.".into(),
+                );
             }
-            *guard = Some(Instant::now());
+            self.cmd_tx
+                .try_send(frame)
+                .map_err(|e| format!("Control queue full or disconnected: {e}"))?;
+            if let Ok(mut guard) = self.last_rekey_sent.lock() {
+                *guard = Some(Instant::now());
+            }
+            return Ok(());
         }
         self.cmd_tx
             .try_send(frame)
-            .map_err(|e| format!("Antrean kontrol penuh atau koneksi terputus: {e}"))
+            .map_err(|e| format!("Control queue full or disconnected: {e}"))
     }
 
     pub fn send(&self, frame: ControlClientFrame) {
@@ -270,7 +282,7 @@ impl ClientConnection {
                 cipher_bytes,
                 expected_blake3,
             })
-            .map_err(|e| format!("Antrean upload penuh atau terputus: {e}"))
+            .map_err(|e| format!("Upload queue full or disconnected: {e}"))
     }
 
     /// Encrypts a file locally via channel- and sender-bound E2EE ChaCha20-Poly1305 (`CCORDATT4`),
@@ -286,7 +298,7 @@ impl ClientConnection {
         plaintext_bytes: Vec<u8>,
     ) -> Result<EncryptedUploadTicket, String> {
         if plaintext_bytes.is_empty() || plaintext_bytes.len() > MAX_ATTACHMENT_BYTES {
-            return Err("Ukuran file harus antara 1 byte sampai 8 MiB.".into());
+            return Err("File size must be between 1 byte and 8 MiB.".into());
         }
         let original_size_bytes = plaintext_bytes.len() as u64;
         let (cipher_bytes, file_key, file_nonce) =
@@ -318,18 +330,37 @@ pub async fn connect_client(
     wakeup: Option<WakeupSlot>,
 ) -> Result<ClientConnection, String> {
     let connect_timeout = Duration::from_secs(8);
-    let tcp_addr: SocketAddr =
+    let addrs: Vec<SocketAddr> =
         tokio::time::timeout(connect_timeout, tokio::net::lookup_host(addr_str))
             .await
-            .map_err(|_| format!("Timeout resolve host '{addr_str}'."))?
-            .map_err(|e| format!("Alamat server tidak valid ({addr_str}): {e}"))?
-            .next()
-            .ok_or_else(|| format!("Host {addr_str} tidak dapat di-resolve."))?;
+            .map_err(|_| format!("Timed out resolving host '{addr_str}'."))?
+            .map_err(|e| format!("Invalid server address ({addr_str}): {e}"))?
+            .collect();
+    if addrs.is_empty() {
+        return Err(format!("Host {addr_str} could not be resolved."));
+    }
 
-    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(tcp_addr))
-        .await
-        .map_err(|_| format!("Timeout menghubungkan TCP ke {tcp_addr}."))?
-        .map_err(|e| format!("Gagal terhubung ke {tcp_addr}: {e}"))?;
+    let connect_deadline = tokio::time::Instant::now() + connect_timeout;
+    let mut last_conn_err = None;
+    let mut connected = None;
+    for candidate in addrs {
+        let rem = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            last_conn_err = Some(format!("Timed out connecting TCP to {addr_str}."));
+            break;
+        }
+        match tokio::time::timeout(rem, TcpStream::connect(candidate)).await {
+            Ok(Ok(s)) => {
+                connected = Some((candidate, s));
+                break;
+            }
+            Ok(Err(e)) => last_conn_err = Some(format!("Failed connecting to {candidate}: {e}")),
+            Err(_) => last_conn_err = Some(format!("Timed out connecting TCP to {candidate}.")),
+        }
+    }
+    let (tcp_addr, stream) = connected.ok_or_else(|| {
+        last_conn_err.unwrap_or_else(|| format!("Failed connecting to {addr_str}."))
+    })?;
     let _ = stream.set_nodelay(true);
     let (mut raw_read, mut raw_write) = stream.into_split();
 
@@ -429,6 +460,42 @@ pub async fn connect_client(
             let id = HybridUserIdentity::generate().map_err(|e| e.to_string())?;
             let (first_spk_sec, first_spk_bundle) =
                 generate_signed_prekey(&id, 1, now_ms).map_err(|e| e.to_string())?;
+            // Persist vault and initial prekey before transmitting Register so disk failures never orphan accounts.
+            if let Some(ref store) = tofu_store {
+                let st = Arc::clone(store);
+                let addr_own = addr_str.to_string();
+                let uname_own = username.clone();
+                let pw_own = Zeroizing::new(password.clone());
+                let id_own = id.clone();
+                let spk_bytes = Zeroizing::new(first_spk_sec.to_secret_bytes().to_vec());
+                let reg_ms = now_ms;
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let spk =
+                        cescord_crypto::identity::HybridSignedPrekeySecret::from_secret_bytes(
+                            &spk_bytes,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    st.save_user_vault(
+                        &addr_own,
+                        server_fp.as_ref(),
+                        &uname_own,
+                        &pw_own,
+                        &id_own,
+                    )?;
+                    let _ = st.save_initial_prekey(
+                        &addr_own,
+                        server_fp.as_ref(),
+                        &uname_own,
+                        &id_own,
+                        1,
+                        reg_ms,
+                        &spk,
+                    )?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| format!("Pre-register vault persist worker error: {e}"))??;
+            }
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("register:{lower}"));
             let public_keys = id.public_keys();
@@ -450,9 +517,7 @@ pub async fn connect_client(
         }
         AuthRequest::Login { username, password } => {
             let Some(ref store) = tofu_store else {
-                return Err(
-                    "Store identitas lokal diperlukan untuk login bertanda tangan PQC.".into(),
-                );
+                return Err("Local identity store is required for PQC-signed login.".into());
             };
             let st = Arc::clone(store);
             let addr_own = addr_str.to_string();
@@ -474,13 +539,24 @@ pub async fn connect_client(
         }
         AuthRequest::LoginWithToken { username, token } => {
             let Some(ref store) = tofu_store else {
-                return Err("Store identitas lokal diperlukan untuk token resume.".into());
+                return Err("Local identity store is required for token resume.".into());
             };
             let st = Arc::clone(store);
+            let expected_fp = keys.server_fingerprint;
+            let expected_user = username.clone();
+            let expected_tok = token.clone();
             let id = tokio::task::spawn_blocking(move || {
-                let (saved, _) = st
+                let (saved, saved_tok) = st
                     .load_last_session()?
-                    .ok_or_else(|| "Sesi auto-login tersimpan tidak ditemukan.".to_string())?;
+                    .ok_or_else(|| "Saved auto-login session not found.".to_string())?;
+                if saved.server_fp != Some(expected_fp)
+                    || !saved.username.eq_ignore_ascii_case(&expected_user)
+                    || saved_tok.as_bytes() != expected_tok.as_bytes()
+                {
+                    return Err(
+                        "Saved session does not match this server fingerprint or account.".into(),
+                    );
+                }
                 st.unlock_saved_identity(&saved)
             })
             .await
@@ -540,16 +616,14 @@ pub async fn connect_client(
                 let reg_opt = register_info;
                 let now_for_pk = now_unix_ms();
                 let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                    let pk_state = if let Some((pw, first_spk_sec, reg_ms)) = reg_opt {
-                        st.save_user_vault(&addr_own, server_fp.as_ref(), &uname, &pw, &id_clone)?;
-                        st.save_initial_prekey(
+                    let pk_state = if let Some((_pw, _first_spk_sec, reg_ms)) = reg_opt {
+                        st.ensure_or_rotate_prekeys(
                             &addr_own,
                             server_fp.as_ref(),
                             &uname,
                             &id_clone,
-                            1,
                             reg_ms,
-                            &first_spk_sec,
+                            false,
                         )?
                     } else {
                         st.ensure_or_rotate_prekeys(
@@ -561,15 +635,12 @@ pub async fn connect_client(
                             false,
                         )?
                     };
-                    let _ = st.save_last_session(&addr_own, server_fp, &uname, &tok, &id_clone);
-                    let peers = st.load_all_pinned_peers(&scope_own).unwrap_or_default();
-                    let verified = st
-                        .load_verified_safety_peers(&scope_own, &peers)
-                        .unwrap_or_default();
-                    let (ep_hashes, ep_prev_hashes) =
-                        st.load_epoch_chains(&scope_own).unwrap_or_default();
-                    let edit_revs = st.load_edit_revisions(&scope_own).unwrap_or_default();
-                    let strict_fs = st.get_strict_ephemeral_fs(&scope_own).unwrap_or(false);
+                    st.save_last_session(&addr_own, server_fp, &uname, &tok, &id_clone)?;
+                    let peers = st.load_all_pinned_peers(&scope_own)?;
+                    let verified = st.load_verified_safety_peers(&scope_own, &peers)?;
+                    let (ep_hashes, ep_prev_hashes) = st.load_epoch_chains(&scope_own)?;
+                    let edit_revs = st.load_edit_revisions(&scope_own)?;
+                    let strict_fs = st.get_strict_ephemeral_fs(&scope_own)?;
                     Ok((
                         pk_state,
                         peers,
@@ -639,12 +710,12 @@ pub async fn connect_client(
     let udp_sock = Arc::new(
         UdpSocket::bind(bind_ip)
             .await
-            .map_err(|e| format!("Gagal bind UDP client: {e}"))?,
+            .map_err(|e| format!("Failed to bind client UDP socket: {e}"))?,
     );
     udp_sock
         .connect(udp_remote)
         .await
-        .map_err(|e| format!("Gagal konek UDP ke {udp_remote}: {e}"))?;
+        .map_err(|e| format!("Failed to connect UDP to {udp_remote}: {e}"))?;
 
     let c2s_udp_sender = UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S);
     let s2c_udp_receiver = UdpVoiceReceiver::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C);
@@ -661,6 +732,8 @@ pub async fn connect_client(
     // Serialize whole-file upload streaming cleanly through a single worker per session,
     // gating chunks on `AttachmentUploadReady` and aborting immediately on `AttachmentUploadFailed`.
     let worker_tracker = Arc::clone(&upload_tracker);
+    let worker_event = event_tx.clone();
+    let worker_wake = wakeup.clone();
     let upload_worker_task = tokio::spawn(async move {
         while let Some(job) = upload_job_rx.recv().await {
             if worker_tracker.is_aborted(job.transfer_id) {
@@ -682,11 +755,22 @@ pub async fn connect_client(
                 worker_tracker.clear_waiter(job.transfer_id);
                 break;
             }
-            let ready = tokio::time::timeout(Duration::from_secs(10), ready_rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(false);
+            let ready = match tokio::time::timeout(Duration::from_secs(10), ready_rx).await {
+                Ok(Ok(ok)) => ok,
+                Ok(Err(_)) => false,
+                Err(_) => {
+                    worker_tracker.clear_waiter(job.transfer_id);
+                    send_event_and_wake(
+                        &worker_event,
+                        &worker_wake,
+                        ClientEvent::Server(ControlServerFrame::AttachmentUploadFailed {
+                            transfer_id: job.transfer_id,
+                            reason: "Timed out waiting for server upload readiness.".into(),
+                        }),
+                    );
+                    continue;
+                }
+            };
             if !ready {
                 worker_tracker.clear_waiter(job.transfer_id);
                 continue;
@@ -716,20 +800,28 @@ pub async fn connect_client(
 
     // Track last sent ping seq & last verified pong arrival time (heartbeat watchdog).
     let heartbeat = Arc::new(StdMutex::new((0u64, Instant::now(), Instant::now())));
+    let disconnect_notified = Arc::new(AtomicBool::new(false));
 
     let tx_event = event_tx.clone();
     let tx_wake = wakeup.clone();
     let tx_hb = Arc::clone(&heartbeat);
+    let tx_disc = Arc::clone(&disconnect_notified);
     let tcp_tx_task = tokio::spawn(async move {
         let mut ping_seq: u64 = 1;
         let mut ticker = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
-                biased;
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break };
                     let is_rekey = matches!(cmd, ControlClientFrame::RekeyNotice);
-                    if tcp_tx.send(&cmd).await.is_err() {
+                    if let Err(err) = tcp_tx.send(&cmd).await {
+                        if !tx_disc.swap(true, Ordering::AcqRel) {
+                            send_event_and_wake(
+                                &tx_event,
+                                &tx_wake,
+                                ClientEvent::Disconnected(format!("TCP write failed: {err}")),
+                            );
+                        }
                         break;
                     }
                     if is_rekey {
@@ -739,7 +831,14 @@ pub async fn connect_client(
                 }
                 maybe_up = upload_rx.recv() => {
                     let Some(up) = maybe_up else { break };
-                    if tcp_tx.send(&up).await.is_err() {
+                    if let Err(err) = tcp_tx.send(&up).await {
+                        if !tx_disc.swap(true, Ordering::AcqRel) {
+                            send_event_and_wake(
+                                &tx_event,
+                                &tx_wake,
+                                ClientEvent::Disconnected(format!("TCP upload write failed: {err}")),
+                            );
+                        }
                         break;
                     }
                 }
@@ -749,13 +848,15 @@ pub async fn connect_client(
                         .map(|g| g.2.elapsed() > Duration::from_secs(15))
                         .unwrap_or(false);
                     if stale {
-                        send_event_and_wake(
-                            &tx_event,
-                            &tx_wake,
-                            ClientEvent::Disconnected(
-                                "Koneksi timeout: server tidak merespons heartbeat 15 detik.".into(),
-                            ),
-                        );
+                        if !tx_disc.swap(true, Ordering::AcqRel) {
+                            send_event_and_wake(
+                                &tx_event,
+                                &tx_wake,
+                                ClientEvent::Disconnected(
+                                    "Connection timed out: server missed 15s heartbeat.".into(),
+                                ),
+                            );
+                        }
                         break;
                     }
                     let seq = ping_seq;
@@ -764,7 +865,14 @@ pub async fn connect_client(
                         guard.0 = seq;
                         guard.1 = Instant::now();
                     }
-                    if tcp_tx.send(&ControlClientFrame::Ping(seq)).await.is_err() {
+                    if let Err(err) = tcp_tx.send(&ControlClientFrame::Ping(seq)).await {
+                        if !tx_disc.swap(true, Ordering::AcqRel) {
+                            send_event_and_wake(
+                                &tx_event,
+                                &tx_wake,
+                                ClientEvent::Disconnected(format!("TCP ping write failed: {err}")),
+                            );
+                        }
                         break;
                     }
                 }
@@ -776,6 +884,7 @@ pub async fn connect_client(
     let rx_wake = wakeup.clone();
     let rx_hb = Arc::clone(&heartbeat);
     let rx_upload_tracker = Arc::clone(&upload_tracker);
+    let rx_disc = Arc::clone(&disconnect_notified);
     let tcp_rx_task = tokio::spawn(async move {
         let idle_limit = Duration::from_secs(20);
         loop {
@@ -783,21 +892,25 @@ pub async fn connect_client(
             let raw = match recv_res {
                 Ok(Ok(r)) => r,
                 Ok(Err(err)) => {
-                    send_event_and_wake(
-                        &rx_event,
-                        &rx_wake,
-                        ClientEvent::Disconnected(err.to_string()),
-                    );
+                    if !rx_disc.swap(true, Ordering::AcqRel) {
+                        send_event_and_wake(
+                            &rx_event,
+                            &rx_wake,
+                            ClientEvent::Disconnected(err.to_string()),
+                        );
+                    }
                     break;
                 }
                 Err(_) => {
-                    send_event_and_wake(
-                        &rx_event,
-                        &rx_wake,
-                        ClientEvent::Disconnected(
-                            "TCP connection dropped silently (idle timeout).".into(),
-                        ),
-                    );
+                    if !rx_disc.swap(true, Ordering::AcqRel) {
+                        send_event_and_wake(
+                            &rx_event,
+                            &rx_wake,
+                            ClientEvent::Disconnected(
+                                "TCP connection dropped silently (idle timeout).".into(),
+                            ),
+                        );
+                    }
                     break;
                 }
             };
@@ -834,17 +947,22 @@ pub async fn connect_client(
                         _ => {}
                     }
                     let is_kicked = matches!(frame, ControlServerFrame::Kicked(_));
+                    if is_kicked {
+                        rx_disc.store(true, Ordering::Release);
+                    }
                     send_event_and_wake(&rx_event, &rx_wake, ClientEvent::Server(frame));
                     if is_kicked {
                         break;
                     }
                 }
                 Err(e) => {
-                    send_event_and_wake(
-                        &rx_event,
-                        &rx_wake,
-                        ClientEvent::Disconnected(e.to_string()),
-                    );
+                    if !rx_disc.swap(true, Ordering::AcqRel) {
+                        send_event_and_wake(
+                            &rx_event,
+                            &rx_wake,
+                            ClientEvent::Disconnected(e.to_string()),
+                        );
+                    }
                     break;
                 }
             }

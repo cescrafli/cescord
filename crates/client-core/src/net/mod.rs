@@ -42,4 +42,8 @@ pub enum ClientEvent {
     LatencyMs(u64),
     RekeyEpoch(u32),
     Disconnected(String),
+    AuthNotice {
+        message: String,
+        is_err: bool,
+    },
 }

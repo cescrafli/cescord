@@ -23,6 +23,25 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
 }
 
+impl StorageError {
+    pub fn is_internal_corruption(&self) -> bool {
+        matches!(self, Self::Redb(_) | Self::Postcard(_) | Self::Io(_))
+    }
+
+    pub fn user_message(&self) -> &str {
+        match self {
+            Self::Unauthorized(m)
+            | Self::ChannelNotFound(m)
+            | Self::QuotaExceeded(m)
+            | Self::RateLimited(m)
+            | Self::Validation(m)
+            | Self::Crypto(m) => m.as_str(),
+            Self::Redb(m) | Self::Postcard(m) => m.as_str(),
+            Self::Io(_) => "Internal storage I/O error.",
+        }
+    }
+}
+
 impl From<redb::Error> for StorageError {
     fn from(e: redb::Error) -> Self {
         Self::Redb(e.to_string())

@@ -32,6 +32,7 @@ pub struct AdaptiveJitterBuffer {
     plc_period_buf: Vec<f32>,
     plc_period_pos: usize,
     plc_samples_emitted: usize,
+    plc_last_atten: f32,
     recover_fade_rem: usize,
 }
 
@@ -54,6 +55,7 @@ impl Default for AdaptiveJitterBuffer {
             plc_period_buf: Vec::with_capacity(PITCH_MAX_LAG),
             plc_period_pos: 0,
             plc_samples_emitted: 0,
+            plc_last_atten: 0.0,
             recover_fade_rem: 0,
         }
     }
@@ -92,6 +94,7 @@ impl AdaptiveJitterBuffer {
             self.underrun_streak = 0;
             self.plc_active = false;
             self.plc_samples_emitted = 0;
+            self.plc_last_atten = 0.0;
             self.recover_fade_rem = 0;
         }
 
@@ -249,6 +252,7 @@ impl AdaptiveJitterBuffer {
             let progress = self.plc_samples_emitted as f32 / MAX_PLC_SAMPLES as f32;
             (1.0 - progress).powi(2) * (-progress * 2.5).exp()
         };
+        self.plc_last_atten = atten;
         self.plc_samples_emitted += 1;
         let s = if !self.plc_period_buf.is_empty() {
             let base = self.plc_period_buf[self.plc_period_pos];
@@ -306,7 +310,7 @@ impl AdaptiveJitterBuffer {
                         let v =
                             self.plc_period_buf[self.plc_period_pos % self.plc_period_buf.len()];
                         self.plc_period_pos += 1;
-                        v
+                        v * self.plc_last_atten
                     } else {
                         self.last_sample * 0.94
                     };

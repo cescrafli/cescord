@@ -831,10 +831,15 @@ fn v8_client_db_v6_to_v7_migration_preserves_pins_and_creates_prekey_and_edit_le
             }],
         )
         .unwrap();
-    let loaded_secs = store.load_epoch_secrets(&scope).unwrap();
+    let loaded_secs = store.load_epoch_secrets_for_ids(&scope, &[(2, 2)]).unwrap();
     assert_eq!(loaded_secs.get(&(2, 2)), Some(&secret_epoch_2));
     assert_eq!(store.purge_epoch_secrets(&scope).unwrap(), 1);
-    assert!(store.load_epoch_secrets(&scope).unwrap().is_empty());
+    assert!(
+        store
+            .load_epoch_secrets_for_ids(&scope, &[(2, 2)])
+            .unwrap()
+            .is_empty()
+    );
 
     store
         .record_edit_revisions_batch(&scope, &[(2, 55, 2, 2000), (2, 55, 1, 1000)])

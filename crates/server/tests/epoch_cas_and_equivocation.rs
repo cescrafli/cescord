@@ -318,3 +318,98 @@ fn genesis_epoch_exempts_migrated_user_with_none_prekey() {
         "Genesis Epoch 1 must not deadlock when a legacy migrated user has signed_prekey == None"
     );
 }
+
+#[test]
+fn server_rejects_forged_owner_recipient_fp_and_bogus_prekey_id() {
+    let dir = TempDir::new("forged_owner_fp");
+    let (storage, _) = ServerStorage::open(&dir.0, "AntiLockout".into(), 60_000).unwrap();
+    let inv = storage.users().get_invite_code().unwrap();
+
+    let owner = HybridUserIdentity::generate().unwrap();
+    let mallory = HybridUserIdentity::generate().unwrap();
+    let decoy = HybridUserIdentity::generate().unwrap();
+    let (owner_p, owner_spk) = reg_test_user(&storage, "owner_al", &owner, "");
+    let (mallory_p, mallory_spk) = reg_test_user(&storage, "mallory_al", &mallory, &inv);
+    let (_, decoy_spk) = generate_signed_prekey(&decoy, 1, 1_700_000_000_000).unwrap();
+
+    // Attack 1: Mallory wraps Owner's UID with decoy's keypair (forged recipient_fp).
+    let (_, forged_fp_prop) = create_epoch_proposal(
+        &mallory,
+        mallory_p.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[
+            (owner_p.id, decoy.public_keys(), decoy_spk),
+            (mallory_p.id, mallory.public_keys(), mallory_spk.clone()),
+        ],
+    )
+    .unwrap();
+    let err_fp = storage
+        .epochs()
+        .propose_epoch_cas(forged_fp_prop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_fp.contains("recipient_fp"),
+        "Forged Owner recipient_fp must be rejected, got: {err_fp}"
+    );
+
+    // Attack 2: Mallory wraps Owner's UID with real keypair but bogus future prekey_id = 999_999.
+    let (_, bogus_pk_bundle) = generate_signed_prekey(&owner, 999_999, 1_700_000_000_000).unwrap();
+    let (_, forged_pk_prop) = create_epoch_proposal(
+        &mallory,
+        mallory_p.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[
+            (owner_p.id, owner.public_keys(), bogus_pk_bundle),
+            (mallory_p.id, mallory.public_keys(), mallory_spk.clone()),
+        ],
+    )
+    .unwrap();
+    let err_pk = storage
+        .epochs()
+        .propose_epoch_cas(forged_pk_prop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_pk.contains("recipient_prekey_id"),
+        "Bogus Owner recipient_prekey_id must be rejected, got: {err_pk}"
+    );
+
+    // Legitimate proposal using real registered bundle + active prekey succeeds!
+    let (_, good_prop) = create_epoch_proposal(
+        &mallory,
+        mallory_p.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[
+            (owner_p.id, owner.public_keys(), owner_spk),
+            (mallory_p.id, mallory.public_keys(), mallory_spk),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        storage.epochs().propose_epoch_cas(good_prop).unwrap(),
+        EpochCasOutcome::Confirmed(_)
+    ));
+
+    // Rotating a banned user's role must fail atomically.
+    storage
+        .users()
+        .ban_user(mallory_p.id, "owner_al", "test")
+        .unwrap();
+    assert!(
+        storage
+            .users()
+            .set_user_role(mallory_p.id, Role::Moderator)
+            .is_err(),
+        "SetUserRole must reject banned accounts"
+    );
+}

@@ -153,17 +153,13 @@ pub fn ingest_history_batch(
         let wakeup = Arc::clone(&sess.wakeup);
         let trust_store = sess.trust_store.clone();
         let scope = sess.server_scope.clone();
-        let target_gen = sess.e2ee.persist_gen;
-        let mut done_rx = sess.e2ee.persist_done_rx.clone();
-        let rt = sess.rt_handle.clone();
+        let persist_lock = Arc::clone(&sess.e2ee.persist_lock);
         sess.rt_handle.spawn_blocking(move || {
             let db_keys: HashMap<(ChannelId, EpochId), ChannelEpochKey> = if !missing_db_ids
                 .is_empty()
                 && let Some(ref st) = trust_store
             {
-                if target_gen > 0 {
-                    let _ = rt.block_on(done_rx.wait_for(|&g| g >= target_gen));
-                }
+                let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.load_epoch_secrets_for_ids(&scope, &missing_db_ids)
                     .unwrap_or_default()
                     .into_iter()
@@ -221,9 +217,9 @@ pub fn ingest_history_batch(
                     op_ctx,
                     env,
                 ) {
-                    Ok(plain) => {
+                    Ok(mut plain) => {
                         let valid_att = validated_attachment(
-                            plain.attachment,
+                            plain.attachment.take(),
                             job.raw.channel_id,
                             job.raw.sender_id,
                         );
@@ -244,9 +240,9 @@ pub fn ingest_history_batch(
                         let mut dec_msg = build_decrypted_msg(
                             &job.raw,
                             env_rev,
-                            plain.body,
+                            std::mem::take(&mut plain.body),
                             plain.reply_to,
-                            plain.reply_preview,
+                            plain.reply_preview.take(),
                             valid_att,
                             None,
                         );
@@ -365,6 +361,13 @@ pub fn merge_decrypted_history_batch(
             item.msg.reply_to = None;
             item.msg.reply_preview = None;
             item.msg.locked_notice = Some(err);
+        } else if let Some((ep, _)) = item.new_seq_proof
+            && item.msg.locked_notice.is_none()
+            && item.msg.sender_id == sess.me.id
+        {
+            // Double-lock against nonce reuse: never reuse an epoch in which we already sent history.
+            sess.e2ee.own_sent_epochs_seen.insert((channel_id, ep));
+            sess.e2ee.keyring.drop_sender_chain(channel_id, ep);
         }
         verified_msgs.push(item.msg);
     }

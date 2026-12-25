@@ -8,19 +8,19 @@ publish.workspace = true
 cescord-proto.workspace = true
 cescord-crypto.workspace = true
 
-tokio.workspace = true
 serde.workspace = true
 postcard.workspace = true
-redb.workspace = true
 blake3.workspace = true
 zeroize.workspace = true
-cpal.workspace = true
-image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+redb.workspace = true
+cpal.workspace = true
+image.workspace = true
 windows-sys.workspace = true
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 cescord-server = { path = "../server", version = "0.2.0" }
 
 [[bench]]

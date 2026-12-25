@@ -68,7 +68,7 @@ fn main() {
             &env,
         )
         .expect("open");
-        black_box(out.body);
+        black_box(&out.body);
     });
 
     let voice_kind = VoicePayloadKind::Soundboard(SoundEffect::Quack);

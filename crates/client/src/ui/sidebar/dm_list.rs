@@ -146,13 +146,22 @@ pub fn render_dm_list(sess: &mut ActiveSession, ui: &mut egui::Ui) {
 
     let mut open_dm_uid: Option<UserId> = None;
     for u in sess.users.iter().filter(|u| u.id != sess.me.id) {
+        let has_open_dm = sess.channels.iter().any(|c| {
+            c.kind == ChannelKind::DirectMessage
+                && c.dm_participants.is_some_and(|(a, b)| {
+                    (a == sess.me.id && b == u.id) || (b == sess.me.id && a == u.id)
+                })
+        });
+        let label = if has_open_dm {
+            format!("@ {}  [Open]", u.display_name)
+        } else {
+            format!("@ {}", u.display_name)
+        };
         ui.horizontal(|ui| {
             ui.add_space(10.0);
             let resp = ui.add_sized(
                 [218.0, 28.0],
-                Button::new(format!("@ {}", u.display_name))
-                    .truncate()
-                    .fill(Color32::TRANSPARENT),
+                Button::new(label).truncate().fill(Color32::TRANSPARENT),
             );
             if resp.clicked() {
                 open_dm_uid = Some(u.id);

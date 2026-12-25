@@ -95,7 +95,7 @@ pub fn render_message_row(
                         ui.painter().text(
                             gr.center(),
                             egui::Align2::CENTER_CENTER,
-                            format_local_hhmm(msg.timestamp_unix_ms),
+                            format_local_hhmm(msg.timestamp_unix_ms).as_ref(),
                             egui::FontId::proportional(10.5),
                             TEXT_MUTED,
                         );
@@ -151,9 +151,11 @@ pub fn render_message_row(
                                     });
                             }
                             ui.label(
-                                RichText::new(format_local_timestamp(msg.timestamp_unix_ms))
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
+                                RichText::new(
+                                    format_local_timestamp(msg.timestamp_unix_ms).as_ref(),
+                                )
+                                .size(11.0)
+                                .color(TEXT_MUTED),
                             );
                             if msg.pinned {
                                 ui.label(
@@ -171,20 +173,33 @@ pub fn render_message_row(
                                 .color(STATUS_IDLE),
                         );
                     } else if *editing_message == Some((ch_id, msg.id)) {
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(editing_draft)
-                                    .desired_width((ui.available_width() - 120.0).max(160.0)),
+                        let edit_id = ui.make_persistent_id(("inline_edit", ch_id, msg.id));
+                        let had_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
+                        let enter_save = had_focus
+                            && ui.ctx().input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(editing_draft)
+                                    .id(edit_id)
+                                    .desired_rows(2)
+                                    .desired_width((ui.available_width() - 40.0).max(200.0)),
                             );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.small_button("Save").clicked() || enter {
-                                actions.save_edit = Some((msg.id, editing_draft.clone()));
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                *editing_message = None;
-                                editing_draft.clear();
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Save").clicked() || enter_save {
+                                    actions.save_edit = Some((msg.id, editing_draft.clone()));
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    *editing_message = None;
+                                    editing_draft.clear();
+                                }
+                                ui.label(
+                                    RichText::new("Enter to save • Shift+Enter for newline")
+                                        .size(10.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
                         });
                     } else if !msg.body.is_empty() {
                         let job = caches.markdown_job(msg.id, &msg.body, 14.5);
@@ -421,40 +436,78 @@ fn local_calendar(unix_ms: u64) -> Option<(i32, i32, i32, i32, i32)> {
     ))
 }
 
-fn cached_local_timestamps(unix_ms: u64) -> (String, String) {
+fn current_tz_bias_mins() -> i32 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // SAFETY: Standard Win32 call filling an initialized `TIME_ZONE_INFORMATION` struct.
+    unsafe {
+        let mut info: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        let state = GetTimeZoneInformation(&mut info);
+        match state {
+            1 => info.Bias + info.StandardBias,
+            2 => info.Bias + info.DaylightBias,
+            _ => info.Bias,
+        }
+    }
+}
+
+fn cached_local_timestamps(unix_ms: u64) -> (Arc<str>, Arc<str>) {
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    struct TzState {
+        last_check: Instant,
+        bias_mins: i32,
+        map: HashMap<u64, (Arc<str>, Arc<str>)>,
+    }
     thread_local! {
-        static TS_CACHE: RefCell<HashMap<u64, (String, String)>> = RefCell::new(HashMap::new());
+        static TS_CACHE: RefCell<TzState> = RefCell::new(TzState {
+            last_check: Instant::now() - Duration::from_secs(60),
+            bias_mins: 0,
+            map: HashMap::new(),
+        });
     }
     let minute_bucket = unix_ms / 60_000;
     TS_CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(hit) = map.get(&minute_bucket) {
-            return hit.clone();
+        let mut state = cell.borrow_mut();
+        if state.last_check.elapsed() >= Duration::from_secs(30) {
+            let bias = current_tz_bias_mins();
+            if bias != state.bias_mins {
+                state.bias_mins = bias;
+                state.map.clear();
+            }
+            state.last_check = Instant::now();
         }
-        if map.len() >= 512 {
-            map.clear();
+        if let Some(hit) = state.map.get(&minute_bucket) {
+            return (Arc::clone(&hit.0), Arc::clone(&hit.1));
         }
-        let pair = if let Some((y, mo, d, h, m)) = local_calendar(unix_ms) {
+        if state.map.len() >= 512 {
+            state.map.clear();
+        }
+        let pair: (Arc<str>, Arc<str>) = if let Some((y, mo, d, h, m)) = local_calendar(unix_ms) {
             (
-                format!("{h:02}:{m:02}"),
-                format!("{d:02}/{mo:02}/{y:04} {h:02}:{m:02}"),
+                Arc::from(format!("{h:02}:{m:02}")),
+                Arc::from(format!("{d:02}/{mo:02}/{y:04} {h:02}:{m:02}")),
             )
         } else {
             let secs = (unix_ms / 1000) % 86_400;
-            let utc = format!("{:02}:{:02} UTC", secs / 3_600, (secs % 3_600) / 60);
-            (utc.clone(), utc)
+            let utc: Arc<str> = Arc::from(format!(
+                "{:02}:{:02} UTC",
+                secs / 3_600,
+                (secs % 3_600) / 60
+            ));
+            (Arc::clone(&utc), utc)
         };
-        map.insert(minute_bucket, pair.clone());
+        state
+            .map
+            .insert(minute_bucket, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
         pair
     })
 }
 
-fn format_local_hhmm(unix_ms: u64) -> String {
+fn format_local_hhmm(unix_ms: u64) -> Arc<str> {
     cached_local_timestamps(unix_ms).0
 }
 
-fn format_local_timestamp(unix_ms: u64) -> String {
+fn format_local_timestamp(unix_ms: u64) -> Arc<str> {
     cached_local_timestamps(unix_ms).1
 }

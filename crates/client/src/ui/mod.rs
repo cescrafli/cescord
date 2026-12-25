@@ -100,11 +100,17 @@ impl CesCordApp {
             SessionMode::Connecting(_) => true,
             SessionMode::Disconnected => self.controller.next_reconnect_at.is_some(),
             SessionMode::Connected(sess) => {
-                sess.me.voice_channel.is_some()
-                    || sess.ui.show_voice_stage
+                sess.ui.show_voice_stage
                     || sess.mic_test_active
                     || !sess.typing_users.is_empty()
-                    || sess.ui.settings_tab.is_some()
+                    || matches!(
+                        sess.ui.settings_tab,
+                        Some(
+                            cescord_client_core::core::state::SettingsTab::VoiceAudio
+                                | cescord_client_core::core::state::SettingsTab::QuantumSecurity
+                        )
+                    )
+                    || sess.voice.as_ref().is_some_and(|v| v.any_activity())
             }
         };
         if needs_anim_repaint {
@@ -129,13 +135,18 @@ impl CesCordApp {
                 handle_global_shortcuts(sess, &ctx);
 
                 if sess.ui.settings_tab.is_some() {
-                    if settings_overlay::render_settings_overlay(
+                    let logout = settings_overlay::render_settings_overlay(
                         sess,
                         ui,
                         ram_mb,
                         fps,
                         hosted_info.as_ref(),
-                    ) {
+                        &mut banner,
+                    );
+                    if banner.is_none() {
+                        self.controller.banner_message = None;
+                    }
+                    if logout {
                         self.controller.logout();
                     }
                 } else {
@@ -186,7 +197,7 @@ pub(crate) fn spawn_save_file_dialog(sess: &ActiveSession, fname: String, data: 
             .await
             && let Err(e) = handle.write(&data).await
         {
-            let _ = tx.send(BgOpResult::Error(format!("Gagal menyimpan file: {e}")));
+            let _ = tx.send(BgOpResult::Error(format!("Failed to save file: {e}")));
             cescord_client_core::notify_wakeup_slot(&wakeup);
         }
     });

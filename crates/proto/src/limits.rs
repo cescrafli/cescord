@@ -12,8 +12,16 @@ pub const MAX_INVITE_CODE_LEN: usize = 64;
 pub const MAX_PREAUTH_FRAME_LEN: usize = 16 * 1024;
 /// Hard cap after authentication for client requests (covers 128-member epochs + 32 KiB upload chunks).
 pub const MAX_AUTH_FRAME_LEN: usize = 256 * 1024;
-/// Hard cap for server-to-client responses (covers paginated initial snapshot + 8 MiB attachment downloads).
-pub const MAX_SERVER_FRAME_LEN: usize = 9 * 1024 * 1024;
+/// Hard cap for server-to-client responses (covers chunked 64 KiB downloads and byte-bounded epoch/history batches).
+pub const MAX_SERVER_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+pub const MAX_SNAPSHOT_USERS: usize = 256;
+pub const MAX_SNAPSHOT_CHANNELS: usize = 512;
+pub const MAX_SNAPSHOT_GUILDS: usize = 64;
+pub const MAX_EPOCH_BATCH_LEN: usize = 64;
+pub const MAX_HISTORY_BATCH_LEN: usize = 200;
+pub const MAX_REACTIONS_PER_MSG: usize = 16;
+pub const MAX_ERROR_MSG_LEN: usize = 512;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 pub const ATTACHMENT_CHUNK_SIZE: usize = 32 * 1024;

@@ -3,11 +3,24 @@ use crate::ui::chat::message_row::{RowActions, render_message_row};
 use crate::ui::theme::{TEXT_MUTED, TEXT_PRIMARY};
 use cescord_client_core::core::save_edited_message;
 use cescord_client_core::core::state::{ActiveSession, DecryptedChatMessage};
-use cescord_proto::{ChannelInfo, ChannelKind, ControlClientFrame};
+use cescord_proto::{ChannelInfo, ChannelKind, ControlClientFrame, MessageId, Role, UserId};
 use egui::{Frame, RichText, ScrollArea, Vec2};
+use std::collections::HashMap;
 
 const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
 const VIEWPORT_MARGIN_PX: f32 = 320.0;
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
 
 pub fn render_message_feed(
     sess: &mut ActiveSession,
@@ -87,14 +100,22 @@ pub fn render_message_feed(
                 return;
             };
 
+            let role_map: HashMap<UserId, Role> =
+                sess.users.iter().map(|u| (u.id, u.role)).collect();
+            let msg_index: HashMap<MessageId, usize> = raw_list
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.id, i))
+                .collect();
+
             let width_bucket = UiCaches::width_bucket(ui.available_width());
             let mut prev_sender: Option<u64> = None;
             let mut prev_ts: u64 = 0;
 
             for msg in raw_list {
                 if !query.is_empty()
-                    && !msg.body.to_ascii_lowercase().contains(&query)
-                    && !msg.sender_name.to_ascii_lowercase().contains(&query)
+                    && !contains_ascii_ci(&msg.body, &query)
+                    && !contains_ascii_ci(&msg.sender_name, &query)
                 {
                     continue;
                 }
@@ -133,16 +154,15 @@ pub fn render_message_feed(
                     continue;
                 }
 
-                let reply_preview = msg
-                    .reply_preview
-                    .clone()
-                    .or_else(|| msg.reply_to.map(|rid| find_reply_preview(raw_list, rid)));
+                let fallback_reply = if msg.reply_preview.is_none() {
+                    msg.reply_to
+                        .map(|rid| format_reply_preview(raw_list, &msg_index, rid))
+                } else {
+                    None
+                };
+                let reply_preview = msg.reply_preview.as_deref().or(fallback_reply.as_deref());
 
-                let sender_role = sess
-                    .users
-                    .iter()
-                    .find(|u| u.id == msg.sender_id)
-                    .map(|u| u.role);
+                let sender_role = role_map.get(&msg.sender_id).copied();
                 let row_height = ui
                     .vertical(|ui| {
                         render_message_row(
@@ -155,7 +175,7 @@ pub fn render_message_feed(
                             ui,
                             ch_id,
                             msg,
-                            reply_preview.as_deref(),
+                            reply_preview,
                             is_grouped,
                             &mut actions,
                         );
@@ -196,9 +216,13 @@ pub fn render_message_feed(
     }
 }
 
-fn find_reply_preview(list: &[DecryptedChatMessage], rid: u64) -> String {
-    list.iter()
-        .find(|m| m.id == rid)
+fn format_reply_preview(
+    list: &[DecryptedChatMessage],
+    idx: &HashMap<MessageId, usize>,
+    rid: u64,
+) -> String {
+    idx.get(&rid)
+        .and_then(|&i| list.get(i))
         .map(|m| {
             format!(
                 "{}: {}",

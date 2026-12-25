@@ -4,7 +4,7 @@ use crate::rate_limit::TokenBucket;
 use crate::rooms::SharedState;
 use crate::text_plane::{PendingUpload, handle_moderation_frame, handle_text_plane_frame};
 use cescord_proto::codec::decode_client_frame;
-use cescord_proto::{ChannelKind, ControlClientFrame, ControlServerFrame};
+use cescord_proto::{ControlClientFrame, ControlServerFrame};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -66,7 +66,9 @@ pub(super) async fn run_authenticated_session(
             continue;
         };
 
-        if let Some(c) = state.clients.read().await.get(&conn_id) {
+        if let Some(c) = state.clients.read().await.get(&user_profile.id)
+            && c.conn_id == conn_id
+        {
             user_profile.role = c.profile.role;
         }
 
@@ -89,7 +91,9 @@ pub(super) async fn run_authenticated_session(
         // Never drop `RekeyNotice` under `bucket`: sender already ratcheted `tcp_tx`.
         if let ControlClientFrame::RekeyNotice = control_frame {
             tcp_rx.ratchet();
-            let _ = out_tx.send(ControlServerFrame::RekeyAck).await;
+            if out_tx.send(ControlServerFrame::RekeyAck).await.is_err() {
+                break;
+            }
             if !rekey_bucket.allow(8.0, 0.5) {
                 state.audit.record(
                     SecurityEventKind::ActionRateLimited,
@@ -143,7 +147,12 @@ pub(super) async fn run_authenticated_session(
                             .broadcast(ControlServerFrame::PeerBundleUpdated(bundle))
                             .await;
                     }
-                    Ok(Err(e)) | Err(e) => {
+                    Ok(Err(e)) => {
+                        let _ = out_tx
+                            .send(ControlServerFrame::ActionError(e.to_string()))
+                            .await;
+                    }
+                    Err(e) => {
                         let _ = out_tx.send(ControlServerFrame::ActionError(e)).await;
                     }
                 }
@@ -160,7 +169,9 @@ pub(super) async fn run_authenticated_session(
 
                 if let Some(updated) = updated {
                     user_profile.status_line = updated.status_line;
-                    if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
+                    if let Some(c) = state.clients.write().await.get_mut(&user_profile.id)
+                        && c.conn_id == conn_id
+                    {
                         c.profile.status_line = user_profile.status_line.clone();
                     }
                     state.broadcast_presence_delta(user_profile.id).await;
@@ -178,50 +189,19 @@ pub(super) async fn run_authenticated_session(
 
                 if let Some(updated) = updated {
                     user_profile.presence = updated.presence;
-                    if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
+                    if let Some(c) = state.clients.write().await.get_mut(&user_profile.id)
+                        && c.conn_id == conn_id
+                    {
                         c.profile.presence = updated.presence;
                     }
                     state.broadcast_presence_delta(user_profile.id).await;
                 }
             }
             ControlClientFrame::JoinVoice { channel_id } => {
-                // Serialize against `evict_users_from_deleted_voice_channel` via `udp_rooms` write lock.
+                // Pure in-memory check against `voice_channels` (zero `redb` I/O under `udp_rooms` lock).
                 let prev_ch = udp_peer.voice_channel();
-                let mut joined = false;
-                {
-                    let mut rooms = state.udp_rooms.write().await;
-                    let st = Arc::clone(&state);
-                    let valid = tokio::task::spawn_blocking(move || {
-                        matches!(
-                            st.storage.topology().get_channel(channel_id),
-                            Ok(Some(ch)) if ch.kind == ChannelKind::Voice
-                        )
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if valid {
-                        if let Some(old_cid) = prev_ch
-                            && old_cid != channel_id
-                            && let Some(list) = rooms.get_mut(&old_cid)
-                        {
-                            list.retain(|&id| id != udp_session_id);
-                            if list.is_empty() {
-                                rooms.remove(&old_cid);
-                            }
-                        }
-                        udp_peer.set_voice_channel(Some(channel_id));
-                        let list = rooms.entry(channel_id).or_default();
-                        if !list.contains(&udp_session_id) {
-                            list.push(udp_session_id);
-                        }
-                        user_profile.voice_channel = Some(channel_id);
-                        if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
-                            c.profile.voice_channel = Some(channel_id);
-                        }
-                        joined = true;
-                    }
-                }
-                if !joined {
+                let valid = state.voice_channels.read().await.contains(&channel_id);
+                if !valid {
                     let _ = out_tx
                         .send(ControlServerFrame::ActionError(
                             "Invalid or deleted voice channel.".into(),
@@ -229,11 +209,45 @@ pub(super) async fn run_authenticated_session(
                         .await;
                     continue;
                 }
+                {
+                    let mut rooms = state.udp_rooms.write().await;
+                    if !state.voice_channels.read().await.contains(&channel_id) {
+                        drop(rooms);
+                        let _ = out_tx
+                            .send(ControlServerFrame::ActionError(
+                                "Invalid or deleted voice channel.".into(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                    if let Some(old_cid) = prev_ch
+                        && old_cid != channel_id
+                        && let Some(list) = rooms.get_mut(&old_cid)
+                    {
+                        list.retain(|&id| id != udp_session_id);
+                        if list.is_empty() {
+                            rooms.remove(&old_cid);
+                        }
+                    }
+                    udp_peer.set_voice_channel(Some(channel_id));
+                    let list = rooms.entry(channel_id).or_default();
+                    if !list.contains(&udp_session_id) {
+                        list.push(udp_session_id);
+                    }
+                    user_profile.voice_channel = Some(channel_id);
+                    if let Some(c) = state.clients.write().await.get_mut(&user_profile.id)
+                        && c.conn_id == conn_id
+                    {
+                        c.profile.voice_channel = Some(channel_id);
+                    }
+                }
                 state.broadcast_presence_delta(user_profile.id).await;
             }
             ControlClientFrame::LeaveVoice => {
                 user_profile.voice_channel = None;
-                if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
+                if let Some(c) = state.clients.write().await.get_mut(&user_profile.id)
+                    && c.conn_id == conn_id
+                {
                     c.profile.voice_channel = None;
                 }
                 state
@@ -244,7 +258,9 @@ pub(super) async fn run_authenticated_session(
             ControlClientFrame::SetVoiceFlags { muted, deafened } => {
                 user_profile.muted = muted;
                 user_profile.deafened = deafened;
-                if let Some(c) = state.clients.write().await.get_mut(&conn_id) {
+                if let Some(c) = state.clients.write().await.get_mut(&user_profile.id)
+                    && c.conn_id == conn_id
+                {
                     c.profile.muted = muted;
                     c.profile.deafened = deafened;
                 }
@@ -265,7 +281,15 @@ pub(super) async fn run_authenticated_session(
     }
 
     download_tasks.abort_all();
-    state.clients.write().await.remove(&conn_id);
+    {
+        let mut clients = state.clients.write().await;
+        if clients
+            .get(&user_profile.id)
+            .is_some_and(|c| c.conn_id == conn_id)
+        {
+            clients.remove(&user_profile.id);
+        }
+    }
     state.remove_udp_peer(udp_session_id).await;
     state.broadcast_presence_delta(user_profile.id).await;
     drop(out_tx);

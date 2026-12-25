@@ -1,59 +1,48 @@
 //! Windows DPAPI protection for local auto-login vault keys and session tokens so secrets never sit plaintext in `redb`.
 
 #[cfg(not(windows))]
-compile_error!("CesCord saat ini dikhususkan untuk platform Windows.");
+compile_error!("CesCord client keystore targets Windows exclusively.");
 
-use std::path::Path;
+use zeroize::Zeroizing;
 
 pub fn protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     if plaintext.is_empty() {
-        return Err("Secret kosong tidak dapat disegel.".into());
+        return Err("Cannot seal an empty secret.".into());
     }
-    platform::protect(None, plaintext)
+    platform::protect(plaintext)
 }
 
-pub fn unprotect_secret(sealed: &[u8]) -> Result<Vec<u8>, String> {
+pub fn unprotect_secret(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if sealed.is_empty() {
-        return Err("Blob keystore kosong.".into());
+        return Err("Keystore blob is empty.".into());
     }
-    platform::unprotect(None, sealed)
-}
-
-pub fn protect_secret_in(store_dir: &Path, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    if plaintext.is_empty() {
-        return Err("Secret kosong tidak dapat disegel.".into());
-    }
-    platform::protect(Some(store_dir), plaintext)
-}
-
-pub fn unprotect_secret_in(store_dir: &Path, sealed: &[u8]) -> Result<Vec<u8>, String> {
-    if sealed.is_empty() {
-        return Err("Blob keystore kosong.".into());
-    }
-    platform::unprotect(Some(store_dir), sealed)
+    platform::unprotect(sealed)
 }
 
 #[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
-    use std::path::Path;
     use std::ptr;
-    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, Zeroizing};
 
     const DPAPI_ENTROPY: &[u8] = b"CesCord-Client-DPAPI-v5";
 
-    pub fn protect(_store_dir: Option<&Path>, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let mut entropy_copy = DPAPI_ENTROPY.to_vec();
+    pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let plain_len = u32::try_from(plaintext.len())
+            .map_err(|_| "Secret exceeds Windows DPAPI size limit.".to_string())?;
+        let mut entropy_copy = Zeroizing::new(DPAPI_ENTROPY.to_vec());
+        let entropy_len = u32::try_from(entropy_copy.len())
+            .map_err(|_| "DPAPI entropy exceeds size limit.".to_string())?;
         let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: plaintext.len() as u32,
+            cbData: plain_len,
             pbData: plaintext.as_ptr() as *mut u8,
         };
         let entropy_blob = CRYPT_INTEGER_BLOB {
-            cbData: entropy_copy.len() as u32,
+            cbData: entropy_len,
             pbData: entropy_copy.as_mut_ptr(),
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -72,10 +61,10 @@ mod platform {
                 &mut out_blob,
             )
         };
-        entropy_copy.zeroize();
 
         if ok == 0 || out_blob.pbData.is_null() {
-            return Err("Enkripsi kunci sesi Windows DPAPI gagal.".into());
+            let code = unsafe { GetLastError() };
+            return Err(format!("Windows DPAPI encryption failed (error {code})."));
         }
         let sealed = unsafe {
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
@@ -86,14 +75,18 @@ mod platform {
         Ok(sealed)
     }
 
-    pub fn unprotect(_store_dir: Option<&Path>, sealed: &[u8]) -> Result<Vec<u8>, String> {
-        let mut entropy_copy = DPAPI_ENTROPY.to_vec();
+    pub fn unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let sealed_len = u32::try_from(sealed.len())
+            .map_err(|_| "Sealed blob exceeds Windows DPAPI size limit.".to_string())?;
+        let mut entropy_copy = Zeroizing::new(DPAPI_ENTROPY.to_vec());
+        let entropy_len = u32::try_from(entropy_copy.len())
+            .map_err(|_| "DPAPI entropy exceeds size limit.".to_string())?;
         let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: sealed.len() as u32,
+            cbData: sealed_len,
             pbData: sealed.as_ptr() as *mut u8,
         };
         let entropy_blob = CRYPT_INTEGER_BLOB {
-            cbData: entropy_copy.len() as u32,
+            cbData: entropy_len,
             pbData: entropy_copy.as_mut_ptr(),
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -112,14 +105,16 @@ mod platform {
                 &mut out_blob,
             )
         };
-        entropy_copy.zeroize();
 
         if ok == 0 || out_blob.pbData.is_null() {
-            return Err("Dekripsi kunci sesi Windows DPAPI ditolak atau korup.".into());
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "Windows DPAPI decryption rejected or corrupted (error {code})."
+            ));
         }
         let plain = unsafe {
             let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
-            let vec = slice.to_vec();
+            let vec = Zeroizing::new(slice.to_vec());
             slice.zeroize();
             let _ = LocalFree(out_blob.pbData as *mut c_void);
             vec
@@ -134,21 +129,16 @@ mod tests {
 
     #[test]
     fn keystore_protect_roundtrip_and_tamper_rejection() {
-        let tmp = std::env::temp_dir().join(format!("cescord_ks_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
         let raw = [0x5Au8; 32];
-        let mut sealed = protect_secret_in(&tmp, &raw).expect("protect secret");
+        let mut sealed = protect_secret(&raw).expect("protect secret");
         assert_ne!(sealed.as_slice(), raw.as_slice());
-        assert_eq!(unprotect_secret_in(&tmp, &sealed).unwrap(), raw);
+        assert_eq!(
+            unprotect_secret(&sealed).unwrap().as_slice(),
+            raw.as_slice()
+        );
 
         let last = sealed.len() - 1;
         sealed[last] ^= 0x01;
-        assert!(unprotect_secret_in(&tmp, &sealed).is_err());
-
-        let s2 = protect_secret(&raw).unwrap();
-        assert_eq!(unprotect_secret(&s2).unwrap(), raw);
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(unprotect_secret(&sealed).is_err());
     }
 }

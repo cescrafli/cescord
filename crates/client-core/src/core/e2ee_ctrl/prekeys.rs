@@ -1,4 +1,5 @@
 use crate::core::state::{ActiveSession, BgOpResult};
+use cescord_crypto::identity::verify_signed_prekey;
 use cescord_proto::{ControlClientFrame, UserPublicBundle};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,30 +7,107 @@ use std::time::{Duration, Instant};
 const PREKEY_PUBLISH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Checks whether the server's snapshot advertises our current local `active_prekey` ID.
-/// If missing or lagging, publishes immediately and retries every 5s until `PeerBundleUpdated` confirms it.
+/// If a restored `.cescord-id` backup lags behind the server's verified dual-signed prekey,
+/// performs a single authenticated fast-forward to `server_spk.prekey_id + 1`.
 pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[UserPublicBundle]) {
     let Some(local_spk) = sess.e2ee.active_prekey.clone() else {
         sess.e2ee.prekey_publish_confirmed = true;
         return;
     };
-    let server_matches = server_bundles
+    let server_spk_opt = server_bundles
         .iter()
         .find(|b| b.user_id == sess.me.id)
-        .and_then(|b| b.signed_prekey.as_ref())
-        .is_some_and(|s| s.prekey_id == local_spk.prekey_id);
-    if server_matches {
-        sess.e2ee.prekey_publish_confirmed = true;
-        sess.e2ee.last_prekey_publish_attempt = None;
-    } else {
-        sess.e2ee.prekey_publish_confirmed = false;
-        sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
-        sess.conn
-            .send(ControlClientFrame::PublishSignedPrekey(local_spk));
+        .and_then(|b| b.signed_prekey.as_ref());
+
+    if let Some(server_spk) = server_spk_opt {
+        if server_spk.prekey_id == local_spk.prekey_id {
+            sess.e2ee.prekey_publish_confirmed = true;
+            sess.e2ee.last_prekey_publish_attempt = None;
+            return;
+        }
+        if server_spk.prekey_id > local_spk.prekey_id {
+            if verify_signed_prekey(&sess.user_identity.public_keys(), server_spk).is_err() {
+                sess.e2ee.prekey_recovery_halted = true;
+                sess.e2ee.prekey_publish_confirmed = true;
+                sess.moderation.record_alert(
+                    "SECURITY WARNING: Server advertised a higher signed prekey ID with an invalid self-signature. Automatic recovery halted.".into(),
+                );
+                return;
+            }
+            let Some(target_next_id) = server_spk.prekey_id.checked_add(1) else {
+                sess.e2ee.prekey_recovery_halted = true;
+                sess.e2ee.prekey_publish_confirmed = true;
+                sess.moderation.record_alert(
+                    "SECURITY WARNING: Server signed prekey ID overflowed u64. Automatic recovery halted.".into(),
+                );
+                return;
+            };
+            if sess.e2ee.prekey_fast_forwarded_once {
+                sess.e2ee.prekey_recovery_halted = true;
+                sess.e2ee.prekey_publish_confirmed = true;
+                let _ = sess.bg_tx.send(BgOpResult::Error(
+                    "Signed prekey fast-forward was rejected by the server. Automatic retries halted."
+                        .into(),
+                ));
+                sess.notify_wakeup();
+                return;
+            }
+            sess.e2ee.prekey_fast_forwarded_once = true;
+            sess.e2ee.prekey_publish_confirmed = false;
+            sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
+
+            let Some(ref st) = sess.trust_store else {
+                sess.e2ee.prekey_recovery_halted = true;
+                return;
+            };
+            let store = Arc::clone(st);
+            let addr = sess.server_addr.clone();
+            let fp = sess.conn.server_fingerprint;
+            let uname = sess.me.username.clone();
+            let id = sess.user_identity.clone();
+            let tx = sess.bg_tx.clone();
+            let wakeup = Arc::clone(&sess.wakeup);
+            let now_ms = crate::unix_now_ms();
+            let old_id = local_spk.prekey_id;
+            sess.rt_handle.spawn_blocking(move || {
+                match store.ensure_or_rotate_prekeys_with_min_id(
+                    &addr,
+                    Some(&fp),
+                    &uname,
+                    &id,
+                    now_ms,
+                    true,
+                    Some(target_next_id),
+                ) {
+                    Ok(state) => {
+                        let new_id = state.active_bundle.prekey_id;
+                        let _ = tx.send(BgOpResult::PrekeyRotated {
+                            secrets: state.secrets,
+                            active_bundle: state.active_bundle,
+                            grace_count: state.grace_count,
+                            notice: Some(format!(
+                                "Older identity backup restored (prekey #{old_id} -> #{new_id}). Export a fresh .cescord-id backup in Settings."
+                            )),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgOpResult::Error(e));
+                    }
+                }
+                crate::notify_wakeup_slot(&wakeup);
+            });
+            return;
+        }
     }
+
+    sess.e2ee.prekey_publish_confirmed = false;
+    sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
+    sess.conn
+        .send(ControlClientFrame::PublishSignedPrekey(local_spk));
 }
 
 pub(super) fn maybe_retry_prekey_publish(sess: &mut ActiveSession) {
-    if sess.e2ee.prekey_publish_confirmed {
+    if sess.e2ee.prekey_publish_confirmed || sess.e2ee.prekey_recovery_halted {
         return;
     }
     let Some(local_spk) = sess.e2ee.active_prekey.clone() else {
@@ -70,6 +148,7 @@ pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
                     secrets: state.secrets,
                     active_bundle: state.active_bundle,
                     grace_count: state.grace_count,
+                    notice: None,
                 });
             }
             Err(e) => {
@@ -119,16 +198,12 @@ pub fn purge_local_epoch_cache_now(sess: &mut ActiveSession) {
     let scope = sess.server_scope.clone();
     let tx = sess.bg_tx.clone();
     let wakeup = Arc::clone(&sess.wakeup);
-    let prev_gen = sess.e2ee.persist_gen;
-    let next_gen = prev_gen.saturating_add(1);
+    let next_gen = sess.e2ee.persist_gen.saturating_add(1);
     sess.e2ee.persist_gen = next_gen;
-    let mut prev_rx = sess.e2ee.persist_done_rx.clone();
     let done_tx = sess.e2ee.persist_done_tx.clone();
-    let rt = sess.rt_handle.clone();
+    let persist_lock = Arc::clone(&sess.e2ee.persist_lock);
     sess.rt_handle.spawn_blocking(move || {
-        if prev_gen > 0 {
-            let _ = rt.block_on(prev_rx.wait_for(|&g| g >= prev_gen));
-        }
+        let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         match store.purge_epoch_secrets(&scope) {
             Ok(removed) => {
                 let _ = tx.send(BgOpResult::EpochCachePurged { removed });

@@ -35,7 +35,7 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                 let t = ui.ctx().input(|i| i.time) as f32;
                 let dots = ".".repeat(((t * 3.0) as usize % 3) + 1);
                 ui.label(
-                    RichText::new(format!("{} sedang mengetik{dots}", names.join(", ")))
+                    RichText::new(format!("{} is typing{dots}", names.join(", ")))
                         .size(11.5)
                         .strong()
                         .color(TEXT_MUTED),
@@ -123,16 +123,19 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             })
                             .unwrap_or_else(|| "Message...".into());
 
+                        let char_count = sess.ui.draft.chars().count();
+                        let over_limit = char_count > MAX_PLAINTEXT_BODY_LEN;
+                        let has_att = sess.pending_attachment_for_active().is_some();
+                        let can_send = !over_limit && (!sess.ui.draft.trim().is_empty() || has_att);
+
                         let composer_id =
                             ui.make_persistent_id(("composer_edit", sess.selected_channel));
                         let had_focus = ui.ctx().memory(|m| m.has_focus(composer_id));
                         let send_via_enter = had_focus
+                            && can_send
                             && ui
                                 .ctx()
                                 .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-
-                        let char_count = sess.ui.draft.chars().count();
-                        let over_limit = char_count > MAX_PLAINTEXT_BODY_LEN;
 
                         let edit_resp = ui.add(
                             egui::TextEdit::multiline(&mut sess.ui.draft)
@@ -177,10 +180,7 @@ pub fn render_composer(sess: &mut ActiveSession, ui: &mut egui::Ui, ch_info: Opt
                             );
                         }
 
-                        let has_att = sess.pending_attachment_for_active().is_some();
-                        let can_send = !over_limit && (!sess.ui.draft.trim().is_empty() || has_att);
-
-                        if send_via_enter && can_send {
+                        if send_via_enter {
                             send_active_message(sess);
                             edit_resp.request_focus();
                         }
@@ -244,7 +244,7 @@ pub fn handle_drag_drop_files(sess: &mut ActiveSession, ui: &egui::Ui) {
         upload_file_for_session(sess, first.path());
         if dropped.len() > 1 {
             let _ = sess.bg_tx.send(BgOpResult::Error(
-                "Satu lampiran diunggah per pesan; sisanya diabaikan.".into(),
+                "One attachment is uploaded per message; extra files were ignored.".into(),
             ));
             sess.notify_wakeup();
         }

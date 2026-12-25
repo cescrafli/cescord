@@ -391,9 +391,9 @@ impl StreamingResampler {
         }
         let clamped_skew = skew.clamp(0.999, 1.001);
         let near_unity_skew = (clamped_skew - 1.0).abs() < 1e-6;
-        if src_rate == dst_rate && near_unity_skew {
+        // Drain any buffered lookahead before taking fast paths so skew recovery never drops samples.
+        if self.lookahead_len == 0 && src_rate == dst_rate && near_unity_skew {
             out.extend_from_slice(input);
-            self.lookahead_len = 0;
             if input.len() >= 3 {
                 self.hermite_prev.copy_from_slice(&input[input.len() - 3..]);
             }
@@ -403,7 +403,7 @@ impl StreamingResampler {
         self.ensure_taps(src_rate, dst_rate);
 
         // Zero-alloc symmetric 31-tap Blackman-Harris half-band FIR fast path for 48 kHz -> 24 kHz.
-        if src_rate == 48_000 && dst_rate == 24_000 && near_unity_skew {
+        if self.lookahead_len == 0 && src_rate == 48_000 && dst_rate == 24_000 && near_unity_skew {
             let est = input.len() / 2 + 2;
             out.reserve(est);
             let mut phase = (self.pos.round() as usize) & 1;

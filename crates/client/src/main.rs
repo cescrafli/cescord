@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("Gagal membuat tokio runtime"),
+            .expect("Failed to create tokio runtime"),
     );
 
     let args: Vec<String> = std::env::args().collect();
@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Gagal menjalankan window CesCord: {e}");
+            eprintln!("Failed to launch CesCord window: {e}");
             ExitCode::FAILURE
         }
     }

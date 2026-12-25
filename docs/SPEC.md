@@ -8,7 +8,7 @@ All length prefixed control frames serialize via `postcard` using bounded zero t
 PROTOCOL_VERSION               = 9
 MAX_PREAUTH_FRAME_LEN          = 16 KiB
 MAX_AUTH_FRAME_LEN             = 256 KiB
-MAX_SERVER_FRAME_LEN           = 9 MiB
+MAX_SERVER_FRAME_LEN           = 4 MiB
 MAX_ATTACHMENT_BYTES           = 8 MiB
 ATTACHMENT_CHUNK_SIZE          = 32 KiB
 ATTACHMENT_DOWNLOAD_CHUNK_SIZE = 64 KiB
@@ -17,8 +17,8 @@ MAX_CIPHERTEXT_MSG_LEN         = 9 KiB
 CHAT_PADDING_BLOCK_BYTES       = 128 B
 MAX_PLAINTEXT_BODY_LEN         = 2000 chars
 MAX_REPLY_PREVIEW_LEN          = 120 chars
-MAX_USERNAME_LEN               = 24 B
-MAX_DISPLAY_NAME_LEN           = 32 B
+MAX_USERNAME_LEN               = 24 chars
+MAX_DISPLAY_NAME_LEN           = 32 chars
 MAX_PASSWORD_LEN               = 128 B
 MAX_INVITE_CODE_LEN            = 64 B
 MAX_MEMBERS_PER_EPOCH          = 128
@@ -31,9 +31,9 @@ MAX_AUDIO_SAMPLE_RATE          = 96000 Hz
 MAX_ADPCM_FRAME_BYTES          = 512 B
 ```
 
-Validators check untrimmed string lengths prior to trimming, verify exact `64` byte Ed25519 and bounded `ML-DSA-65` signature sizes, disallow zero `message_id` or `edit_revision` on edits, verify `SignedPrekeyBundle` bounds (`prekey_id >= 1`), require `validate_v9_epoch_proposal` (`recipient_prekey_id >= 1` on all live proposals), reject `MAX_MEMBERS_PER_EPOCH` roster overflows, and sanitize `VoicePayloadKind` parameters including `AdpcmFrame` and `EndOfSpeech`.
+Validators enforce collection limits (`MAX_SNAPSHOT_USERS = 256`, `MAX_SNAPSHOT_CHANNELS = 512`, `MAX_SNAPSHOT_GUILDS = 64`, `MAX_EPOCH_BATCH_LEN = 64`, `MAX_HISTORY_BATCH_LEN = 200`, `MAX_REACTIONS_PER_MSG = 16`, `MAX_ERROR_MSG_LEN = 512`), check untrimmed UTF-8 scalar counts (`MAX_USERNAME_LEN = 24` chars, `MAX_DISPLAY_NAME_LEN = 32` chars), verify exact `64` byte Ed25519 and bounded `ML-DSA-65` signature sizes, disallow zero `message_id` or `edit_revision` on edits, verify `SignedPrekeyBundle` bounds (`prekey_id >= 1`, `created_at_ms > 0`), enforce strict `validate_v9_epoch_proposal` (`recipient_prekey_id >= 1`) across all server epoch frames, reject `MAX_MEMBERS_PER_EPOCH` roster overflows, and sanitize `VoicePayloadKind` parameters including `AdpcmFrame` and `EndOfSpeech`.
 
-Domain enums use English identifiers with unchanged `postcard` discriminants: `Role::{Owner, Moderator, Member}`, `ChannelKind::{Text, Voice, DirectMessage}`, `ReactionKind::{Quack, Laugh, Sleep, Fire}`, and `SoundEffect::{Quack, SadHorn, Boing, QuantumZap}`. Error types implement `thiserror::Error` as `ProtoError`, `CryptoError`, and `StorageError`.
+Domain enums use English identifiers with unchanged `postcard` discriminants: `Role::{Owner, Moderator, Member}`, `ChannelKind::{Text, Voice, DirectMessage}`, `ReactionKind::{Quack, Laugh, Sleep, Fire}`, and `SoundEffect::{Quack, SadHorn, Boing, QuantumZap}`. Error types implement `thiserror::Error` as `ProtoError`, `CryptoError`, and active `StorageError` wired across every server repository.
 
 ## Transport handshake and rekeying
 
@@ -54,9 +54,9 @@ Portable account migration uses Argon2id encrypted `.cescord-id` backups (`CCIDB
 
 `create_epoch_proposal` verifies every recipient's active `SignedPrekeyBundle`, encapsulates a fresh `256` bit `ChannelEpochKey` using hybrid `X25519 + ML-KEM-768` bound to `wrap_aad_v9` (`CCORDGK9`, `channel_id`, `new_epoch`, `proposer_id`, `recipient_id`, `recipient_fp`, `recipient_prekey_id`) under `"CesCord-v9-GroupKeyWrap-X25519-MLKEM768"`, commits to `prev_epoch_hash` and `roster_hash`, and attaches dual proposer signatures over `"CesCord-v9-GroupEpochProposal-Sig"`. Incoming proposals validate strictly with `verify_epoch_proposal_signature` returning `VerifiedEpochProposal` before unwrapping strictly against `prekey_secrets` via `unwrap_verified_epoch_proposal`.
 
-`ChannelKeyring::install_epoch` consumes `ChannelEpochKey`, derives per member `ReceiverChainState` ratchets for the roster and an isolated `VoiceEpochKey` (`"CesCord-v9-GroupVoiceEpochRoot"`), seeds `SenderChainState` ONLY when `my_live_uid` is `Some(uid)` (own proposals and live confirmations), and immediately zeroizes the raw `ChannelEpochKey`. Cold hydrated epochs (`ChannelEpochs`, `OlderMessages`) pass `None`, causing `ensure_channel_epoch` to rotate before the first outgoing message after restart.
+`ChannelKeyring::install_epoch` returns `Option<VoiceEpochKey>`, skips already pruned epochs below `active - 1`, keeps `tx_text_chains` pruned strictly to `ep == active`, seeds `SenderChainState` only when `is_own_proposal` or when a live confirmation arrives for a fresh post boot unpinned epoch without prior sent history, and immediately zeroizes the raw `ChannelEpochKey`. Passive channel switching never triggers rotation; the first outgoing message or edit lazily rotates to `ep + 1`.
 
-`apply_signed_epoch_with_mode` enforces bidirectional hash chains stored in `EPOCH_CHAIN_V6_TABLE` under `fp:<hex>` and bridges deep gaps top down cleanly using checked epoch math (`checked_sub`). Default Archive Mode persists wrapped epoch secrets to `EPOCH_SECRETS_DPAPI_TABLE` and passes transient freshly unwrapped keys straight into `spawn_blocking` history workers (or lazily unseals only referenced `(cid, ep)` keys via `load_epoch_secrets_for_ids` after FIFO `persist_done_rx` ordering). Strict Ephemeral FS Mode skips all disk writes, purges stored epoch secrets on enable, and locks unavailable historical rows.
+`apply_signed_epoch_with_mode` checks channel existence and proposer signature before buffering into `pending_epochs`, enforces bidirectional hash chains stored in `EPOCH_CHAIN_V6_TABLE` under `fp:<hex>`, and bridges deep gaps top down cleanly using checked epoch math. All local `redb` persistence and purge workers serialize via a panic safe `persist_lock: Arc<Mutex<()>>`. Default Archive Mode persists wrapped epoch secrets to `EPOCH_SECRETS_DPAPI_TABLE` and passes transient freshly unwrapped keys straight into `spawn_blocking` history workers. Strict Ephemeral FS Mode skips all disk writes, purges stored epoch secrets on enable, and locks unavailable historical rows.
 
 ## Ratcheted chat, edits, attachments, and voice transport
 

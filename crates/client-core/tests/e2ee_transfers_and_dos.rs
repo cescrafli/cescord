@@ -327,6 +327,10 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         alice_b.password_confirm_input = "pw-br-123".into();
         let ab_req = alice_b.build_auth_request().unwrap();
         alice_b.begin_connect(ab_req, false);
+        pump_until(&mut alice_b, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        if let SessionMode::Connected(ref mut s) = alice_b.session {
+            ensure_channel_epoch(s, old_ch, false);
+        }
         pump_until(&mut alice_b, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(old_ch) >= 1)
         })
@@ -356,9 +360,9 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
             let (st_seed, _) =
                 cescord_server::storage::ServerStorage::open(&dir_bridge, "Bridge300".into(), 60_000)
                     .unwrap();
+            let alice_prof = st_seed.users().get_user_profile(1).unwrap().unwrap();
             let mut prev_h = ep1_prop;
             let pk_list = vec![(1, alice_id_obj.public_keys(), alice_spk)];
-            let mut ep5_key = None;
             for ep in 2..=300u64 {
                 let (ek, prop) =
                     create_epoch_proposal(&alice_id_obj, 1, old_ch, ep - 1, prev_h, ep, &pk_list)
@@ -370,30 +374,27 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
                     cescord_server::storage::repo::epochs::EpochCasOutcome::Confirmed(_)
                 ));
                 if ep == 5 {
-                    ep5_key = Some(ek);
+                    let old_env = seal_chat_payload(
+                        &ek,
+                        &alice_id_obj,
+                        1,
+                        1,
+                        500,
+                        ChatOpContext::New,
+                        &PlainChatContent {
+                            body: "Sejarah Epoch 5 dari celah 300 epoch!".into(),
+                            reply_to: None,
+                            reply_preview: None,
+                            attachment: None,
+                        },
+                    )
+                    .unwrap();
+                    st_seed
+                        .messages()
+                        .add_encrypted_message(old_ch, &alice_prof, old_env, Vec::new())
+                        .unwrap();
                 }
             }
-            let ek5 = ep5_key.unwrap();
-            let old_env = seal_chat_payload(
-                &ek5,
-                &alice_id_obj,
-                1,
-                1,
-                500,
-                ChatOpContext::New,
-                &PlainChatContent {
-                    body: "Sejarah Epoch 5 dari celah 300 epoch!".into(),
-                    reply_to: None,
-                    reply_preview: None,
-                    attachment: None,
-                },
-            )
-            .unwrap();
-            let alice_prof = st_seed.users().get_user_profile(1).unwrap().unwrap();
-            st_seed
-                .messages()
-                .add_encrypted_message(old_ch, &alice_prof, old_env, Vec::new())
-                .unwrap();
         }
 
         let mut br_srv2 = start_server(ServerConfig::local_default(

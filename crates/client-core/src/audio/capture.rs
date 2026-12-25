@@ -80,11 +80,11 @@ pub fn open_capture_pipeline(
     out_rate: u32,
     outgoing_tx: mpsc::Sender<VoicePayloadKind>,
 ) -> Result<(Stream, JoinHandle<()>), String> {
-    let device = pick_input_device(host, input_name)
-        .ok_or_else(|| "Tidak ada mikrofon terdeteksi".to_string())?;
+    let device =
+        pick_input_device(host, input_name).ok_or_else(|| "No microphone detected".to_string())?;
     let supported = device
         .default_input_config()
-        .map_err(|e| format!("Config mic gagal: {e}"))?;
+        .map_err(|e| format!("Microphone config failed: {e}"))?;
     let in_rate = supported.sample_rate();
     let channels = (supported.channels() as usize).max(1);
     let fmt = supported.sample_format();
@@ -153,17 +153,19 @@ pub fn open_capture_pipeline(
             )
         }
         other => {
-            return Err(format!("Format sampel mic {other:?} belum didukung"));
+            return Err(format!("Unsupported microphone sample format: {other:?}"));
         }
     }
-    .map_err(|e| format!("Stream mic gagal: {e}"))?;
+    .map_err(|e| format!("Microphone stream failed: {e}"))?;
 
-    stream.play().map_err(|e| format!("Start mic gagal: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("Microphone start failed: {e}"))?;
 
     let worker = std::thread::Builder::new()
         .name("cescord-audio-cap".into())
         .spawn(move || capture_worker(shared, in_rate, out_rate, outgoing_tx))
-        .map_err(|e| format!("Worker mic gagal: {e}"))?;
+        .map_err(|e| format!("Microphone worker failed: {e}"))?;
 
     Ok((stream, worker))
 }
@@ -198,6 +200,27 @@ fn capture_worker(
             && !testing
         {
             if tx_proc.was_speaking {
+                // Apply a 5 ms raised-cosine fade-out on the tail frame to avoid muting clicks.
+                const MUTE_FADE: usize = VOICE_FRAME_SAMPLES / 4;
+                if pending_24k.len() >= MUTE_FADE {
+                    let mut tail = [0.0f32; VOICE_FRAME_SAMPLES];
+                    tail[..MUTE_FADE].copy_from_slice(&pending_24k[..MUTE_FADE]);
+                    for (i, s) in tail[..MUTE_FADE].iter_mut().enumerate() {
+                        let w = 0.5
+                            * (1.0 + (std::f32::consts::PI * i as f32 / MUTE_FADE as f32).cos());
+                        *s *= w;
+                    }
+                    for (dst, &src) in pcm_i16.iter_mut().zip(tail.iter()) {
+                        *dst = (src * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    }
+                    let (pred_sample, step_index, data) = adpcm.encode_frame(&pcm_i16);
+                    let _ = outgoing_tx.try_send(VoicePayloadKind::AdpcmFrame {
+                        sample_rate: VOICE_SAMPLE_RATE,
+                        pred_sample,
+                        step_index,
+                        data,
+                    });
+                }
                 let _ = outgoing_tx.try_send(VoicePayloadKind::EndOfSpeech);
             }
             shared.local_speaking.store(false, Ordering::Relaxed);

@@ -17,6 +17,8 @@ use std::time::Instant;
 
 pub type TransientEpochKeys = HashMap<(ChannelId, EpochId), ChannelEpochKey>;
 
+const MAX_EPOCH_META_CACHE: usize = 512;
+
 fn flush_persist_epoch_records(sess: &mut ActiveSession, batch: Vec<EpochPersistRecord>) {
     if batch.is_empty() {
         return;
@@ -24,19 +26,40 @@ fn flush_persist_epoch_records(sess: &mut ActiveSession, batch: Vec<EpochPersist
     if let Some(ref st) = sess.trust_store {
         let st_clone = Arc::clone(st);
         let scope_own = sess.server_scope.clone();
-        let prev_gen = sess.e2ee.persist_gen;
-        let next_gen = prev_gen.saturating_add(1);
+        let next_gen = sess.e2ee.persist_gen.saturating_add(1);
         sess.e2ee.persist_gen = next_gen;
-        let mut prev_rx = sess.e2ee.persist_done_rx.clone();
         let done_tx = sess.e2ee.persist_done_tx.clone();
-        let rt = sess.rt_handle.clone();
+        let persist_lock = Arc::clone(&sess.e2ee.persist_lock);
         sess.rt_handle.spawn_blocking(move || {
-            if prev_gen > 0 {
-                let _ = rt.block_on(prev_rx.wait_for(|&g| g >= prev_gen));
-            }
+            let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = st_clone.save_epoch_records_batch(&scope_own, &batch);
             let _ = done_tx.send(next_gen);
         });
+    }
+}
+
+fn track_epoch_meta_entry(sess: &mut ActiveSession, cid: ChannelId, ep: EpochId) {
+    let key = (cid, ep);
+    if !sess.e2ee.epoch_meta_order.contains(&key) {
+        sess.e2ee.epoch_meta_order.push_back(key);
+    }
+    while sess.e2ee.epoch_meta_order.len() > MAX_EPOCH_META_CACHE {
+        let Some((old_c, old_e)) = sess.e2ee.epoch_meta_order.pop_front() else {
+            break;
+        };
+        let active_e = sess.e2ee.keyring.active_epoch(old_c);
+        let latest_known = sess
+            .e2ee
+            .known_server_epochs
+            .get(&old_c)
+            .copied()
+            .unwrap_or(0);
+        if old_e == active_e || old_e >= latest_known {
+            continue;
+        }
+        sess.e2ee.epoch_rosters.remove(&(old_c, old_e));
+        sess.e2ee.epoch_hashes.remove(&(old_c, old_e));
+        sess.e2ee.epoch_prev_hashes.remove(&(old_c, old_e));
     }
 }
 
@@ -72,6 +95,9 @@ fn apply_single_epoch_step(
 ) -> EpochApplyOutcome {
     let cid = signed.proposal.channel_id;
     let ep = signed.proposal.new_epoch;
+    if !sess.channels.iter().any(|c| c.id == cid) {
+        return EpochApplyOutcome::NoOp;
+    }
     if signed.proposal.expected_prev_epoch.checked_add(1) != Some(ep) {
         return EpochApplyOutcome::NoOp;
     }
@@ -107,6 +133,26 @@ fn apply_single_epoch_step(
     };
 
     let (min_known_for_channel, max_known_for_channel) = channel_epoch_bounds(sess, cid);
+
+    let proposer_id = signed.proposal.proposer_id;
+    let proposer_keys = if proposer_id == sess.me.id {
+        Some(sess.user_identity.public_keys())
+    } else {
+        sess.e2ee
+            .peer_trust
+            .get_verified_keys(proposer_id)
+            .ok()
+            .cloned()
+    };
+
+    if let Some(ref pk) = proposer_keys
+        && verify_epoch_proposal_signature(&signed.proposal, pk).is_err()
+    {
+        sess.moderation.record_alert(format!(
+            "SECURITY WARNING: Invalid epoch proposal signature for channel #{cid} epoch #{ep}."
+        ));
+        return EpochApplyOutcome::NoOp;
+    }
 
     if ep == 1 {
         if signed.proposal.prev_epoch_hash != [0u8; 32] {
@@ -155,17 +201,6 @@ fn apply_single_epoch_step(
         return EpochApplyOutcome::NoOp;
     }
 
-    let proposer_id = signed.proposal.proposer_id;
-    let proposer_keys = if proposer_id == sess.me.id {
-        Some(sess.user_identity.public_keys())
-    } else {
-        sess.e2ee
-            .peer_trust
-            .get_verified_keys(proposer_id)
-            .ok()
-            .cloned()
-    };
-
     let Some(pk) = proposer_keys else {
         if sess.e2ee.pending_epochs.len() < MAX_PENDING_EPOCHS {
             sess.e2ee.pending_epochs.insert((cid, ep), signed.clone());
@@ -211,6 +246,7 @@ fn apply_single_epoch_step(
                 .unwrap_or(0),
         );
     sess.e2ee.epoch_rosters.insert((cid, ep), roster.clone());
+    track_epoch_meta_entry(sess, cid, ep);
     sess.e2ee.pending_epochs.remove(&(cid, ep));
     if ep >= known_latest {
         sess.e2ee
@@ -252,18 +288,31 @@ fn apply_single_epoch_step(
             secret_to_persist = Some(key.export_secret_zeroizing());
             transient_keys.insert((cid, ep), key.clone());
         }
-        // Only initialize a live SenderChainState for own proposals or live confirmations so
-        // cold-hydrated epochs after restart automatically rotate before sending.
-        let my_live_uid = if is_own_proposal || is_live_confirm {
+        // Double-lock against ChaCha20-Poly1305 nonce reuse: never initialize a live SenderChainState
+        // for cold-hydrated, pre-boot, already-pinned, or previously-sent epochs.
+        let boot_ep = sess
+            .e2ee
+            .session_boot_epochs
+            .get(&cid)
+            .copied()
+            .unwrap_or(0);
+        let my_live_uid = if is_own_proposal
+            || (is_live_confirm
+                && !hash_already_pinned
+                && ep > boot_ep
+                && !sess.e2ee.own_sent_epochs_seen.contains(&(cid, ep)))
+        {
             Some(sess.me.id)
         } else {
             None
         };
-        let voice_key = sess
+        if let Some(voice_key) = sess
             .e2ee
             .keyring
-            .install_epoch(key, &roster_vec, my_live_uid);
-        sess.conn.voice_crypto.install_voice_key(voice_key);
+            .install_epoch(key, &roster_vec, my_live_uid)
+        {
+            sess.conn.voice_crypto.install_voice_key(voice_key);
+        }
     }
 
     if !hash_already_pinned || secret_to_persist.is_some() {
@@ -550,11 +599,26 @@ pub(super) fn spawn_epoch_proposal_worker(
 }
 
 /// Ensures `channel_id` has an active hash-chained epoch with a live `SenderChainState`
-/// covering all verified channel peers.
+/// covering all verified channel peers (used on outgoing text sends/edits and manual rotations).
 pub fn ensure_channel_epoch(
     sess: &mut ActiveSession,
     channel_id: ChannelId,
     force_rotate: bool,
+) -> bool {
+    ensure_channel_epoch_impl(sess, channel_id, force_rotate, true)
+}
+
+/// Ensures `channel_id` has an active epoch for voice playback/tx without forcing rotation
+/// solely because no text `SenderChainState` exists yet.
+pub fn ensure_channel_epoch_for_voice(sess: &mut ActiveSession, channel_id: ChannelId) -> bool {
+    ensure_channel_epoch_impl(sess, channel_id, false, false)
+}
+
+fn ensure_channel_epoch_impl(
+    sess: &mut ActiveSession,
+    channel_id: ChannelId,
+    force_rotate: bool,
+    require_sender_chain: bool,
 ) -> bool {
     let Some(ch) = sess.channels.iter().find(|c| c.id == channel_id).cloned() else {
         return false;
@@ -580,8 +644,14 @@ pub fn ensure_channel_epoch(
             .e2ee
             .keyring
             .is_text_ratchet_exhausted(channel_id, cur_ep);
-    let has_sender_chain =
-        cur_ep > 0 && sess.e2ee.keyring.has_live_sender_chain(channel_id, cur_ep);
+    let proactive_rotate = require_sender_chain
+        && cur_ep > 0
+        && sess
+            .e2ee
+            .keyring
+            .needs_proactive_text_rotation(channel_id, cur_ep);
+    let has_sender_chain = !require_sender_chain
+        || (cur_ep > 0 && sess.e2ee.keyring.has_live_sender_chain(channel_id, cur_ep));
     let epoch_live_allowed = cur_ep > 0
         && sess.e2ee.keyring.is_epoch_allowed_live(channel_id, cur_ep)
         && !pending_kick
@@ -601,7 +671,7 @@ pub fn ensure_channel_epoch(
             return false;
         }
     };
-    let need_rotate = if force_rotate || cur_ep == 0 || !epoch_live_allowed {
+    let need_rotate = if force_rotate || cur_ep == 0 || !epoch_live_allowed || proactive_rotate {
         true
     } else if let Some(roster) = sess.e2ee.epoch_rosters.get(&(channel_id, cur_ep)) {
         roster

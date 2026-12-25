@@ -1,6 +1,6 @@
 //! Real-time, strictly lock-free and allocation-free `cpal` speaker playback stream.
 
-use crate::audio::codec::VOICE_SAMPLE_RATE;
+use crate::audio::codec::{VOICE_SAMPLE_RATE, soft_limit_sample};
 use crate::audio::device::pick_output_device;
 use crate::audio::{SharedAudioState, record_stream_error};
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -13,11 +13,11 @@ pub fn open_playback_stream(
     output_name: Option<&str>,
     shared: Arc<SharedAudioState>,
 ) -> Result<(Stream, u32), String> {
-    let device = pick_output_device(host, output_name)
-        .ok_or_else(|| "Tidak ada speaker terdeteksi".to_string())?;
+    let device =
+        pick_output_device(host, output_name).ok_or_else(|| "No speaker detected".to_string())?;
     let supported = device
         .default_output_config()
-        .map_err(|e| format!("Config speaker gagal: {e}"))?;
+        .map_err(|e| format!("Speaker config failed: {e}"))?;
     let out_rate = supported.sample_rate().max(VOICE_SAMPLE_RATE.min(8000));
     let out_channels = (supported.channels() as usize).max(1);
     let fmt = supported.sample_format();
@@ -96,14 +96,14 @@ pub fn open_playback_stream(
             )
         }
         other => {
-            return Err(format!("Format speaker {other:?} belum didukung"));
+            return Err(format!("Unsupported speaker sample format: {other:?}"));
         }
     }
-    .map_err(|e| format!("Stream speaker gagal: {e}"))?;
+    .map_err(|e| format!("Speaker stream failed: {e}"))?;
 
     stream
         .play()
-        .map_err(|e| format!("Start speaker gagal: {e}"))?;
+        .map_err(|e| format!("Speaker start failed: {e}"))?;
     Ok((stream, out_rate))
 }
 
@@ -131,5 +131,5 @@ fn mix_one_sample(shared: &SharedAudioState) -> f32 {
     {
         acc += s;
     }
-    acc.tanh()
+    soft_limit_sample(acc)
 }

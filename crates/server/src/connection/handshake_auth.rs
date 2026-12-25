@@ -12,6 +12,7 @@ use cescord_proto::codec::decode_client_frame;
 use cescord_proto::{
     ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, UserProfile,
 };
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -52,6 +53,7 @@ async fn fail_auth_and_flush(
 
 pub(super) async fn perform_handshake_and_auth(
     stream: TcpStream,
+    peer_ip: IpAddr,
     conn_id: u64,
     state: Arc<SharedState>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -208,11 +210,12 @@ pub(super) async fn perform_handshake_and_auth(
             match res {
                 Ok((p, tok, bundle)) => (p, tok, Some(bundle)),
                 Err(err) => {
+                    let msg = err.to_string();
                     state.audit.record(
                         SecurityEventKind::AuthFailed,
-                        format!("Register failed: {err}"),
+                        format!("Register failed from {peer_ip}: {msg}"),
                     );
-                    return fail_auth_and_flush(out_tx, writer_task, err).await;
+                    return fail_auth_and_flush(out_tx, writer_task, msg).await;
                 }
             }
         }
@@ -256,11 +259,12 @@ pub(super) async fn perform_handshake_and_auth(
             match res {
                 Ok((p, tok)) => (p, tok, None),
                 Err(err) => {
+                    let msg = err.user_message().to_string();
                     state.audit.record(
                         SecurityEventKind::AuthFailed,
-                        format!("Login failed: {err}"),
+                        format!("Login failed from {peer_ip}: {msg}"),
                     );
-                    return fail_auth_and_flush(out_tx, writer_task, err).await;
+                    return fail_auth_and_flush(out_tx, writer_task, msg).await;
                 }
             }
         }
@@ -278,13 +282,14 @@ pub(super) async fn perform_handshake_and_auth(
             .map_err(|e| format!("Token auth worker error: {e}"))?;
 
             match res {
-                Ok(profile) => (profile, token, None),
+                Ok((profile, rotated_token)) => (profile, rotated_token, None),
                 Err(err) => {
+                    let msg = err.user_message().to_string();
                     state.audit.record(
                         SecurityEventKind::AuthFailed,
-                        format!("Token login failed: {err}"),
+                        format!("Token login failed from {peer_ip}: {msg}"),
                     );
-                    return fail_auth_and_flush(out_tx, writer_task, err).await;
+                    return fail_auth_and_flush(out_tx, writer_task, msg).await;
                 }
             }
         }
@@ -293,30 +298,42 @@ pub(super) async fn perform_handshake_and_auth(
         }
     };
 
-    let udp_session_id = u64::from_le_bytes(random_bytes::<8>().map_err(|e| e.to_string())?);
+    // Strict one-account-per-device takeover: evict any existing TCP/UDP session for this account
+    // BEFORE registering the replacement session or sending AuthOk.
+    state
+        .evict_existing_user_session(user_profile.id, "Session replaced by a new login.")
+        .await;
+
     let udp_peer = UdpPeerState::new(
         user_profile.id,
         UdpVoiceReceiver::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S),
         UdpVoiceSender::new(keys.s2c_udp_voice_cipher, UDP_DIR_S2C),
     );
-    {
+    let udp_session_id = {
         let mut peers = state.udp_peers.write().await;
-        peers.insert(udp_session_id, Arc::clone(&udp_peer));
+        let mut sid = 0u64;
+        for _ in 0..16 {
+            let candidate = u64::from_le_bytes(random_bytes::<8>().map_err(|e| e.to_string())?);
+            if candidate != 0 && !peers.contains_key(&candidate) {
+                sid = candidate;
+                break;
+            }
+        }
+        if sid == 0 {
+            return fail_auth_and_flush(
+                out_tx,
+                writer_task,
+                "Failed to allocate unique UDP session ID.".into(),
+            )
+            .await;
+        }
+        peers.insert(sid, Arc::clone(&udp_peer));
+        sid
+    };
+    let mut live_users = state.live_user_list().await;
+    if !live_users.iter().any(|u| u.id == user_profile.id) {
+        live_users.push(user_profile.clone());
     }
-    {
-        let mut clients = state.clients.write().await;
-        clients.insert(
-            conn_id,
-            ConnectedClient {
-                profile: user_profile.clone(),
-                tx: out_tx.clone(),
-                evict: Arc::clone(&evict),
-                slow_strikes: AtomicU8::new(0),
-            },
-        );
-    }
-
-    let live_users = state.live_user_list().await;
     let st_snap = Arc::clone(&state);
     let uid = user_profile.id;
     let snapshot = match tokio::task::spawn_blocking(move || {
@@ -326,18 +343,18 @@ pub(super) async fn perform_handshake_and_auth(
     {
         Ok(Ok(snap)) => snap,
         Ok(Err(e)) => {
-            state.clients.write().await.remove(&conn_id);
             state.udp_peers.write().await.remove(&udp_session_id);
-            return fail_auth_and_flush(out_tx, writer_task, e).await;
+            return fail_auth_and_flush(out_tx, writer_task, e.user_message().to_string()).await;
         }
         Err(e) => {
-            state.clients.write().await.remove(&conn_id);
             state.udp_peers.write().await.remove(&udp_session_id);
             return fail_auth_and_flush(out_tx, writer_task, e.to_string()).await;
         }
     };
 
-    let _ = out_tx
+    // Enqueue AuthOk BEFORE inserting into `state.clients` so no concurrent PresenceDelta
+    // (such as the evicted prior session's cleanup) can ever precede AuthOk on the wire.
+    if let Err(err) = out_tx
         .send(ControlServerFrame::AuthOk {
             user: user_profile.clone(),
             token,
@@ -345,7 +362,27 @@ pub(super) async fn perform_handshake_and_auth(
             udp_session_id,
             udp_port: state.udp_port,
         })
-        .await;
+        .await
+    {
+        state.udp_peers.write().await.remove(&udp_session_id);
+        drop(out_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+        return Err(err);
+    }
+
+    {
+        let mut clients = state.clients.write().await;
+        clients.insert(
+            user_profile.id,
+            ConnectedClient {
+                conn_id,
+                profile: user_profile.clone(),
+                tx: out_tx.clone(),
+                evict: Arc::clone(&evict),
+                slow_strikes: AtomicU8::new(0),
+            },
+        );
+    }
 
     if let Some(bundle) = new_bundle {
         state

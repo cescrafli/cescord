@@ -55,6 +55,10 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         alice.password_confirm_input = "pw-subst-1".into();
         let auth_a = alice.build_auth_request().unwrap();
         alice.begin_connect(auth_a, false);
+        pump_until(&mut alice, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        if let SessionMode::Connected(ref mut s) = alice.session {
+            ensure_channel_epoch(s, 2, false);
+        }
         pump_until(&mut alice, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.keyring.active_epoch(2) >= 1)
         })
@@ -377,6 +381,15 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         // + stalled empty ChannelEpochs stopping infinite retry storms.
         if let SessionMode::Connected(ref mut s) = owner_re.session {
             let synthetic_ch = 999u64;
+            s.channels.push(cescord_proto::ChannelInfo {
+                id: synthetic_ch,
+                guild_id: 1,
+                category: "TEXT CHANNELS".into(),
+                name: "synthetic-420".into(),
+                kind: cescord_proto::ChannelKind::Text,
+                topic: String::new(),
+                dm_participants: None,
+            });
             let mut prev_h = [0u8; 32];
             let recips = vec![peer_recipient(s, s.me.id)];
             let mut chain = Vec::with_capacity(420);

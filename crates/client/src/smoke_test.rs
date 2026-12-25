@@ -114,7 +114,7 @@ impl CesCordSmokeApp {
 
     fn send_bob_voice_burst(&mut self) -> Result<(), String> {
         let SessionMode::Connected(ref mut sb) = self.bob.session else {
-            return Err("Bob terputus sebelum kirim frame audio.".into());
+            return Err("Bob disconnected before sending audio frames.".into());
         };
         let mut enc = AdpcmEncoder::default();
         let mut pcm = [0i16; VOICE_FRAME_SAMPLES];
@@ -132,7 +132,7 @@ impl CesCordSmokeApp {
                     step_index: idx,
                     data: bytes,
                 })
-                .map_err(|e| format!("Gagal kirim AdpcmFrame Bob: {e}"))?;
+                .map_err(|e| format!("Failed sending Bob AdpcmFrame: {e}"))?;
         }
         let _ = sb
             .conn
@@ -152,7 +152,7 @@ impl eframe::App for CesCordSmokeApp {
             self.finish(
                 &ctx,
                 Err(format!(
-                    "Smoke test timeout pada fase {:?} (gl_frames={}, alice_banner={:?}, bob_banner={:?})",
+                    "Smoke test timed out in phase {:?} (gl_frames={}, alice_banner={:?}, bob_banner={:?})",
                     self.phase as u8,
                     self.gl_frames,
                     self.inner.controller().banner_message,
@@ -165,7 +165,7 @@ impl eframe::App for CesCordSmokeApp {
         match self.phase {
             SmokePhase::RegisterAlice => {
                 if self.gl_info == "NONE" {
-                    self.finish(&ctx, Err("Konteks GPU OpenGL (`glow`) tidak aktif.".into()));
+                    self.finish(&ctx, Err("OpenGL GPU context (`glow`) is inactive.".into()));
                     return;
                 }
                 self.inner.controller_mut().start_local_server_and_connect();
@@ -228,21 +228,21 @@ impl eframe::App for CesCordSmokeApp {
                     if let Some(ref v) = sa.voice {
                         if !v.has_input_stream() || !v.has_output_stream() {
                             err_msg = Some(format!(
-                                "Stream WASAPI mic/speaker gagal dibuka: {}",
+                                "Failed to open WASAPI mic/speaker stream: {}",
                                 v.status_message
                             ));
                         } else if v.has_stream_error() {
                             err_msg = Some(format!(
-                                "Error callback WASAPI terdeteksi: {:?}",
+                                "WASAPI callback error detected: {:?}",
                                 v.last_stream_error()
                             ));
                         }
                     } else {
-                        err_msg = Some("VoiceEngine gagal dimulai.".into());
+                        err_msg = Some("VoiceEngine failed to start.".into());
                     }
                     ch
                 } else {
-                    err_msg = Some("Alice kehilangan sesi sebelum join voice.".into());
+                    err_msg = Some("Alice lost session before joining voice.".into());
                     4
                 };
 
@@ -309,7 +309,7 @@ impl eframe::App for CesCordSmokeApp {
                         self.finish(
                             &ctx,
                             Err(format!(
-                                "Callback error WASAPI saat streaming aktif: {:?}",
+                                "WASAPI callback error during active streaming: {:?}",
                                 v.last_stream_error()
                             )),
                         );
@@ -388,12 +388,12 @@ pub fn run_windows_smoke_test(rt: Arc<Runtime>, report_path: Option<PathBuf>) ->
 
     let _ = fs::remove_dir_all(&base);
     let outcome = match run_res {
-        Err(e) => Err(format!("eframe OpenGL window gagal dimulai: {e}")),
+        Err(e) => Err(format!("eframe OpenGL window failed to start: {e}")),
         Ok(()) => result_slot
             .lock()
             .ok()
             .and_then(|mut g| g.take())
-            .unwrap_or_else(|| Err("Window smoke ditutup sebelum verifikasi selesai.".into())),
+            .unwrap_or_else(|| Err("Smoke window closed before verification finished.".into())),
     };
 
     match outcome {

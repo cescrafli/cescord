@@ -41,7 +41,11 @@ impl ServerHandle {
     }
 
     pub fn invite_code(&self) -> Result<String, String> {
-        self.state.storage.users().get_invite_code()
+        self.state
+            .storage
+            .users()
+            .get_invite_code()
+            .map_err(|e| e.to_string())
     }
 
     pub fn shutdown(&mut self) {
@@ -61,6 +65,7 @@ impl ServerHandle {
         if let Some(h) = self.gc_join.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
         }
+        self.state.audit.flush_and_close();
     }
 }
 
@@ -88,7 +93,12 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         )
     })
     .await
-    .map_err(|e| format!("Failed to join storage init worker: {e}"))??;
+    .map_err(|e| format!("Failed to join storage init worker: {e}"))?
+    .map_err(|e| e.to_string())?;
+    let voice_channels_set: std::collections::HashSet<cescord_proto::ChannelId> = storage
+        .topology()
+        .list_all_voice_channel_ids()
+        .map_err(|e| e.to_string())?;
     let fingerprint = identity.fingerprint();
 
     let tcp_listener = TcpListener::bind(config.tcp_bind)
@@ -123,6 +133,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         clients: RwLock::new(HashMap::new()),
         udp_peers: RwLock::new(HashMap::new()),
         udp_rooms: RwLock::new(HashMap::new()),
+        voice_channels: RwLock::new(voice_channels_set),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -137,16 +137,18 @@ fn default_seeds() -> Vec<Vec<u8>> {
         1u32.to_le_bytes().to_vec(),
         16_384u32.to_le_bytes().to_vec(),
         16_385u32.to_le_bytes().to_vec(),
-        (9 * 1024 * 1024u32).to_le_bytes().to_vec(),
+        (4 * 1024 * 1024u32).to_le_bytes().to_vec(),
         u32::MAX.to_le_bytes().to_vec(),
         vec![0, 0, 0, 1, 0, 0, 0, 0xC0, 0x5D, 0, 0, 0xAA, 0x55, 0x12, 0x34],
         vec![0xFF, 0x7F, 88, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0xBB, 0, 0, 0x7F, 0x80],
         b"@user@domain.com \\*escaped\\* **bold** **nested \\*\\* bold** `code` ```rust\nfn x(){}\n```"
             .to_vec(),
-        "🦆🦀✨ **text** @mod #general".as_bytes().to_vec(),
+        "\u{1F986}\u{1F980}\u{2728} **text** @mod #general"
+            .as_bytes()
+            .to_vec(),
     ];
 
-    // Seed valid postcard v7 wire frames, handshakes, and signed E2EE payloads using the SAME
+    // Seed valid postcard v9 wire frames, handshakes, and signed E2EE payloads using the same
     // deterministic keys as fuzz targets so mutators pierce directly into AEAD & deserialization.
     let srv_id = fuzz_server_identity();
     if let Ok((_hs_st, client_hello)) = client_begin_handshake() {
@@ -314,7 +316,7 @@ fn mutate_buffer(rng: &mut Prng, buf: &mut Vec<u8>, corpus: &[Vec<u8>]) {
         96_000,
         16_384,
         262_144,
-        9 * 1024 * 1024,
+        4 * 1024 * 1024,
         u32::MAX,
     ];
     const MAX_LEN: usize = 24 * 1024;

@@ -41,7 +41,17 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                     ActionErrorScope::EpochProposal(cid) => {
                         sess.e2ee.epoch_proposal_inflight.remove(&cid);
                         let cur_ep = sess.e2ee.keyring.active_epoch(cid);
-                        if cur_ep == 0 || !sess.e2ee.keyring.has_live_sender_chain(cid, cur_ep) {
+                        let waiting_blocked = cur_ep == 0
+                            || !sess.e2ee.keyring.has_live_sender_chain(cid, cur_ep)
+                            || !sess.e2ee.keyring.is_epoch_allowed_live(cid, cur_ep)
+                            || sess.e2ee.keyring.is_text_ratchet_exhausted(cid, cur_ep)
+                            || sess.e2ee.pending_kick_rotations.contains_key(&cid)
+                            || sess
+                                .e2ee
+                                .queued_kick_rotations
+                                .iter()
+                                .any(|&(c, _)| c == cid);
+                        if waiting_blocked {
                             fail_pending_outgoing_for_channel(sess, cid);
                         }
                     }
@@ -73,10 +83,16 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
         }
         ControlServerFrame::Kicked(reason) => {
             ctrl.manual_disconnect = true;
+            ctrl.reconnect_attempts = 0;
             ctrl.next_reconnect_at = None;
             ctrl.pending_auth = None;
             ctrl.tofu_conflict = None;
-            ctrl.banner_message = Some((reason, true));
+            ctrl.saved_session = None;
+            if let Some(ref store) = ctrl.trust_store {
+                let _ = store.clear_last_session();
+            }
+            let is_err = !reason.starts_with("Session replaced");
+            ctrl.banner_message = Some((reason, is_err));
             ctrl.pending_connect_task = None;
             ctrl.session = SessionMode::Disconnected;
         }
@@ -153,7 +169,7 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                     .entry(channel_id)
                     .and_modify(|e| *e = (*e).max(ep_num))
                     .or_insert(ep_num);
-                let transient = apply_signed_epoch(sess, &active_epoch, true);
+                let transient = apply_signed_epoch(sess, &active_epoch, false);
                 retry_pending_history(sess, channel_id, &transient);
                 retry_pending_decrypts(sess, channel_id);
                 let force = sess
@@ -286,22 +302,30 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
                     sess.selected_guild = g.id;
                     sess.view_mode = ViewMode::Guild(g.id);
                 }
-                sess.guilds.push(g);
+                if !sess.guilds.iter().any(|existing| existing.id == g.id) {
+                    sess.guilds.push(g);
+                }
             }
         }
         ControlServerFrame::ChannelCreated(ch) => {
             if let SessionMode::Connected(ref mut sess) = ctrl.session {
                 let cid = ch.id;
-                if sess.self_pending_create_channel
-                    && ch.kind == ChannelKind::Text
-                    && ch.guild_id == sess.selected_guild
-                {
+                let created_by_me =
+                    sess.self_pending_create_channel && ch.guild_id == sess.selected_guild;
+                if created_by_me {
                     sess.self_pending_create_channel = false;
-                    sess.selected_channel = cid;
-                    sess.ui.show_voice_stage = false;
+                    if ch.kind == ChannelKind::Text {
+                        sess.selected_channel = cid;
+                        sess.ui.show_voice_stage = false;
+                    }
                 }
-                sess.channels.push(ch);
-                ensure_channel_epoch(sess, cid, false);
+                if !sess.channels.iter().any(|existing| existing.id == cid) {
+                    sess.channels.push(ch);
+                }
+                // Only the creator seeds Genesis Epoch 1 to prevent 50-peer proposal storms.
+                if created_by_me {
+                    ensure_channel_epoch(sess, cid, false);
+                }
             }
         }
         ControlServerFrame::ChannelDeleted(cid) => {
@@ -428,7 +452,6 @@ fn handle_dm_opened(
         sess.ui.show_voice_stage = false;
         sess.unread_counts.remove(&cid);
     }
-    ensure_channel_epoch(sess, cid, false);
 }
 
 fn handle_channel_deleted(sess: &mut ActiveSession, cid: ChannelId) {

@@ -12,12 +12,16 @@ use cescord_proto::{
     ChannelId, EpochId, MAX_UDP_PACKET_LEN, UdpVoiceWire, UserId, VoicePayloadKind,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
+
+const UDP_WIRE_OVERHEAD_BYTES: usize = 32;
+const PEER_SIG_BUCKET_CAP: f64 = 120.0;
+const PEER_SIG_REFILL_PER_SEC: f64 = 120.0;
 
 /// Client-side separated UDP voice E2EE state enforcing unique `sender_instance_id`,
 /// directional UDP ciphers, sender Ed25519 signature verification, bounded replay maps,
@@ -26,13 +30,13 @@ pub struct SharedVoiceCrypto {
     my_user_id: UserId,
     sender_identity: HybridUserIdentity,
     sender_instance_id: u64,
-    active_channel: AtomicU64,
-    active_epoch: AtomicU64,
+    active_target: StdRwLock<(ChannelId, EpochId)>,
     keys: StdRwLock<HashMap<(ChannelId, EpochId), VoiceEpochKey>>,
     peer_ed25519_keys: StdRwLock<HashMap<UserId, [u8; 32]>>,
     min_live_epoch: StdRwLock<HashMap<ChannelId, EpochId>>,
     tx_seq: StdMutex<HashMap<(ChannelId, EpochId), u64>>,
     rx_replay: StdMutex<ReplayMap>,
+    peer_verify_buckets: StdMutex<HashMap<UserId, (f64, Instant)>>,
     audio_sink: StdRwLock<Option<VoiceAudioSink>>,
 }
 
@@ -44,13 +48,13 @@ impl SharedVoiceCrypto {
             my_user_id,
             sender_identity,
             sender_instance_id,
-            active_channel: AtomicU64::new(0),
-            active_epoch: AtomicU64::new(0),
+            active_target: StdRwLock::new((0, 0)),
             keys: StdRwLock::new(HashMap::new()),
             peer_ed25519_keys: StdRwLock::new(HashMap::new()),
             min_live_epoch: StdRwLock::new(HashMap::new()),
             tx_seq: StdMutex::new(HashMap::new()),
             rx_replay: StdMutex::new(HashMap::new()),
+            peer_verify_buckets: StdMutex::new(HashMap::new()),
             audio_sink: StdRwLock::new(None),
         })
     }
@@ -81,6 +85,12 @@ impl SharedVoiceCrypto {
         if let Ok(mut guard) = self.peer_ed25519_keys.write() {
             guard.remove(&user_id);
         }
+        if let Ok(mut replay) = self.rx_replay.lock() {
+            replay.retain(|&(_, _, uid, _), _| uid != user_id);
+        }
+        if let Ok(mut buckets) = self.peer_verify_buckets.lock() {
+            buckets.remove(&user_id);
+        }
     }
 
     pub fn raise_min_live_epoch(&self, channel_id: ChannelId, min_epoch: EpochId) {
@@ -94,39 +104,61 @@ impl SharedVoiceCrypto {
         if let Ok(mut seqs) = self.tx_seq.lock() {
             seqs.retain(|&(cid, ep), _| cid != channel_id || ep >= min_epoch);
         }
+        if let Ok(mut guard) = self.keys.write() {
+            guard.retain(|&(cid, ep), _| cid != channel_id || ep >= min_epoch);
+        }
     }
 
     pub fn install_voice_key(&self, key: VoiceEpochKey) {
         let cid = key.channel_id;
         let ep = key.epoch;
+        if !self.is_epoch_allowed_live(cid, ep) {
+            return;
+        }
+        let prune_active = {
+            let Ok(mut target) = self.active_target.write() else {
+                return;
+            };
+            if target.0 == cid && ep > target.1 {
+                target.1 = ep;
+                Some(ep)
+            } else {
+                None
+            }
+        };
         if let Ok(mut guard) = self.keys.write() {
             guard.insert((cid, ep), key);
+            if let Some(active) = prune_active {
+                let floor = active.saturating_sub(1);
+                guard.retain(|&(k_cid, k_ep), _| k_cid != cid || k_ep >= floor);
+            }
         }
-        if self.active_channel.load(Ordering::Relaxed) == cid {
-            let cur = self.active_epoch.load(Ordering::Relaxed);
-            if ep > cur {
-                self.active_epoch.store(ep, Ordering::Relaxed);
+        if let Some(active) = prune_active {
+            let floor = active.saturating_sub(1);
+            if let Ok(mut replay) = self.rx_replay.lock() {
+                replay.retain(|&(r_cid, r_ep, _, _), _| r_cid != cid || r_ep >= floor);
             }
         }
     }
 
     pub fn set_active_voice_channel(&self, channel_id: ChannelId, epoch: EpochId) {
-        self.active_channel.store(channel_id, Ordering::Relaxed);
-        self.active_epoch.store(epoch, Ordering::Relaxed);
+        if let Ok(mut target) = self.active_target.write() {
+            *target = (channel_id, epoch);
+        }
     }
 
     pub fn active_channel(&self) -> ChannelId {
-        self.active_channel.load(Ordering::Relaxed)
+        self.active_target.read().map(|t| t.0).unwrap_or(0)
     }
 
     pub fn clear_active_channel(&self) {
-        self.active_channel.store(0, Ordering::Relaxed);
-        self.active_epoch.store(0, Ordering::Relaxed);
+        if let Ok(mut target) = self.active_target.write() {
+            *target = (0, 0);
+        }
     }
 
     pub fn purge_cached_keys_except_active(&self) {
-        let ch = self.active_channel.load(Ordering::Relaxed);
-        let ep = self.active_epoch.load(Ordering::Relaxed);
+        let (ch, ep) = self.active_target.read().map(|t| *t).unwrap_or((0, 0));
         if let Ok(mut guard) = self.keys.write() {
             if ch != 0 && ep != 0 {
                 guard.retain(|&(k_ch, k_ep), _| k_ch == ch && k_ep == ep);
@@ -144,9 +176,25 @@ impl SharedVoiceCrypto {
             .is_none_or(|min_ep| epoch >= min_ep)
     }
 
+    fn allow_peer_verify(&self, user_id: UserId) -> bool {
+        let Ok(mut map) = self.peer_verify_buckets.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let (tokens, last) = map.entry(user_id).or_insert((PEER_SIG_BUCKET_CAP, now));
+        let elapsed = now.duration_since(*last).as_secs_f64();
+        *last = now;
+        *tokens = (*tokens + elapsed * PEER_SIG_REFILL_PER_SEC).min(PEER_SIG_BUCKET_CAP);
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
     fn seal_outgoing(&self, kind: &VoicePayloadKind) -> Option<UdpVoiceWire> {
-        let ch = self.active_channel.load(Ordering::Relaxed);
-        let ep = self.active_epoch.load(Ordering::Relaxed);
+        let (ch, ep) = self.active_target.read().ok().map(|t| *t)?;
         if ch == 0 || ep == 0 || !self.is_epoch_allowed_live(ch, ep) {
             return None;
         }
@@ -174,7 +222,7 @@ impl SharedVoiceCrypto {
         let UdpVoiceWire::E2eeFrame(pkt) = wire else {
             return None;
         };
-        let active_ch = self.active_channel.load(Ordering::Relaxed);
+        let active_ch = self.active_channel();
         if active_ch == 0 || pkt.channel_id != active_ch {
             return None;
         }
@@ -193,7 +241,7 @@ impl SharedVoiceCrypto {
             .get(&(pkt.channel_id, pkt.epoch))?
             .clone();
 
-        // Pre-check replay without allocating; commit ONLY after Ed25519 + AEAD succeed.
+        // Pre-check replay without allocating; throttle bad-sig CPU floods before Ed25519 verification.
         {
             let replay_map = self.rx_replay.lock().ok()?;
             if !check_replay_map(
@@ -206,6 +254,9 @@ impl SharedVoiceCrypto {
             ) {
                 return None;
             }
+        }
+        if !self.allow_peer_verify(pkt.sender_id) {
+            return None;
         }
         let kind = open_voice_e2ee_stateless(&key, &sender_ed_vk, &pkt).ok()?;
         {
@@ -263,7 +314,7 @@ pub fn spawn_udp_voice_loops(
                     let Some(wire) = tx_vc.seal_outgoing(&kind) else {
                         continue;
                     };
-                    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32)
+                    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - UDP_WIRE_OVERHEAD_BYTES)
                         && let Ok(bytes) = c2s_tx_cipher.seal_packet(udp_session_id, &plain)
                     {
                         let _ = tx_sock.send(&bytes).await;
@@ -290,7 +341,20 @@ pub fn spawn_udp_voice_loops(
     let h2 = tokio::spawn(async move {
         let mut buf = [0u8; 1500];
         let mut last_ui_wake = Instant::now() - Duration::from_secs(1);
-        while let Ok(len) = rx_sock.recv(&mut buf).await {
+        loop {
+            let len = match rx_sock.recv(&mut buf).await {
+                Ok(n) => n,
+                // Ignore transient Windows ICMP Port Unreachable (`WSAECONNRESET` / 10054) errors on connected UDP.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::Interrupted | ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            };
             if let Ok(bytes) = s2c_rx_cipher.open_packet(udp_session_id, &buf[..len])
                 && let Ok(wire) = decode_voice_wire(&bytes)
                 && let Some(decoded) = rx_vc.open_incoming(wire)
@@ -320,7 +384,7 @@ async fn send_udp_keepalive(
     channel_id: ChannelId,
 ) {
     let wire = UdpVoiceWire::KeepAlive { channel_id };
-    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - 32)
+    if let Ok(plain) = encode_bounded(&wire, MAX_UDP_PACKET_LEN - UDP_WIRE_OVERHEAD_BYTES)
         && let Ok(bytes) = cipher.seal_packet(session_id, &plain)
     {
         let _ = sock.send(&bytes).await;

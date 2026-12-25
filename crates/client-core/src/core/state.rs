@@ -16,12 +16,12 @@ use cescord_proto::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_ATTACHMENT_KEY_CACHE: usize = 512;
 pub const MAX_HISTORY_LEDGER_KEYS: usize = 128;
@@ -97,6 +97,7 @@ pub enum QueuedE2eeWrite {
     Edit {
         message_id: MessageId,
         content: PlainChatContent,
+        backup_draft: Option<String>,
     },
 }
 
@@ -150,10 +151,12 @@ pub enum BgOpResult {
         secrets: Vec<HybridSignedPrekeySecret>,
         active_bundle: SignedPrekeyBundle,
         grace_count: usize,
+        notice: Option<String>,
     },
     EpochCachePurged {
         removed: usize,
     },
+    Notice(String),
     Error(String),
 }
 
@@ -193,11 +196,16 @@ pub struct E2eeSessionState {
     pub active_prekey: Option<SignedPrekeyBundle>,
     pub prekey_grace_count: usize,
     pub prekey_publish_confirmed: bool,
+    pub prekey_fast_forwarded_once: bool,
+    pub prekey_recovery_halted: bool,
     pub last_prekey_publish_attempt: Option<Instant>,
     pub strict_ephemeral_fs: bool,
     pub epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
     pub epoch_rosters: HashMap<(ChannelId, EpochId), HashSet<UserId>>,
+    pub epoch_meta_order: VecDeque<(ChannelId, EpochId)>,
+    pub session_boot_epochs: HashMap<ChannelId, EpochId>,
+    pub own_sent_epochs_seen: HashSet<(ChannelId, EpochId)>,
     pub known_server_epochs: HashMap<ChannelId, EpochId>,
     pub proposed_epoch_keys: HashMap<(ChannelId, EpochId, [u8; 32]), ChannelEpochKey>,
     pub pending_epochs: HashMap<(ChannelId, EpochId), SignedGroupEpoch>,
@@ -211,6 +219,7 @@ pub struct E2eeSessionState {
     pub last_paced_rotation_at: Instant,
     pub epoch_proposal_inflight: HashMap<ChannelId, Instant>,
     pub pending_epoch_rechecks: HashMap<ChannelId, bool>,
+    pub persist_lock: Arc<StdMutex<()>>,
     pub persist_gen: u64,
     pub persist_done_tx: tokio::sync::watch::Sender<u64>,
     pub persist_done_rx: tokio::sync::watch::Receiver<u64>,
@@ -411,6 +420,10 @@ impl UiViewState {
     pub fn clear_backup_export_pw(&mut self) {
         self.backup_export_pw.zeroize();
     }
+
+    pub fn take_backup_export_pw_zeroizing(&mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.backup_export_pw))
+    }
 }
 
 impl Drop for UiViewState {
@@ -513,6 +526,19 @@ pub struct ActiveSession {
     pub wakeup: WakeupSlot,
 }
 
+pub struct PendingSessionContext {
+    pub identity: HybridUserIdentity,
+    pub prekey_secrets: Vec<HybridSignedPrekeySecret>,
+    pub active_prekey: Option<SignedPrekeyBundle>,
+    pub prekey_grace_count: usize,
+    pub pinned_peers: Vec<(UserId, [u8; 32])>,
+    pub verified_safety: HashSet<UserId>,
+    pub epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
+    pub epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
+    pub edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
+    pub strict_ephemeral_fs: bool,
+}
+
 pub struct AppController {
     pub rt: Arc<Runtime>,
     pub data_root: PathBuf,
@@ -534,19 +560,11 @@ pub struct AppController {
     pub saved_session: Option<(crate::store::SavedClientSession, SecretToken)>,
     pub banner_message: Option<(String, bool)>,
     pub tofu_conflict: Option<TofuConflict>,
-    pub pending_identity: Option<HybridUserIdentity>,
-    pub pending_prekey_secrets: Vec<HybridSignedPrekeySecret>,
-    pub pending_active_prekey: Option<SignedPrekeyBundle>,
-    pub pending_prekey_grace_count: usize,
-    pub pending_pinned_peers: Vec<(UserId, [u8; 32])>,
-    pub pending_verified_safety: HashSet<UserId>,
-    pub pending_epoch_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
-    pub pending_epoch_prev_hashes: HashMap<(ChannelId, EpochId), [u8; 32]>,
-    pub pending_edit_revisions: HashMap<(ChannelId, MessageId), (u32, u64)>,
-    pub pending_strict_ephemeral_fs: bool,
+    pub pending_session: Option<PendingSessionContext>,
     pub pending_conn: Option<ClientConnection>,
     pub pending_auth: Option<AuthRequest>,
     pub pending_connect_task: Option<JoinHandle<()>>,
+    pub backup_import_busy: bool,
 
     pub reconnect_attempts: u8,
     pub next_reconnect_at: Option<Instant>,

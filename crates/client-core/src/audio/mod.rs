@@ -1,32 +1,53 @@
+#[cfg(windows)]
 pub mod capture;
 pub mod codec;
+#[cfg(windows)]
 pub mod device;
 pub mod jitter;
+#[cfg(windows)]
 pub mod mixer;
+#[cfg(windows)]
 pub mod playback;
 pub mod ringbuf;
 pub mod synth;
 pub mod vad;
 
+#[cfg(windows)]
 pub use device::list_audio_devices;
 
+#[cfg(windows)]
 use self::capture::open_capture_pipeline;
+#[cfg(windows)]
 use self::codec::{VOICE_SAMPLE_RATE, resample_linear};
+#[cfg(windows)]
 use self::mixer::spawn_mixer_worker;
+#[cfg(windows)]
 use self::playback::open_playback_stream;
+#[cfg(windows)]
 use self::ringbuf::SpscRing;
+#[cfg(windows)]
 use self::synth::synthesize_effect;
+#[cfg(windows)]
 use cescord_proto::{ChannelId, SoundEffect, UserId, VoicePayloadKind};
+#[cfg(windows)]
 use cpal::Stream;
+#[cfg(windows)]
 use cpal::traits::DeviceTrait;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+#[cfg(windows)]
 use std::thread::JoinHandle;
+#[cfg(windows)]
 use std::time::Instant;
+#[cfg(windows)]
 use tokio::sync::mpsc;
 
+#[cfg(windows)]
 pub const MAX_PEER_SLOTS: usize = 16;
 
+#[cfg(windows)]
 #[derive(Clone, Debug)]
 pub struct DecodedVoiceEvent {
     pub sender_id: UserId,
@@ -36,12 +57,14 @@ pub struct DecodedVoiceEvent {
     pub kind: VoicePayloadKind,
 }
 
+#[cfg(windows)]
 pub struct PeerAudioSlot {
     pub user_id: AtomicU64,
     pub last_heard_ms: AtomicU64,
     pub ring: SpscRing,
 }
 
+#[cfg(windows)]
 pub struct SharedAudioState {
     epoch: Instant,
     pub shutdown: AtomicBool,
@@ -65,6 +88,7 @@ pub struct SharedAudioState {
     pub last_stream_error: Mutex<Option<String>>,
 }
 
+#[cfg(windows)]
 impl SharedAudioState {
     fn new(out_rate: u32) -> Self {
         let cap = (out_rate as usize).max(VOICE_SAMPLE_RATE as usize);
@@ -104,8 +128,10 @@ impl SharedAudioState {
     }
 }
 
+#[cfg(windows)]
 pub struct WinMmTimerGuard(bool);
 
+#[cfg(windows)]
 impl WinMmTimerGuard {
     fn acquire() -> Self {
         // SAFETY: Balanced WinMM `timeBeginPeriod(1)` / `timeEndPeriod(1)` call pair on active voice session.
@@ -114,6 +140,7 @@ impl WinMmTimerGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for WinMmTimerGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -126,12 +153,14 @@ impl Drop for WinMmTimerGuard {
 
 /// Lock-free handle delivering decoded remote voice directly to the OS mixer thread
 /// without depending on GUI event-loop redraws.
+#[cfg(windows)]
 #[derive(Clone)]
 pub struct VoiceAudioSink {
     shared: Arc<SharedAudioState>,
     mixer_tx: std_mpsc::SyncSender<DecodedVoiceEvent>,
 }
 
+#[cfg(windows)]
 impl VoiceAudioSink {
     pub fn push(&self, payload: DecodedVoiceEvent) {
         if !self.shared.deafened.load(Ordering::Relaxed) {
@@ -140,6 +169,7 @@ impl VoiceAudioSink {
     }
 }
 
+#[cfg(windows)]
 pub struct VoiceEngine {
     shared: Arc<SharedAudioState>,
     out_rate: u32,
@@ -152,6 +182,7 @@ pub struct VoiceEngine {
     pub status_message: String,
 }
 
+#[cfg(windows)]
 impl Drop for VoiceEngine {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
@@ -164,6 +195,7 @@ impl Drop for VoiceEngine {
     }
 }
 
+#[cfg(windows)]
 impl VoiceEngine {
     pub fn start(outgoing_tx: mpsc::Sender<VoicePayloadKind>) -> Self {
         Self::start_with_devices(outgoing_tx, None, None)
@@ -211,7 +243,7 @@ impl VoiceEngine {
         let mixer_thread = spawn_mixer_worker(Arc::clone(&shared), out_rate, mixer_rx).ok();
 
         let status_message = if notes.is_empty() {
-            "Audio aktif (Lock-Free SPSC + Sequence Jitter E2EE)".into()
+            "Audio active (Lock-Free SPSC + Sequence Jitter E2EE)".into()
         } else {
             notes.join(" | ")
         };
@@ -269,6 +301,7 @@ impl VoiceEngine {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn record_stream_error(
     shared: &SharedAudioState,
     kind: &str,
@@ -285,6 +318,7 @@ pub(crate) fn record_stream_error(
     flag.store(true, Ordering::Release);
 }
 
+#[cfg(windows)]
 impl VoiceEngine {
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
@@ -340,6 +374,17 @@ impl VoiceEngine {
 
     pub fn is_local_speaking(&self) -> bool {
         self.shared.local_speaking.load(Ordering::Relaxed)
+    }
+
+    pub fn any_activity(&self) -> bool {
+        if self.shared.local_speaking.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = self.shared.elapsed_ms();
+        self.shared.peer_slots.iter().any(|slot| {
+            slot.user_id.load(Ordering::Relaxed) != 0
+                && now.saturating_sub(slot.last_heard_ms.load(Ordering::Relaxed)) < 260
+        })
     }
 
     pub fn is_user_speaking(&self, user_id: UserId) -> bool {

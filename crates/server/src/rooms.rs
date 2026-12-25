@@ -2,6 +2,7 @@ use crate::audit::{SecurityAuditLog, SecurityEventKind};
 use crate::config::ServerLimits;
 use crate::rate_limit::TokenBucket;
 use crate::storage::ServerStorage;
+use crate::storage::StorageError;
 use cescord_crypto::e2ee_voice::{UdpVoiceReceiver, UdpVoiceSender};
 use cescord_crypto::identity::HybridServerIdentity;
 use cescord_proto::{
@@ -276,6 +277,7 @@ impl OutboundTx {
 }
 
 pub struct ConnectedClient {
+    pub conn_id: u64,
     pub profile: UserProfile,
     pub tx: OutboundTx,
     pub evict: Arc<ClientEvictSignal>,
@@ -354,9 +356,12 @@ pub struct SharedState {
     pub argon2_semaphore: Arc<Semaphore>,
     pub handshake_semaphore: Arc<Semaphore>,
     pub audit: SecurityAuditLog,
-    pub clients: RwLock<HashMap<u64, ConnectedClient>>,
+    /// Strict 1-to-1 active session map keyed by `UserId` (one account per device).
+    pub clients: RwLock<HashMap<UserId, ConnectedClient>>,
     pub udp_peers: RwLock<HashMap<u64, Arc<UdpPeerState>>>,
     pub udp_rooms: RwLock<HashMap<ChannelId, Vec<u64>>>,
+    /// Authoritative in-memory cache of existing voice channel IDs so `JoinVoice` never touches `redb`.
+    pub voice_channels: RwLock<std::collections::HashSet<ChannelId>>,
 }
 
 impl SharedState {
@@ -422,38 +427,53 @@ impl SharedState {
         self.clients.read().await.len()
     }
 
-    /// Deterministically merges active sessions for a user (highest `conn_id` wins status/presence;
-    /// highest `conn_id` currently in voice wins voice flags) so multi-session state never flickers.
-    fn overlay_live_sessions(user: &mut UserProfile, clients: &HashMap<u64, ConnectedClient>) {
-        let mut newest_conn: Option<(u64, &ConnectedClient)> = None;
-        let mut newest_voice: Option<(u64, &ConnectedClient)> = None;
-        for (&cid, c) in clients {
-            if c.profile.id != user.id {
-                continue;
-            }
-            if newest_conn.is_none_or(|(best_id, _)| cid > best_id) {
-                newest_conn = Some((cid, c));
-            }
-            if c.profile.voice_channel.is_some()
-                && newest_voice.is_none_or(|(best_id, _)| cid > best_id)
-            {
-                newest_voice = Some((cid, c));
-            }
-        }
-        if let Some((_, conn)) = newest_conn {
+    /// Overlays the single active session (if any) for `user` in O(1).
+    fn overlay_live_session(user: &mut UserProfile, clients: &HashMap<UserId, ConnectedClient>) {
+        if let Some(conn) = clients.get(&user.id) {
             user.online = true;
             user.role = conn.profile.role;
             user.status_line = conn.profile.status_line.clone();
             user.presence = conn.profile.presence;
-            if let Some((_, vconn)) = newest_voice {
-                user.voice_channel = vconn.profile.voice_channel;
-                user.muted = vconn.profile.muted;
-                user.deafened = vconn.profile.deafened;
-            } else {
-                user.voice_channel = None;
-                user.muted = conn.profile.muted;
-                user.deafened = conn.profile.deafened;
+            user.voice_channel = conn.profile.voice_channel;
+            user.muted = conn.profile.muted;
+            user.deafened = conn.profile.deafened;
+        }
+    }
+
+    pub async fn evict_existing_user_session(&self, user_id: UserId, reason: &str) {
+        let displaced = self.clients.write().await.remove(&user_id);
+        let removed_udp: Vec<(u64, Option<ChannelId>)> = {
+            let mut peers = self.udp_peers.write().await;
+            let sids: Vec<u64> = peers
+                .iter()
+                .filter(|(_, p)| p.user_id == user_id)
+                .map(|(&sid, _)| sid)
+                .collect();
+            sids.into_iter()
+                .filter_map(|sid| {
+                    let p = peers.remove(&sid)?;
+                    let cid = p.voice_channel();
+                    p.set_voice_channel(None);
+                    Some((sid, cid))
+                })
+                .collect()
+        };
+        if !removed_udp.is_empty() {
+            let mut rooms = self.udp_rooms.write().await;
+            for (sid, cid_opt) in removed_udp {
+                if let Some(cid) = cid_opt
+                    && let Some(list) = rooms.get_mut(&cid)
+                {
+                    list.retain(|&id| id != sid);
+                    if list.is_empty() {
+                        rooms.remove(&cid);
+                    }
+                }
             }
+        }
+        if let Some(old) = displaced {
+            let _ = old.tx.try_send(ControlServerFrame::Kicked(reason.into()));
+            old.evict.trigger();
         }
     }
 
@@ -466,7 +486,7 @@ impl SharedState {
             .unwrap_or_default();
         let clients = self.clients.read().await;
         for user in &mut base {
-            Self::overlay_live_sessions(user, &clients);
+            Self::overlay_live_session(user, &clients);
         }
         base
     }
@@ -479,7 +499,7 @@ impl SharedState {
                 .ok()?
                 .ok()??;
         let clients = self.clients.read().await;
-        Self::overlay_live_sessions(&mut profile, &clients);
+        Self::overlay_live_session(&mut profile, &clients);
         Some(profile)
     }
 
@@ -571,18 +591,11 @@ impl SharedState {
     /// Atomically evicts users from a deleted voice channel while holding `udp_rooms` write lock
     /// so concurrent `JoinVoice` cannot insert a zombie peer into the removed room.
     pub async fn evict_users_from_deleted_voice_channel(self: &Arc<Self>, channel_id: ChannelId) {
+        self.voice_channels.write().await.remove(&channel_id);
         let mut affected_users = Vec::new();
         {
             let mut rooms = self.udp_rooms.write().await;
-            let evicted_sids = rooms.remove(&channel_id).unwrap_or_default();
-            if !evicted_sids.is_empty() {
-                let peers = self.udp_peers.read().await;
-                for sid in evicted_sids {
-                    if let Some(p) = peers.get(&sid) {
-                        p.set_voice_channel(None);
-                    }
-                }
-            }
+            let _ = rooms.remove(&channel_id);
             let peers = self.udp_peers.read().await;
             for p in peers.values() {
                 if p.voice_channel() == Some(channel_id) {
@@ -593,9 +606,7 @@ impl SharedState {
             for c in clients.values_mut() {
                 if c.profile.voice_channel == Some(channel_id) {
                     c.profile.voice_channel = None;
-                    if !affected_users.contains(&c.profile.id) {
-                        affected_users.push(c.profile.id);
-                    }
+                    affected_users.push(c.profile.id);
                 }
             }
         }
@@ -607,77 +618,33 @@ impl SharedState {
     pub async fn kick_and_ban_user(
         self: &Arc<Self>,
         target_user_id: UserId,
+        actor_role: Role,
         actor_name: &str,
         reason: &str,
-    ) {
+    ) -> Result<(), StorageError> {
         let st = Arc::clone(self);
         let actor_owned = actor_name.to_string();
         let reason_owned = reason.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = st
-                .storage
-                .users()
-                .ban_user(target_user_id, &actor_owned, &reason_owned);
-            let _ = st.storage.users().revoke_user_sessions(target_user_id);
+        tokio::task::spawn_blocking(move || {
+            st.storage.users().ban_user_authorized(
+                target_user_id,
+                actor_role,
+                &actor_owned,
+                &reason_owned,
+            )?;
+            st.storage.users().revoke_user_sessions(target_user_id)?;
+            Ok::<_, StorageError>(())
         })
-        .await;
+        .await
+        .map_err(|e| StorageError::Redb(format!("Ban worker join error: {e}")))??;
 
         self.audit.record(
             SecurityEventKind::UserKicked,
             format!("UID {target_user_id} kicked & banned by {actor_name}: {reason}"),
         );
         let kicked_msg = format!("You were kicked and banned by {actor_name}: {reason}");
-        let victim_handles: Vec<(OutboundTx, Arc<ClientEvictSignal>)> = {
-            let mut clients = self.clients.write().await;
-            let keys: Vec<u64> = clients
-                .iter()
-                .filter(|(_, c)| c.profile.id == target_user_id)
-                .map(|(k, _)| *k)
-                .collect();
-            let mut handles = Vec::new();
-            for k in keys {
-                if let Some(c) = clients.remove(&k) {
-                    handles.push((c.tx, c.evict));
-                }
-            }
-            handles
-        };
-
-        let removed_sessions: Vec<(u64, Option<ChannelId>)> = {
-            let mut peers = self.udp_peers.write().await;
-            let sids: Vec<u64> = peers
-                .iter()
-                .filter(|(_, p)| p.user_id == target_user_id)
-                .map(|(&sid, _)| sid)
-                .collect();
-            sids.into_iter()
-                .filter_map(|sid| {
-                    let p = peers.remove(&sid)?;
-                    let cid = p.voice_channel();
-                    p.set_voice_channel(None);
-                    Some((sid, cid))
-                })
-                .collect()
-        };
-        if !removed_sessions.is_empty() {
-            let mut rooms = self.udp_rooms.write().await;
-            for (sid, cid_opt) in removed_sessions {
-                if let Some(cid) = cid_opt
-                    && let Some(list) = rooms.get_mut(&cid)
-                {
-                    list.retain(|&id| id != sid);
-                    if list.is_empty() {
-                        rooms.remove(&cid);
-                    }
-                }
-            }
-        }
-
-        // Never `.await` on victim channel: a stalled victim socket must never block a moderator.
-        for (tx, evict) in victim_handles {
-            let _ = tx.try_send(ControlServerFrame::Kicked(kicked_msg.clone()));
-            evict.trigger();
-        }
+        self.evict_existing_user_session(target_user_id, &kicked_msg)
+            .await;
 
         self.broadcast(ControlServerFrame::MemberKicked {
             user_id: target_user_id,
@@ -685,5 +652,6 @@ impl SharedState {
         })
         .await;
         self.broadcast_presence_delta(target_user_id).await;
+        Ok(())
     }
 }

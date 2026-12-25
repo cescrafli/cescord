@@ -17,7 +17,7 @@ pub struct EncryptedAttachmentRef {
 
 /// Plaintext chat message structure before E2EE ChaCha20-Poly1305 encryption.
 /// Never serialized directly on wire for user messages.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PlainChatContent {
     pub body: String,
     pub reply_to: Option<MessageId>,

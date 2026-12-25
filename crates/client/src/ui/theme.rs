@@ -140,4 +140,4 @@ pub fn current_process_ram_mb() -> f64 {
 }
 
 #[cfg(not(windows))]
-compile_error!("CesCord saat ini dikhususkan untuk platform Windows.");
+compile_error!("CesCord desktop client currently targets Windows exclusively.");

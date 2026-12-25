@@ -4,9 +4,11 @@ use crate::error::ProtoError;
 use crate::limits::{
     ATTACHMENT_CHUNK_SIZE, ATTACHMENT_DOWNLOAD_CHUNK_SIZE, ED25519_SIG_LEN, MAX_ADPCM_FRAME_BYTES,
     MAX_ATTACHMENT_BYTES, MAX_AUDIO_SAMPLE_RATE, MAX_AUTH_FRAME_LEN, MAX_BLOBS_PER_MESSAGE,
-    MAX_CIPHERTEXT_MSG_LEN, MAX_DISPLAY_NAME_LEN, MAX_INVITE_CODE_LEN, MAX_MEMBERS_PER_EPOCH,
-    MAX_NAME_LEN, MAX_PASSWORD_LEN, MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN,
-    MAX_RATCHET_STEPS_PER_EPOCH, MAX_REASON_LEN, MAX_SERVER_FRAME_LEN, MAX_STATUS_LINE_LEN,
+    MAX_CIPHERTEXT_MSG_LEN, MAX_DISPLAY_NAME_LEN, MAX_EPOCH_BATCH_LEN, MAX_ERROR_MSG_LEN,
+    MAX_HISTORY_BATCH_LEN, MAX_INVITE_CODE_LEN, MAX_MEMBERS_PER_EPOCH, MAX_NAME_LEN,
+    MAX_PASSWORD_LEN, MAX_PQC_KEY_LEN, MAX_PQC_SIG_LEN, MAX_PREAUTH_FRAME_LEN,
+    MAX_RATCHET_STEPS_PER_EPOCH, MAX_REACTIONS_PER_MSG, MAX_REASON_LEN, MAX_SERVER_FRAME_LEN,
+    MAX_SNAPSHOT_CHANNELS, MAX_SNAPSHOT_GUILDS, MAX_SNAPSHOT_USERS, MAX_STATUS_LINE_LEN,
     MAX_TOPIC_LEN, MAX_UDP_PACKET_LEN, MAX_USERNAME_LEN, MAX_WRAPPED_KEY_LEN,
     MIN_AUDIO_SAMPLE_RATE,
 };
@@ -209,18 +211,36 @@ pub fn validate_chat_payload(env: &EncryptedChatPayload) -> Result<(), ProtoErro
 }
 
 fn validate_stored_message_envelope(msg: &EncryptedChatMessage) -> Result<(), ProtoError> {
-    if let MessageBody::E2ee(ref env) = msg.payload {
-        validate_chat_payload(env)?;
-        if msg.edited_at_ms.is_some() {
-            if env.edit_revision == 0 {
+    check_char_bound(&msg.sender_name, MAX_DISPLAY_NAME_LEN, "sender_name")?;
+    if msg.reactions.len() > MAX_REACTIONS_PER_MSG {
+        return Err(ProtoError::InvalidControlFrame(
+            "message reaction count exceeds limit",
+        ));
+    }
+    for r in &msg.reactions {
+        if r.users.len() > MAX_MEMBERS_PER_EPOCH {
+            return Err(ProtoError::InvalidControlFrame(
+                "reaction user list exceeds member limit",
+            ));
+        }
+    }
+    match &msg.payload {
+        MessageBody::E2ee(env) => {
+            validate_chat_payload(env)?;
+            if msg.edited_at_ms.is_some() {
+                if env.edit_revision == 0 {
+                    return Err(ProtoError::InvalidChatPayload(
+                        "edited message must carry edit_revision >= 1",
+                    ));
+                }
+            } else if env.edit_revision != 0 {
                 return Err(ProtoError::InvalidChatPayload(
-                    "edited message must carry edit_revision >= 1",
+                    "new message must carry edit_revision == 0",
                 ));
             }
-        } else if env.edit_revision != 0 {
-            return Err(ProtoError::InvalidChatPayload(
-                "new message must carry edit_revision == 0",
-            ));
+        }
+        MessageBody::SystemNotice(text) => {
+            check_char_bound(text, MAX_ERROR_MSG_LEN, "system_notice")?;
         }
     }
     Ok(())
@@ -361,13 +381,88 @@ pub fn decode_client_frame(bytes: &[u8]) -> Result<ControlClientFrame, ProtoErro
 pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, ProtoError> {
     let frame: ControlServerFrame = decode_bounded(bytes, MAX_SERVER_FRAME_LEN)?;
     match &frame {
-        ControlServerFrame::AuthOk { snapshot, .. } => {
+        ControlServerFrame::AuthOk { user, snapshot, .. } => {
+            check_char_bound(&user.username, MAX_USERNAME_LEN, "user.username")?;
+            check_char_bound(
+                &user.display_name,
+                MAX_DISPLAY_NAME_LEN,
+                "user.display_name",
+            )?;
+            check_char_bound(&user.status_line, MAX_STATUS_LINE_LEN, "user.status_line")?;
+            check_char_bound(&snapshot.server_name, MAX_NAME_LEN, "snapshot.server_name")?;
+            if snapshot.guilds.len() > MAX_SNAPSHOT_GUILDS
+                || snapshot.channels.len() > MAX_SNAPSHOT_CHANNELS
+                || snapshot.users.len() > MAX_SNAPSHOT_USERS
+                || snapshot.peer_bundles.len() > MAX_SNAPSHOT_USERS
+                || snapshot.banned_users.len() > MAX_SNAPSHOT_USERS
+                || snapshot.active_channel_epochs.len() > MAX_SNAPSHOT_CHANNELS
+            {
+                return Err(ProtoError::InvalidControlFrame(
+                    "AuthOk snapshot collection exceeds protocol bounds",
+                ));
+            }
+            for g in &snapshot.guilds {
+                check_char_bound(&g.name, MAX_NAME_LEN, "guild.name")?;
+                check_char_bound(&g.motto, MAX_TOPIC_LEN, "guild.motto")?;
+                check_char_bound(&g.badge_text, 16, "guild.badge_text")?;
+            }
+            for ch in &snapshot.channels {
+                check_char_bound(&ch.category, MAX_NAME_LEN, "channel.category")?;
+                check_char_bound(&ch.name, MAX_NAME_LEN, "channel.name")?;
+                check_char_bound(&ch.topic, MAX_TOPIC_LEN, "channel.topic")?;
+            }
+            for u in &snapshot.users {
+                check_char_bound(&u.username, MAX_USERNAME_LEN, "user.username")?;
+                check_char_bound(&u.display_name, MAX_DISPLAY_NAME_LEN, "user.display_name")?;
+                check_char_bound(&u.status_line, MAX_STATUS_LINE_LEN, "user.status_line")?;
+            }
             for b in &snapshot.peer_bundles {
                 validate_public_keys(&b.keys)?;
                 if let Some(ref spk) = b.signed_prekey {
                     validate_signed_prekey(spk)?;
                 }
             }
+            for bu in &snapshot.banned_users {
+                check_char_bound(&bu.username, MAX_USERNAME_LEN, "banned.username")?;
+                check_char_bound(
+                    &bu.display_name,
+                    MAX_DISPLAY_NAME_LEN,
+                    "banned.display_name",
+                )?;
+                check_char_bound(&bu.reason, MAX_REASON_LEN, "banned.reason")?;
+                check_char_bound(&bu.banned_by, MAX_DISPLAY_NAME_LEN, "banned.banned_by")?;
+            }
+        }
+        ControlServerFrame::AuthError(msg)
+        | ControlServerFrame::ActionError(msg)
+        | ControlServerFrame::Kicked(msg) => {
+            check_char_bound(msg, MAX_ERROR_MSG_LEN, "server_error.message")?;
+        }
+        ControlServerFrame::BannedUsersUpdated(list) => {
+            if list.len() > MAX_SNAPSHOT_USERS {
+                return Err(ProtoError::InvalidControlFrame(
+                    "banned_users list exceeds protocol limit",
+                ));
+            }
+            for bu in list {
+                check_char_bound(&bu.username, MAX_USERNAME_LEN, "banned.username")?;
+                check_char_bound(
+                    &bu.display_name,
+                    MAX_DISPLAY_NAME_LEN,
+                    "banned.display_name",
+                )?;
+                check_char_bound(&bu.reason, MAX_REASON_LEN, "banned.reason")?;
+                check_char_bound(&bu.banned_by, MAX_DISPLAY_NAME_LEN, "banned.banned_by")?;
+            }
+        }
+        ControlServerFrame::PresenceDelta { user } => {
+            check_char_bound(&user.username, MAX_USERNAME_LEN, "user.username")?;
+            check_char_bound(
+                &user.display_name,
+                MAX_DISPLAY_NAME_LEN,
+                "user.display_name",
+            )?;
+            check_char_bound(&user.status_line, MAX_STATUS_LINE_LEN, "user.status_line")?;
         }
         ControlServerFrame::PeerBundleUpdated(b) => {
             validate_public_keys(&b.keys)?;
@@ -378,33 +473,60 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, ProtoErro
         ControlServerFrame::GroupEpochConfirmed(ep) => validate_v9_epoch_proposal(&ep.proposal)?,
         ControlServerFrame::EpochCollision {
             active_epoch: ep, ..
-        } => validate_epoch_proposal(&ep.proposal)?,
+        } => validate_v9_epoch_proposal(&ep.proposal)?,
         ControlServerFrame::ChannelEpochs { epochs, .. } => {
+            if epochs.len() > MAX_EPOCH_BATCH_LEN {
+                return Err(ProtoError::InvalidControlFrame(
+                    "ChannelEpochs batch exceeds limit",
+                ));
+            }
             for ep in epochs {
-                validate_epoch_proposal(&ep.proposal)?;
+                validate_v9_epoch_proposal(&ep.proposal)?;
             }
         }
         ControlServerFrame::DmOpened {
-            epochs, messages, ..
+            channel,
+            epochs,
+            messages,
+        } => {
+            check_char_bound(&channel.category, MAX_NAME_LEN, "channel.category")?;
+            check_char_bound(&channel.name, MAX_NAME_LEN, "channel.name")?;
+            check_char_bound(&channel.topic, MAX_TOPIC_LEN, "channel.topic")?;
+            if epochs.len() > MAX_EPOCH_BATCH_LEN || messages.len() > MAX_HISTORY_BATCH_LEN {
+                return Err(ProtoError::InvalidControlFrame(
+                    "DmOpened epoch or message batch exceeds limit",
+                ));
+            }
+            for ep in epochs {
+                validate_v9_epoch_proposal(&ep.proposal)?;
+            }
+            for m in messages {
+                validate_stored_message_envelope(m)?;
+            }
         }
-        | ControlServerFrame::OlderMessages {
+        ControlServerFrame::OlderMessages {
             epochs, messages, ..
         } => {
+            if epochs.len() > MAX_EPOCH_BATCH_LEN || messages.len() > MAX_HISTORY_BATCH_LEN {
+                return Err(ProtoError::InvalidControlFrame(
+                    "OlderMessages epoch or message batch exceeds limit",
+                ));
+            }
             for ep in epochs {
-                validate_epoch_proposal(&ep.proposal)?;
+                validate_v9_epoch_proposal(&ep.proposal)?;
             }
             for m in messages {
                 validate_stored_message_envelope(m)?;
             }
         }
         ControlServerFrame::MessageAdded(msg) => {
-            if let MessageBody::E2ee(ref env) = msg.payload {
-                validate_chat_payload(env)?;
-                if env.edit_revision != 0 {
-                    return Err(ProtoError::InvalidChatPayload(
-                        "MessageAdded must carry edit_revision == 0",
-                    ));
-                }
+            validate_stored_message_envelope(msg)?;
+            if let MessageBody::E2ee(ref env) = msg.payload
+                && env.edit_revision != 0
+            {
+                return Err(ProtoError::InvalidChatPayload(
+                    "MessageAdded must carry edit_revision == 0",
+                ));
             }
         }
         ControlServerFrame::MessageEdited {
@@ -423,6 +545,33 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ControlServerFrame, ProtoErro
                     "MessageEdited must carry edit_revision >= 1",
                 ));
             }
+        }
+        ControlServerFrame::ReactionUpdated { reactions, .. } => {
+            if reactions.len() > MAX_REACTIONS_PER_MSG {
+                return Err(ProtoError::InvalidControlFrame(
+                    "reaction list exceeds protocol limit",
+                ));
+            }
+            for r in reactions {
+                if r.users.len() > MAX_MEMBERS_PER_EPOCH {
+                    return Err(ProtoError::InvalidControlFrame(
+                        "reaction user list exceeds member limit",
+                    ));
+                }
+            }
+        }
+        ControlServerFrame::UserTyping { display_name, .. } => {
+            check_char_bound(display_name, MAX_DISPLAY_NAME_LEN, "typing.display_name")?;
+        }
+        ControlServerFrame::GuildCreated(g) => {
+            check_char_bound(&g.name, MAX_NAME_LEN, "guild.name")?;
+            check_char_bound(&g.motto, MAX_TOPIC_LEN, "guild.motto")?;
+            check_char_bound(&g.badge_text, 16, "guild.badge_text")?;
+        }
+        ControlServerFrame::ChannelCreated(ch) => {
+            check_char_bound(&ch.category, MAX_NAME_LEN, "channel.category")?;
+            check_char_bound(&ch.name, MAX_NAME_LEN, "channel.name")?;
+            check_char_bound(&ch.topic, MAX_TOPIC_LEN, "channel.topic")?;
         }
         ControlServerFrame::ScopedActionError { message, .. } => {
             check_char_bound(message, MAX_REASON_LEN, "scoped_action_error.message")?;

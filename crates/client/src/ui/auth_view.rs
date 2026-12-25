@@ -287,20 +287,105 @@ pub(crate) fn render_auth_screen(
                         );
                         if ctrl.auth_tab == AuthTab::Login {
                             ui.add_space(4.0);
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 26.0],
-                                    Button::new("Import Identity Backup (.cescord-id)")
-                                        .fill(BG_SECONDARY),
+                            ui.label(
+                                RichText::new(
+                                    "Enter your backup password in the PASSWORD field above to unlock a .cescord-id file.",
                                 )
-                                .clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("CesCord Identity Backup", &["cescord-id"])
-                                    .pick_file()
-                                && let Err(err) = ctrl.import_identity_backup_file(&path)
-                            {
-                                ctrl.banner_message = Some((err, true));
-                            }
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.horizontal(|ui| {
+                                let label = if ctrl.backup_import_busy {
+                                    "Importing Identity Backup..."
+                                } else {
+                                    "Import Identity Backup (.cescord-id)"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !ctrl.backup_import_busy,
+                                        Button::new(label)
+                                            .min_size(Vec2::new(
+                                                (ui.available_width()
+                                                    - if ctrl.backup_import_busy {
+                                                        24.0
+                                                    } else {
+                                                        0.0
+                                                    })
+                                                .max(180.0),
+                                                26.0,
+                                            ))
+                                            .fill(BG_SECONDARY),
+                                    )
+                                    .clicked()
+                                {
+                                    let addr = ctrl.server_addr_input.trim().to_string();
+                                    let uname = ctrl.username_input.trim().to_string();
+                                    if addr.is_empty()
+                                        || uname.is_empty()
+                                        || ctrl.password_input.is_empty()
+                                    {
+                                        ctrl.banner_message = Some((
+                                            "Enter Server Address, Username, and backup Password before importing.".into(),
+                                            true,
+                                        ));
+                                    } else {
+                                        let pw = zeroize::Zeroizing::new(ctrl.password_input.clone());
+                                        let data_root = ctrl.data_root.clone();
+                                        let store_opt = ctrl.trust_store.clone();
+                                        let tx = ctrl.event_tx.clone();
+                                        let wakeup = std::sync::Arc::clone(&ctrl.wakeup);
+                                        ctrl.backup_import_busy = true;
+                                        ctrl.rt.spawn(async move {
+                                            let Some(handle) = rfd::AsyncFileDialog::new()
+                                                .add_filter("CesCord Identity Backup", &["cescord-id"])
+                                                .pick_file()
+                                                .await
+                                            else {
+                                                let _ = tx.send(
+                                                    cescord_client_core::net::ClientEvent::AuthNotice {
+                                                        message: String::new(),
+                                                        is_err: false,
+                                                    },
+                                                );
+                                                cescord_client_core::notify_wakeup_slot(&wakeup);
+                                                return;
+                                            };
+                                            let path = handle.path().to_path_buf();
+                                            let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                                                let store = match store_opt {
+                                                    Some(s) => s,
+                                                    None => std::sync::Arc::new(
+                                                        cescord_client_core::store::TofuTrustStore::open(
+                                                            &data_root.join("client"),
+                                                        )?,
+                                                    ),
+                                                };
+                                                let bytes = cescord_client_core::core::read_bounded_attachment_file(&path, 4096)?;
+                                                let fp = store.get_pinned(&addr).ok().flatten();
+                                                store.import_identity_backup_into_store(&addr, fp.as_ref(), &uname, &pw, &bytes)?;
+                                                Ok(format!("Identity backup imported for @{uname}. You can now log in."))
+                                            })
+                                            .await
+                                            .map_err(|e| format!("Identity import worker error: {e}"))
+                                            .and_then(|r| r);
+                                            let (message, is_err) = match res {
+                                                Ok(ok_msg) => (ok_msg, false),
+                                                Err(err_msg) => (err_msg, true),
+                                            };
+                                            let _ = tx.send(
+                                                cescord_client_core::net::ClientEvent::AuthNotice {
+                                                    message,
+                                                    is_err,
+                                                },
+                                            );
+                                            cescord_client_core::notify_wakeup_slot(&wakeup);
+                                        });
+                                    }
+                                }
+                                if ctrl.backup_import_busy {
+                                    ui.spinner();
+                                }
+                            });
                         }
 
                         ui.add_space(10.0);

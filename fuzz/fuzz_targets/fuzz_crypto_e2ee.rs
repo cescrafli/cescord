@@ -27,6 +27,9 @@ fuzz_target!(|data: &[u8]| {
         let _ = unwrap_verified_epoch_proposal(verified, 1, &fp, &[spk_sec]);
     }
 
+    // Persistent ReceiverChainState exercising out-of-order skipped-key preview, commit, and eviction (0..96).
+    let init_ck = epoch_key.init_text_chain_key(1);
+    let mut chain = ReceiverChainState::new(init_ck);
     if let Ok(payload) = decode_bounded::<EncryptedChatPayload>(data, MAX_SERVER_FRAME_LEN) {
         let _ = open_chat_payload_stateless(epoch_key, pk, 1, ChatOpContext::New, &payload);
         let _ = open_chat_payload_stateless(
@@ -39,8 +42,6 @@ fuzz_target!(|data: &[u8]| {
             },
             &payload,
         );
-        let init_ck = epoch_key.init_text_chain_key(1);
-        let mut chain = ReceiverChainState::new(init_ck);
         let _ = open_chat_payload_ratcheted_live(
             epoch_key.channel_id,
             epoch_key.epoch,
@@ -50,6 +51,21 @@ fuzz_target!(|data: &[u8]| {
             &payload,
             &mut chain,
         );
+        // Probe synthetic out-of-order skip steps up to 96 across MAX_SKIPPED_RATCHET_KEYS.
+        for step in (0u64..96).step_by(24) {
+            let mut ooo = payload.clone();
+            ooo.sender_seq = step;
+            let _ = chain.preview_key(step);
+            let _ = open_chat_payload_ratcheted_live(
+                epoch_key.channel_id,
+                epoch_key.epoch,
+                pk,
+                1,
+                ChatOpContext::New,
+                &ooo,
+                &mut chain,
+            );
+        }
     }
 
     if let Ok(voice_pkt) = decode_bounded::<VoiceE2eePacket>(data, MAX_UDP_PACKET_LEN) {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,229 @@ fn workspace_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace root")
         .to_path_buf()
+}
+
+#[derive(Debug, Clone)]
+enum TomlVal {
+    Str(String),
+    Bool(bool),
+    Arr(Vec<TomlVal>),
+    InlineTable(BTreeMap<String, TomlVal>),
+    Other,
+}
+
+impl TomlVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            TomlVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            TomlVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[TomlVal]> {
+        match self {
+            TomlVal::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_dq {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if ch == '\'' {
+                in_sq = false;
+            }
+        } else {
+            match ch {
+                '"' => in_dq = true,
+                '\'' => in_sq = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn split_top_level(input: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth_br = 0i32;
+    let mut depth_cb = 0i32;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if in_dq {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            if ch == '\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_dq = true,
+            '\'' => in_sq = true,
+            '[' => depth_br += 1,
+            ']' => depth_br -= 1,
+            '{' => depth_cb += 1,
+            '}' => depth_cb -= 1,
+            c if c == sep && depth_br == 0 && depth_cb == 0 => {
+                out.push(&input[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn parse_toml_val(raw: &str) -> TomlVal {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return TomlVal::Str(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return TomlVal::Str(inner.to_string());
+    }
+    if s == "true" {
+        return TomlVal::Bool(true);
+    }
+    if s == "false" {
+        return TomlVal::Bool(false);
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let items = split_top_level(inner, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(parse_toml_val)
+            .collect();
+        return TomlVal::Arr(items);
+    }
+    if let Some(inner) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let mut map = BTreeMap::new();
+        for entry in split_top_level(inner, ',') {
+            let e = entry.trim();
+            if e.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = e.split_once('=') {
+                map.insert(k.trim().trim_matches('"').to_string(), parse_toml_val(v));
+            }
+        }
+        return TomlVal::InlineTable(map);
+    }
+    TomlVal::Other
+}
+
+fn parse_toml_sections(content: &str) -> BTreeMap<String, BTreeMap<String, TomlVal>> {
+    let mut sections: BTreeMap<String, BTreeMap<String, TomlVal>> = BTreeMap::new();
+    let mut cur = String::new();
+    let mut lines = content.lines().peekable();
+    while let Some(raw_line) = lines.next() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            cur = header.trim().to_string();
+            sections.entry(cur.clone()).or_default();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let mut val_buf = v.trim().to_string();
+            let mut open_br = val_buf.chars().filter(|&c| c == '[').count() as i32
+                - val_buf.chars().filter(|&c| c == ']').count() as i32;
+            while open_br > 0 {
+                let Some(next_raw) = lines.next() else {
+                    break;
+                };
+                let next_clean = strip_toml_comment(next_raw).trim();
+                open_br += next_clean.chars().filter(|&c| c == '[').count() as i32
+                    - next_clean.chars().filter(|&c| c == ']').count() as i32;
+                val_buf.push(' ');
+                val_buf.push_str(next_clean);
+            }
+            sections
+                .entry(cur.clone())
+                .or_default()
+                .insert(k.trim().to_string(), parse_toml_val(&val_buf));
+        }
+    }
+    sections
+}
+
+fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), String> {
+    let mut map = BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_ver: Option<String> = None;
+    let mut flush = |n: &mut Option<String>, v: &mut Option<String>| {
+        if let (Some(name), Some(ver)) = (n.take(), v.take()) {
+            let mut parts = ver.split('.');
+            let major = parts.next().unwrap_or("0");
+            let minor = parts.next().unwrap_or("0");
+            let key = if major == "0" {
+                format!("{major}.{minor}")
+            } else {
+                major.to_string()
+            };
+            map.insert((name, key), ver);
+        }
+    };
+    for line in content.lines() {
+        let t = line.trim();
+        if t == "[[package]]" {
+            flush(&mut cur_name, &mut cur_ver);
+        } else if let Some(rest) = t.strip_prefix("name = ") {
+            if let Some(s) = parse_toml_val(rest).as_str() {
+                cur_name = Some(s.to_string());
+            }
+        } else if let Some(rest) = t.strip_prefix("version = ")
+            && let Some(s) = parse_toml_val(rest).as_str()
+        {
+            cur_ver = Some(s.to_string());
+        }
+    }
+    flush(&mut cur_name, &mut cur_ver);
+    map
+}
+
+fn is_dependency_section(name: &str) -> bool {
+    name == "dependencies"
+        || name == "dev-dependencies"
+        || name == "build-dependencies"
+        || name == "workspace.dependencies"
+        || name.ends_with(".dependencies")
+        || name.ends_with(".dev-dependencies")
+        || name.ends_with(".build-dependencies")
 }
 
 #[test]
@@ -26,50 +250,106 @@ fn repo_policy_no_license_private_publish_and_no_wildcard_dependencies() {
         );
     }
 
-    let root_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
-    assert!(
-        root_toml.contains("publish = false"),
+    let root_content = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let root_toml = parse_toml_sections(&root_content);
+    let root_publish = root_toml
+        .get("workspace.package")
+        .and_then(|t| t.get("publish"))
+        .and_then(TomlVal::as_bool);
+    assert_eq!(
+        root_publish,
+        Some(false),
         "Root [workspace.package] must set `publish = false` so cargo-deny skips private crate license checks without a LICENSE file"
     );
 
-    let deny_toml = fs::read_to_string(root.join("deny.toml")).expect("read deny.toml");
-    assert!(
-        deny_toml.contains("allow-wildcard-paths = true"),
+    let deny_content = fs::read_to_string(root.join("deny.toml")).expect("read deny.toml");
+    let deny_toml = parse_toml_sections(&deny_content);
+    assert_eq!(
+        deny_toml
+            .get("bans")
+            .and_then(|t| t.get("allow-wildcard-paths"))
+            .and_then(TomlVal::as_bool),
+        Some(true),
         "deny.toml must set `allow-wildcard-paths = true` under [bans]"
     );
 
-    let manifests = [
-        root.join("Cargo.toml"),
-        root.join("crates/proto/Cargo.toml"),
-        root.join("crates/crypto/Cargo.toml"),
-        root.join("crates/server/Cargo.toml"),
-        root.join("crates/client-core/Cargo.toml"),
-        root.join("crates/client/Cargo.toml"),
-        root.join("fuzz/Cargo.toml"),
-    ];
+    let members = root_toml
+        .get("workspace")
+        .and_then(|t| t.get("members"))
+        .and_then(TomlVal::as_arr)
+        .expect("root [workspace].members array");
+    let mut manifests = vec![root.join("Cargo.toml")];
+    for m in members {
+        let rel = m.as_str().expect("workspace member string");
+        manifests.push(root.join(rel).join("Cargo.toml"));
+    }
+    manifests.push(root.join("fuzz/Cargo.toml"));
+
     for path in manifests {
         let content = fs::read_to_string(&path).expect("read manifest Cargo.toml");
+        let parsed = parse_toml_sections(&content);
         if path != root.join("Cargo.toml") {
+            let pkg = parsed.get("package").expect("crate [package] section");
+            let is_private = pkg.get("publish").and_then(TomlVal::as_bool) == Some(false)
+                || pkg.get("publish.workspace").and_then(TomlVal::as_bool) == Some(true);
             assert!(
-                content.contains("publish = false") || content.contains("publish.workspace = true"),
+                is_private,
                 "Crate manifest {} must disable publishing (`publish = false` / `publish.workspace = true`)",
                 path.display()
             );
         }
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.split('#').next().unwrap_or("").trim();
-            assert!(
-                !trimmed.contains("= \"*\""),
-                "Wildcard version dependency `*` forbidden in {}:{}",
-                path.display(),
-                idx + 1
-            );
-            if trimmed.contains('{') && trimmed.contains("path = \"") {
-                assert!(
-                    trimmed.contains("version = \""),
-                    "Path dependency without explicit version triggers cargo-deny wildcard error at {}:{}",
-                    path.display(),
-                    idx + 1
+        for (sec_name, table) in &parsed {
+            if !is_dependency_section(sec_name) {
+                continue;
+            }
+            for (dep_name, dep_val) in table {
+                match dep_val {
+                    TomlVal::Str(ver) => {
+                        assert_ne!(
+                            ver.trim(),
+                            "*",
+                            "Wildcard version dependency `*` forbidden for `{dep_name}` in {} [{sec_name}]",
+                            path.display()
+                        );
+                    }
+                    TomlVal::InlineTable(it) => {
+                        if let Some(ver) = it.get("version").and_then(TomlVal::as_str) {
+                            assert_ne!(
+                                ver.trim(),
+                                "*",
+                                "Wildcard version dependency `*` forbidden for `{dep_name}` in {} [{sec_name}]",
+                                path.display()
+                            );
+                        }
+                        if it.contains_key("path") {
+                            assert!(
+                                it.get("version")
+                                    .and_then(TomlVal::as_str)
+                                    .is_some_and(|v| !v.is_empty()),
+                                "Path dependency `{dep_name}` without explicit version triggers cargo-deny wildcard error in {} [{sec_name}]",
+                                path.display()
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let root_lock = root.join("Cargo.lock");
+    let fuzz_lock = root.join("fuzz/Cargo.lock");
+    if fuzz_lock.exists() {
+        let root_pkgs =
+            parse_lockfile_packages(&fs::read_to_string(&root_lock).expect("read Cargo.lock"));
+        let fuzz_pkgs =
+            parse_lockfile_packages(&fs::read_to_string(&fuzz_lock).expect("read fuzz/Cargo.lock"));
+        for (key, fuzz_ver) in &fuzz_pkgs {
+            if let Some(root_ver) = root_pkgs.get(key) {
+                assert_eq!(
+                    root_ver, fuzz_ver,
+                    "Lockfile drift for shared crate `{}` ({}): Cargo.lock={root_ver} vs fuzz/Cargo.lock={fuzz_ver}",
+                    key.0, key.1
                 );
             }
         }

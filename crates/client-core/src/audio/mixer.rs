@@ -34,7 +34,7 @@ pub fn spawn_mixer_worker(
     std::thread::Builder::new()
         .name("cescord-audio-mix".into())
         .spawn(move || mixer_loop(shared, out_rate, rx))
-        .map_err(|e| format!("Worker mixer gagal: {e}"))
+        .map_err(|e| format!("Mixer worker failed: {e}"))
 }
 
 fn mixer_loop(shared: Arc<SharedAudioState>, out_rate: u32, rx: Receiver<DecodedVoiceEvent>) {
@@ -82,11 +82,11 @@ fn mixer_loop(shared: Arc<SharedAudioState>, out_rate: u32, rx: Receiver<Decoded
                         VOICE_SAMPLE_RATE,
                         &mut in_resampled,
                     );
-                    state.jitter.push_sequenced(
-                        ev.sender_instance_id,
-                        ev.seq,
-                        in_resampled.clone(),
-                    );
+                    let owned_frame = std::mem::take(&mut in_resampled);
+                    state
+                        .jitter
+                        .push_sequenced(ev.sender_instance_id, ev.seq, owned_frame);
+                    in_resampled.reserve(VOICE_FRAME_SAMPLES * 2);
                 }
                 VoicePayloadKind::Soundboard(effect) => {
                     let now_inst = Instant::now();

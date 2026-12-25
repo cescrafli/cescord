@@ -23,79 +23,91 @@ async fn main() {
     let mut allow_open_registration = false;
     let mut limits = ServerLimits::default();
 
+    let parse_flag_val = |flag: &str, args: &[String], idx: &mut usize| -> String {
+        if *idx + 1 >= args.len() {
+            let _ = writeln!(std::io::stderr(), "Missing value for flag '{flag}'.");
+            std::process::exit(1);
+        }
+        let v = args[*idx + 1].clone();
+        *idx += 2;
+        v
+    };
+    let parse_flag_num = |flag: &str, args: &[String], idx: &mut usize| -> u64 {
+        let raw = parse_flag_val(flag, args, idx);
+        match raw.parse::<u64>() {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Invalid numeric value for '{flag}' ('{raw}'): {e}"
+                );
+                std::process::exit(1);
+            }
+        }
+    };
+
     let mut pos = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--tcp" if i + 1 < args.len() => {
-                bind_addr = args[i + 1].clone();
+            "--tcp" => {
+                bind_addr = parse_flag_val("--tcp", &args, &mut i);
                 has_tcp_flag = true;
-                i += 2;
             }
-            "--udp" if i + 1 < args.len() => {
-                udp_bind_arg = Some(args[i + 1].clone());
-                i += 2;
+            "--udp" => {
+                udp_bind_arg = Some(parse_flag_val("--udp", &args, &mut i));
             }
-            "--data" if i + 1 < args.len() => {
-                data_dir = PathBuf::from(&args[i + 1]);
+            "--data" => {
+                data_dir = PathBuf::from(parse_flag_val("--data", &args, &mut i));
                 has_data_flag = true;
-                i += 2;
             }
-            "--name" if i + 1 < args.len() => {
-                server_name = args[i + 1].clone();
-                i += 2;
+            "--name" => {
+                server_name = parse_flag_val("--name", &args, &mut i);
             }
-            "--max-connections" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    limits.max_connections = v.max(1);
-                }
-                i += 2;
+            "--max-connections" => {
+                limits.max_connections =
+                    (parse_flag_num("--max-connections", &args, &mut i) as usize).max(1);
             }
-            "--max-connections-per-ip" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    limits.max_connections_per_ip = v.max(1);
-                }
-                i += 2;
+            "--max-connections-per-ip" => {
+                limits.max_connections_per_ip =
+                    (parse_flag_num("--max-connections-per-ip", &args, &mut i) as usize).max(1);
             }
-            "--max-argon2" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    limits.max_argon2_concurrent = v.max(1);
-                }
-                i += 2;
+            "--max-argon2" => {
+                limits.max_argon2_concurrent =
+                    (parse_flag_num("--max-argon2", &args, &mut i) as usize).max(1);
             }
-            "--max-rate-limit-ips" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    limits.max_rate_limit_ips = v.max(64);
-                }
-                i += 2;
+            "--max-rate-limit-ips" => {
+                limits.max_rate_limit_ips =
+                    (parse_flag_num("--max-rate-limit-ips", &args, &mut i) as usize).max(64);
             }
-            "--udp-timeout-secs" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u64>() {
-                    limits.udp_stale_timeout_secs = v.max(5);
-                }
-                i += 2;
+            "--udp-timeout-secs" => {
+                limits.udp_stale_timeout_secs =
+                    parse_flag_num("--udp-timeout-secs", &args, &mut i).max(5);
             }
-            "--orphan-ttl-ms" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u64>() {
-                    limits.orphan_blob_ttl_ms = v.max(10_000);
-                }
-                i += 2;
+            "--orphan-ttl-ms" => {
+                limits.orphan_blob_ttl_ms =
+                    parse_flag_num("--orphan-ttl-ms", &args, &mut i).max(10_000);
             }
-            "--max-blob-disk-mb" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u64>() {
-                    limits.max_total_blob_disk_bytes = v.max(8) * 1024 * 1024;
-                }
-                i += 2;
+            "--max-blob-disk-mb" => {
+                limits.max_total_blob_disk_bytes =
+                    parse_flag_num("--max-blob-disk-mb", &args, &mut i)
+                        .max(8)
+                        .saturating_mul(1024 * 1024);
             }
-            "--invite-code" if i + 1 < args.len() => {
-                initial_invite_code = Some(args[i + 1].clone());
-                i += 2;
+            "--max-orphan-user-mb" => {
+                limits.max_orphan_blob_bytes_per_user =
+                    parse_flag_num("--max-orphan-user-mb", &args, &mut i)
+                        .max(4)
+                        .saturating_mul(1024 * 1024);
             }
-            "--max-upload-ram-mb" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    limits.max_global_upload_inflight_bytes = v.max(8) * 1024 * 1024;
-                }
-                i += 2;
+            "--invite-code" => {
+                initial_invite_code = Some(parse_flag_val("--invite-code", &args, &mut i));
+            }
+            "--max-upload-ram-mb" => {
+                limits.max_global_upload_inflight_bytes =
+                    (parse_flag_num("--max-upload-ram-mb", &args, &mut i) as usize)
+                        .max(8)
+                        .saturating_mul(1024 * 1024);
             }
             "--allow-open-registration" => {
                 allow_open_registration = true;
@@ -108,6 +120,10 @@ async fn main() {
             "--parent-stdin-watchdog" => {
                 parent_stdin_watchdog = true;
                 i += 1;
+            }
+            other if other.starts_with('-') => {
+                let _ = writeln!(std::io::stderr(), "Unknown command-line flag: '{other}'.");
+                std::process::exit(1);
             }
             other => {
                 pos.push(other.to_string());
@@ -155,7 +171,14 @@ async fn main() {
 
     let mut handle = match start_server(cfg).await {
         Ok(h) => h,
-        Err(err) if fallback_port => {
+        Err(err)
+            if fallback_port
+                && (err.contains("Failed to bind TCP") || err.contains("Failed to bind UDP"))
+                && (err.contains("10048")
+                    || err.contains("Address already in use")
+                    || err.contains("AddrInUse")
+                    || err.to_ascii_lowercase().contains("in use")) =>
+        {
             let fallback_cfg = ServerConfig {
                 tcp_bind: SocketAddr::new(tcp_bind.ip(), 0),
                 udp_bind: SocketAddr::new(udp_bind.ip(), 0),

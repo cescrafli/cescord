@@ -10,6 +10,7 @@ use ml_dsa::{
     SigningKey as PqSigningKey, VerifyingKey as PqVerifyingKey, signature::Verifier as _,
 };
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed, kem::KeyExport};
+use std::sync::Arc;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -168,11 +169,15 @@ impl HybridServerIdentity {
     }
 }
 
-/// Long-term E2EE user identity combining signing (`Ed25519 + ML-DSA-65`) and KEM (`X25519 + ML-KEM-768`).
-/// Secret signing/decapsulation keys are owned exclusively in `Box` allocations (zero `Arc` sharing)
-/// so every dropped clone zeroizes its private key material immediately.
+/// Long-term E2EE user identity combining signing (`Ed25519 + ML-DSA-65`) and v9 seed compatibility.
+/// `Clone` is O(1) via `Arc` without re-expanding `ML-DSA-65` matrices, and the inner secret drops
+/// and zeroizes deterministically once the last reference is released. Dead static KEM decapsulation
+/// keys are never cached in RAM.
+#[derive(Clone)]
+pub struct HybridUserIdentity(Arc<HybridUserIdentityInner>);
+
 #[derive(ZeroizeOnDrop)]
-pub struct HybridUserIdentity {
+struct HybridUserIdentityInner {
     ed_seed: [u8; 32],
     pq_seed: [u8; 32],
     x25519_seed: [u8; 32],
@@ -185,19 +190,6 @@ pub struct HybridUserIdentity {
     cached_ed_sk: Box<EdSigningKey>,
     #[zeroize(skip)]
     cached_pq_sk: Box<PqSigningKey<MlDsa65>>,
-    #[zeroize(skip)]
-    cached_mlkem_dk: Box<DecapsulationKey<MlKem768>>,
-}
-
-impl Clone for HybridUserIdentity {
-    fn clone(&self) -> Self {
-        Self::from_seeds(
-            self.ed_seed,
-            self.pq_seed,
-            self.x25519_seed,
-            self.mlkem_seed,
-        )
-    }
 }
 
 #[derive(Clone)]
@@ -206,7 +198,7 @@ struct CachedPubKeys(PublicIdentityKeys);
 impl std::fmt::Debug for HybridUserIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridUserIdentity")
-            .field("fingerprint", &format_fingerprint_short(&self.cached_fp))
+            .field("fingerprint", &format_fingerprint_short(&self.0.cached_fp))
             .finish_non_exhaustive()
     }
 }
@@ -225,17 +217,20 @@ impl HybridUserIdentity {
         let pq_vk = pq_sk.verifying_key().encode().as_slice().to_vec();
         let x25519_pk = X25519PublicKey::from(&X25519StaticSecret::from(x25519_seed)).to_bytes();
         let mlkem_s = MlKemSeed::try_from(mlkem_seed.as_slice()).expect("64-byte seed fits");
-        let mlkem_dk = DecapsulationKey::<MlKem768>::from_seed(mlkem_s);
-        let mlkem768_ek = mlkem_dk.encapsulation_key().to_bytes().as_slice().to_vec();
+        let mlkem_ek = DecapsulationKey::<MlKem768>::from_seed(mlkem_s)
+            .encapsulation_key()
+            .to_bytes()
+            .as_slice()
+            .to_vec();
 
         let pub_keys = PublicIdentityKeys {
             ed25519_vk: ed_vk,
             mldsa65_vk: pq_vk,
             x25519_pk,
-            mlkem768_ek,
+            mlkem768_ek: mlkem_ek,
         };
         let cached_fp = user_bundle_fingerprint(&pub_keys);
-        Self {
+        Self(Arc::new(HybridUserIdentityInner {
             ed_seed,
             pq_seed,
             x25519_seed,
@@ -244,8 +239,7 @@ impl HybridUserIdentity {
             cached_fp,
             cached_ed_sk: Box::new(ed_sk),
             cached_pq_sk: Box::new(pq_sk),
-            cached_mlkem_dk: Box::new(mlkem_dk),
-        }
+        }))
     }
 
     pub fn generate() -> Result<Self, CryptoError> {
@@ -259,10 +253,10 @@ impl HybridUserIdentity {
 
     pub fn to_secret_bytes(&self) -> Zeroizing<[u8; 160]> {
         let mut out = Zeroizing::new([0u8; 160]);
-        out[..32].copy_from_slice(&self.ed_seed);
-        out[32..64].copy_from_slice(&self.pq_seed);
-        out[64..96].copy_from_slice(&self.x25519_seed);
-        out[96..160].copy_from_slice(&self.mlkem_seed);
+        out[..32].copy_from_slice(&self.0.ed_seed);
+        out[32..64].copy_from_slice(&self.0.pq_seed);
+        out[64..96].copy_from_slice(&self.0.x25519_seed);
+        out[96..160].copy_from_slice(&self.0.mlkem_seed);
         out
     }
 
@@ -287,30 +281,28 @@ impl HybridUserIdentity {
         Ok(Self::from_seed_bytes(arr))
     }
 
-    pub fn x25519_secret(&self) -> X25519StaticSecret {
-        X25519StaticSecret::from(self.x25519_seed)
-    }
-
-    pub fn mlkem_decapsulation_key(&self) -> &DecapsulationKey<MlKem768> {
-        &self.cached_mlkem_dk
-    }
-
     pub fn public_keys(&self) -> PublicIdentityKeys {
-        self.cached_pub.0.clone()
+        self.0.cached_pub.0.clone()
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
-        self.cached_fp
+        self.0.cached_fp
     }
 
     pub fn sign_ed25519(&self, message: &[u8]) -> Vec<u8> {
-        self.cached_ed_sk.sign(message).to_bytes().to_vec()
+        self.0.cached_ed_sk.sign(message).to_bytes().to_vec()
     }
 
     /// Dual-signs a message using Classical Ed25519 AND Post-Quantum ML-DSA-65 without re-expanding seeds.
     pub fn sign_hybrid(&self, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let ed_sig = self.cached_ed_sk.sign(message).to_bytes().to_vec();
-        let pq_sig = self.cached_pq_sk.sign(message).encode().as_slice().to_vec();
+        let ed_sig = self.0.cached_ed_sk.sign(message).to_bytes().to_vec();
+        let pq_sig = self
+            .0
+            .cached_pq_sk
+            .sign(message)
+            .encode()
+            .as_slice()
+            .to_vec();
         (ed_sig, pq_sig)
     }
 }
@@ -468,6 +460,9 @@ impl HybridSignedPrekeySecret {
             return Err(CryptoError::InvalidKey("prekey_id must be >= 1"));
         }
         let created_at_ms = u64::from_le_bytes(arr[8..16].try_into().unwrap());
+        if created_at_ms == 0 {
+            return Err(CryptoError::InvalidKey("prekey created_at_ms must be > 0"));
+        }
         let mut x25519_seed = [0u8; 32];
         let mut mlkem_seed = [0u8; 64];
         x25519_seed.copy_from_slice(&arr[16..48]);
@@ -517,6 +512,9 @@ pub fn generate_signed_prekey(
     if prekey_id == 0 {
         return Err(CryptoError::InvalidKey("prekey_id must be >= 1"));
     }
+    if created_at_ms == 0 {
+        return Err(CryptoError::InvalidKey("created_at_ms must be > 0"));
+    }
     let secret = HybridSignedPrekeySecret::from_parts(
         prekey_id,
         created_at_ms,
@@ -534,6 +532,9 @@ pub fn verify_signed_prekey(
 ) -> Result<(), CryptoError> {
     if spk.prekey_id == 0 {
         return Err(CryptoError::InvalidKey("signed prekey has prekey_id 0"));
+    }
+    if spk.created_at_ms == 0 {
+        return Err(CryptoError::InvalidKey("signed prekey has created_at_ms 0"));
     }
     if spk.x25519_pk.iter().fold(0u8, |acc, &b| acc | b) == 0 {
         return Err(CryptoError::InvalidKey(

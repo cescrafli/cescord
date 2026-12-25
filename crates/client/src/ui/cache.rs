@@ -2,7 +2,6 @@ use crate::ui::markdown::build_markdown_layout;
 use cescord_proto::MessageId;
 use egui::text::LayoutJob;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 const MAX_TEXTURE_CACHE: usize = 48;
@@ -10,13 +9,16 @@ const MAX_MARKDOWN_CACHE: usize = 512;
 const MAX_HEIGHT_CACHE: usize = 2048;
 
 pub type RowHeightKey = (MessageId, Option<u64>, u32, bool, bool, u8, bool);
+type MarkdownCacheKey = (MessageId, [u8; 16], u32);
 
 #[derive(Default)]
 pub struct UiCaches {
     images: HashMap<[u8; 32], egui::TextureHandle>,
     image_order: VecDeque<[u8; 32]>,
-    markdown_jobs: HashMap<u64, Arc<LayoutJob>>,
+    markdown_jobs: HashMap<MarkdownCacheKey, Arc<LayoutJob>>,
+    markdown_order: VecDeque<MarkdownCacheKey>,
     pub row_heights: HashMap<RowHeightKey, f32>,
+    row_height_order: VecDeque<RowHeightKey>,
 }
 
 impl UiCaches {
@@ -48,20 +50,22 @@ impl UiCaches {
     }
 
     pub fn markdown_job(&mut self, msg_id: u64, body: &str, base_size: f32) -> Arc<LayoutJob> {
-        let mut h = DefaultHasher::new();
-        msg_id.hash(&mut h);
-        body.hash(&mut h);
-        base_size.to_bits().hash(&mut h);
-        let key = h.finish();
+        let digest = blake3::hash(body.as_bytes());
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&digest.as_bytes()[..16]);
+        let key = (msg_id, prefix, base_size.to_bits());
 
         if let Some(cached) = self.markdown_jobs.get(&key) {
             return Arc::clone(cached);
         }
 
-        if self.markdown_jobs.len() >= MAX_MARKDOWN_CACHE {
-            self.markdown_jobs.clear();
+        while self.markdown_order.len() >= MAX_MARKDOWN_CACHE {
+            if let Some(evicted) = self.markdown_order.pop_front() {
+                self.markdown_jobs.remove(&evicted);
+            }
         }
         let job = Arc::new(build_markdown_layout(body, base_size));
+        self.markdown_order.push_back(key);
         self.markdown_jobs.insert(key, Arc::clone(&job));
         job
     }
@@ -71,8 +75,13 @@ impl UiCaches {
     }
 
     pub fn record_row_height(&mut self, key: RowHeightKey, height: f32) {
-        if self.row_heights.len() >= MAX_HEIGHT_CACHE {
-            self.row_heights.clear();
+        if !self.row_heights.contains_key(&key) {
+            while self.row_height_order.len() >= MAX_HEIGHT_CACHE {
+                if let Some(evicted) = self.row_height_order.pop_front() {
+                    self.row_heights.remove(&evicted);
+                }
+            }
+            self.row_height_order.push_back(key);
         }
         self.row_heights.insert(key, height);
     }

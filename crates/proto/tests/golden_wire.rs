@@ -428,4 +428,104 @@ fn golden_wire_roundtrip_v9_frames_vectors_and_bounds() {
     let sec_bytes = encode_bounded(&s1, MAX_AUTH_FRAME_LEN).unwrap();
     assert_eq!(raw_bytes, sec_bytes);
     assert!(!format!("{s1:?}").contains("super-secret"));
+
+    // 7. v9.1 server-frame hardening: 4 MiB cap, prekey_id >= 1 on all epoch frames, & string/count bounds.
+    assert_eq!(MAX_SERVER_FRAME_LEN, 4 * 1024 * 1024);
+    let zero_pk_ep = cescord_proto::SignedGroupEpoch {
+        confirmed_at_ms: 1_700_000_000_000,
+        proposal: GroupEpochProposal {
+            channel_id: 2,
+            expected_prev_epoch: 0,
+            prev_epoch_hash: [0u8; 32],
+            new_epoch: 1,
+            proposer_id: 1,
+            proposer_fp: [1u8; 32],
+            roster_hash: [2u8; 32],
+            envelopes: vec![WrappedMemberKey {
+                recipient_id: 1,
+                recipient_fp: [1u8; 32],
+                recipient_prekey_id: 0,
+                sender_x25519_epk: [3u8; 32],
+                mlkem768_ct: vec![4u8; 1088],
+                wrapped_epoch_secret: vec![5u8; 48],
+            }],
+            ed25519_sig: vec![6u8; 64],
+            mldsa65_sig: vec![7u8; 3309],
+        },
+    };
+    let bad_ce = ControlServerFrame::ChannelEpochs {
+        channel_id: 2,
+        epochs: vec![zero_pk_ep.clone()],
+    };
+    assert!(matches!(
+        decode_server_frame(&encode_bounded(&bad_ce, MAX_SERVER_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidEpochProposal(_))
+    ));
+    let bad_col = ControlServerFrame::EpochCollision {
+        channel_id: 2,
+        active_epoch: zero_pk_ep,
+    };
+    assert!(matches!(
+        decode_server_frame(&encode_bounded(&bad_col, MAX_SERVER_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidEpochProposal(_))
+    ));
+
+    let bad_sender_msg = ControlServerFrame::MessageAdded(cescord_proto::EncryptedChatMessage {
+        id: 1,
+        channel_id: 2,
+        sender_id: 1,
+        sender_name: "A".repeat(100),
+        sender_color: [0; 3],
+        timestamp_unix_ms: 1_700_000_000_000,
+        edited_at_ms: None,
+        pinned: false,
+        payload: cescord_proto::MessageBody::SystemNotice("ok".into()),
+        reactions: vec![],
+    });
+    assert!(matches!(
+        decode_server_frame(&encode_bounded(&bad_sender_msg, MAX_SERVER_FRAME_LEN).unwrap()),
+        Err(ProtoError::FieldTooLong {
+            field: "sender_name",
+            ..
+        })
+    ));
+
+    let huge_auth_ok = ControlServerFrame::AuthOk {
+        user: UserProfile {
+            id: 1,
+            username: "cescr".into(),
+            display_name: "Cescr".into(),
+            role: Role::Owner,
+            duck_color: [245, 195, 65],
+            status_line: "ok".into(),
+            presence: PresenceStatus::Online,
+            online: true,
+            voice_channel: None,
+            muted: false,
+            deafened: false,
+        },
+        token: SecretToken::new([7u8; 32]),
+        snapshot: ServerSnapshot {
+            server_name: "Lab".into(),
+            guilds: (0..65)
+                .map(|id| cescord_proto::GuildInfo {
+                    id,
+                    name: "g".into(),
+                    motto: "m".into(),
+                    badge_text: "G".into(),
+                })
+                .collect(),
+            channels: vec![],
+            users: vec![],
+            peer_bundles: vec![],
+            active_channel_epochs: vec![],
+            banned_users: vec![],
+        },
+        udp_session_id: 42,
+        udp_port: 5555,
+    };
+    assert!(matches!(
+        decode_server_frame(&encode_bounded(&huge_auth_ok, MAX_SERVER_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidControlFrame(_))
+    ));
 }

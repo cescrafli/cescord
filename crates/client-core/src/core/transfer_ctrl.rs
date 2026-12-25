@@ -50,7 +50,10 @@ pub fn fail_pending_outgoing_for_channel(sess: &mut ActiveSession, cid: ChannelI
     let Some(queued) = sess.history.pending_outgoing.remove(&cid) else {
         return;
     };
-    if sess.ui.draft.is_empty() && sess.transfers.pending_attachment.is_none() {
+    if sess.selected_channel == cid
+        && sess.ui.draft.is_empty()
+        && sess.transfers.pending_attachment.is_none()
+    {
         for item in queued.into_iter().rev() {
             if let QueuedE2eeWrite::New {
                 backup: Some(b), ..
@@ -559,6 +562,7 @@ pub fn handle_bg_op_result(
             secrets,
             active_bundle,
             grace_count,
+            notice,
         } => {
             sess.e2ee.prekey_secrets = secrets;
             sess.e2ee.active_prekey = Some(active_bundle.clone());
@@ -571,16 +575,19 @@ pub fn handle_bg_op_result(
             {
                 bg_errors.push(err);
             } else {
-                sess.pending_banner_notice = Some(
+                sess.pending_banner_notice = Some(notice.unwrap_or_else(|| {
                     "Signed prekey rotated and published to the server (1 grace key kept for 24 hours)."
-                        .into(),
-                );
+                        .into()
+                }));
             }
         }
         BgOpResult::EpochCachePurged { removed } => {
             sess.pending_banner_notice = Some(format!(
                 "Local epoch key cache cleared ({removed} DPAPI entries removed)."
             ));
+        }
+        BgOpResult::Notice(msg) => {
+            sess.pending_banner_notice = Some(msg);
         }
         BgOpResult::Error(err) => bg_errors.push(err),
     }

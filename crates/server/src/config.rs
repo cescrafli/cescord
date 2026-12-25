@@ -64,7 +64,10 @@ impl ServerLimits {
             self.orphan_blob_ttl_ms = v.max(10_000);
         }
         if let Some(v) = read_env_parsed::<u64>("CESCORD_MAX_BLOB_DISK_MB") {
-            self.max_total_blob_disk_bytes = v.max(8) * 1024 * 1024;
+            self.max_total_blob_disk_bytes = v.max(8).saturating_mul(1024 * 1024);
+        }
+        if let Some(v) = read_env_parsed::<u64>("CESCORD_MAX_ORPHAN_USER_MB") {
+            self.max_orphan_blob_bytes_per_user = v.max(4).saturating_mul(1024 * 1024);
         }
         if let Some(v) = read_env_parsed::<u64>("CESCORD_PREAUTH_TIMEOUT_SECS") {
             self.preauth_timeout_secs = v.max(2);

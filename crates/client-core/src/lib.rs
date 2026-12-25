@@ -1,16 +1,19 @@
-#[cfg(not(windows))]
-compile_error!("CesCord targets Windows exclusively.");
-
 pub mod audio;
+#[cfg(windows)]
 pub mod core;
 pub mod markdown_parser;
+#[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
 pub mod store;
 
+#[cfg(windows)]
 use std::sync::{Arc, RwLock};
 
+#[cfg(windows)]
 pub type WakeupSlot = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
+#[cfg(windows)]
 pub fn notify_wakeup_slot(slot: &WakeupSlot) {
     if let Ok(guard) = slot.read()
         && let Some(cb) = guard.as_ref()

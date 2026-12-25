@@ -491,6 +491,7 @@ pub struct EncryptedTcpWriter<W> {
     inner: W,
     state: DirectionalStreamState,
     max_frame_len: usize,
+    write_buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
@@ -505,6 +506,7 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
             inner,
             state: DirectionalStreamState::new(cipher, chain_key, label),
             max_frame_len,
+            write_buf: Vec::with_capacity(4096),
         }
     }
 
@@ -530,17 +532,22 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
                 "ciphertext exceeds max size".into(),
             ));
         }
-        let mut framed = Vec::with_capacity(4 + ct.len());
-        framed.extend_from_slice(&(ct.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&ct);
+        self.write_buf.clear();
+        self.write_buf.reserve(4 + ct.len());
+        self.write_buf
+            .extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        self.write_buf.extend_from_slice(&ct);
         self.inner
-            .write_all(&framed)
+            .write_all(&self.write_buf)
             .await
             .map_err(|e| CryptoError::Io(format!("TCP write frame: {e}")))?;
         self.inner
             .flush()
             .await
             .map_err(|e| CryptoError::Io(format!("TCP flush: {e}")))?;
+        if self.write_buf.capacity() > 256 * 1024 {
+            self.write_buf.shrink_to(64 * 1024);
+        }
         Ok(())
     }
 }

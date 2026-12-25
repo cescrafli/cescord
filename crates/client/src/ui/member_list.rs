@@ -158,14 +158,19 @@ pub(crate) fn render_profile_popover(
                                     .size(10.0)
                                     .color(TEXT_MUTED),
                             );
-                            if !verified && ui.small_button("Mark Safety Number Verified").clicked()
+                            if !verified
+                                && ui.small_button("Mark Safety Number Verified").clicked()
+                                && let Err(err) = verify_peer_safety_number(sess, data_root, uid)
                             {
-                                let _ = verify_peer_safety_number(sess, data_root, uid);
+                                let _ = sess
+                                    .bg_tx
+                                    .send(cescord_client_core::core::BgOpResult::Error(err));
+                                sess.notify_wakeup();
                             }
                         }
                     } else if peer_conflict {
                         ui.label(
-                            RichText::new("PERINGATAN: Kunci Peer Berubah!")
+                            RichText::new("WARNING: Peer Key Changed!")
                                 .size(11.0)
                                 .strong()
                                 .color(STATUS_DND),

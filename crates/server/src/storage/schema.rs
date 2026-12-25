@@ -1,3 +1,4 @@
+use crate::storage::StorageError;
 use cescord_proto::{AttachmentMeta, ChannelId, PresenceStatus, Role, UserId, UserProfile};
 use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -85,8 +86,8 @@ pub struct StoredBlobRecord {
     pub created_unix_ms: u64,
 }
 
-pub fn encode_row<T: Serialize>(val: &T) -> Result<Vec<u8>, String> {
-    postcard::to_allocvec(val).map_err(|e| format!("Failed to serialize database row: {e}"))
+pub fn encode_row<T: Serialize>(val: &T) -> Result<Vec<u8>, StorageError> {
+    Ok(postcard::to_allocvec(val)?)
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -101,8 +102,8 @@ pub fn hex_blake3(hash: &[u8; 32]) -> String {
 }
 
 /// Generates a 128-bit CSPRNG invite code formatted as `XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`.
-pub fn generate_invite_code() -> Result<String, String> {
-    let raw = cescord_crypto::auth::random_bytes::<16>().map_err(|e| e.to_string())?;
+pub fn generate_invite_code() -> Result<String, StorageError> {
+    let raw = cescord_crypto::auth::random_bytes::<16>()?;
     let mut out = String::with_capacity(35);
     for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
         if idx > 0 {
@@ -116,13 +117,10 @@ pub fn generate_invite_code() -> Result<String, String> {
     Ok(out)
 }
 
-pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, String> {
-    let mut meta = write_txn
-        .open_table(META_TABLE)
-        .map_err(|e| e.to_string())?;
+pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, StorageError> {
+    let mut meta = write_txn.open_table(META_TABLE)?;
     let current = meta
-        .get(key)
-        .map_err(|e| e.to_string())?
+        .get(key)?
         .and_then(|g| {
             let bytes = g.value();
             (bytes.len() >= 8).then(|| {
@@ -134,9 +132,8 @@ pub fn alloc_id(write_txn: &redb::WriteTransaction, key: &str) -> Result<u64, St
         .unwrap_or(1);
     let next = current
         .checked_add(1)
-        .ok_or_else(|| format!("ID counter overflow for '{key}'."))?;
-    meta.insert(key, next.to_le_bytes().as_slice())
-        .map_err(|e| e.to_string())?;
+        .ok_or_else(|| StorageError::Validation(format!("ID counter overflow for '{key}'.")))?;
+    meta.insert(key, next.to_le_bytes().as_slice())?;
     Ok(current)
 }
 
@@ -158,11 +155,8 @@ pub fn read_total_blob_bytes(meta: &impl ReadableTable<&'static str, &'static [u
 pub fn write_total_blob_bytes(
     write_txn: &redb::WriteTransaction,
     bytes: u64,
-) -> Result<(), String> {
-    let mut meta = write_txn
-        .open_table(META_TABLE)
-        .map_err(|e| e.to_string())?;
-    meta.insert("total_blob_bytes", bytes.to_le_bytes().as_slice())
-        .map_err(|e| e.to_string())?;
+) -> Result<(), StorageError> {
+    let mut meta = write_txn.open_table(META_TABLE)?;
+    meta.insert("total_blob_bytes", bytes.to_le_bytes().as_slice())?;
     Ok(())
 }

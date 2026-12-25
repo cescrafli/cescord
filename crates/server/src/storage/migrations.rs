@@ -167,9 +167,11 @@ struct LegacyV7UserBundle {
 }
 
 /// Runs transactional `redb` schema setup and atomic `v2..=v8 -> v9` migrations, then seeds defaults.
-pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(), String> {
+/// Returns `Ok(true)` when pre-v9 blob tables were cleared so the caller can sweep legacy disk files.
+pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<bool, String> {
     let write_txn = db.begin_write().map_err(|e| e.to_string())?;
     let mut needs_seed = false;
+    let mut cleared_legacy_blobs = false;
 
     {
         let mut meta = write_txn
@@ -270,6 +272,7 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
             }
             None | Some(2..=8) => {
                 let from_ver = stored_version.unwrap_or(2);
+                cleared_legacy_blobs = true;
                 drop(meta);
                 migrate_to_v9(&write_txn, from_ver)?;
                 let mut meta2 = write_txn
@@ -327,7 +330,7 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<(
     }
 
     write_txn.commit().map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(cleared_legacy_blobs)
 }
 
 fn clear_table<K: redb::Key + 'static>(

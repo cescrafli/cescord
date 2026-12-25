@@ -14,6 +14,7 @@ use cescord_proto::{ServerSnapshot, UserId, UserProfile};
 use redb::Database;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -40,6 +41,7 @@ pub struct ServerStorage {
     server_name: String,
     max_orphan_blob_bytes_per_user: u64,
     max_total_blob_disk_bytes: u64,
+    blob_fs_locks: [Mutex<()>; 16],
 }
 
 impl ServerStorage {
@@ -47,7 +49,7 @@ impl ServerStorage {
         data_dir: &Path,
         server_name: String,
         orphan_blob_ttl_ms: u64,
-    ) -> Result<(Self, HybridServerIdentity), String> {
+    ) -> Result<(Self, HybridServerIdentity), StorageError> {
         Self::open_with_options(
             data_dir,
             server_name,
@@ -65,16 +67,16 @@ impl ServerStorage {
         initial_invite_code: Option<String>,
         max_orphan_blob_bytes_per_user: u64,
         max_total_blob_disk_bytes: u64,
-    ) -> Result<(Self, HybridServerIdentity), String> {
-        fs::create_dir_all(data_dir)
-            .map_err(|e| format!("Failed to create server data directory: {e}"))?;
+    ) -> Result<(Self, HybridServerIdentity), StorageError> {
+        fs::create_dir_all(data_dir)?;
         let attachments_dir = data_dir.join("attachments");
-        fs::create_dir_all(&attachments_dir)
-            .map_err(|e| format!("Failed to create attachments directory: {e}"))?;
+        fs::create_dir_all(&attachments_dir)?;
 
         let identity_path = data_dir.join("server_identity.key");
-        let identity = load_or_create_server_identity(&identity_path)?;
+        let identity =
+            load_or_create_server_identity(&identity_path).map_err(StorageError::Crypto)?;
 
+        let mut migrated_pre_v9 = false;
         let v9_path = data_dir.join("cescord_server_v9.redb");
         if !v9_path.exists() {
             let legacy_source = [
@@ -90,28 +92,42 @@ impl ServerStorage {
             .find(|p| p.exists());
 
             if let Some(src) = legacy_source {
-                let staging_path = data_dir.join("cescord_server_v9.redb.migrating");
+                let staging_path = data_dir.join(format!(
+                    "cescord_server_v9.redb.migrating.{}",
+                    std::process::id()
+                ));
                 let _ = fs::remove_file(&staging_path);
-                fs::copy(&src, &staging_path)
-                    .map_err(|e| format!("Failed to copy legacy database for v9 migration: {e}"))?;
-                let mig_res = (|| -> Result<(), String> {
-                    let staging_db = Database::create(&staging_path)
-                        .map_err(|e| format!("Failed to open staging redb v9: {e}"))?;
-                    ensure_migrated_and_seeded(&staging_db, &server_name)?;
+                fs::copy(&src, &staging_path)?;
+                let mig_res = (|| -> Result<(), StorageError> {
+                    let staging_db = Database::create(&staging_path)?;
+                    ensure_migrated_and_seeded(&staging_db, &server_name)
+                        .map_err(StorageError::Redb)?;
                     drop(staging_db);
-                    atomic_replace_file(&staging_path, &v9_path)
-                        .map_err(|e| format!("Failed to finalize redb v9 rename: {e}"))?;
+                    atomic_replace_file(&staging_path, &v9_path)?;
                     Ok(())
                 })();
                 if let Err(err) = mig_res {
                     let _ = fs::remove_file(&staging_path);
                     return Err(err);
                 }
+                migrated_pre_v9 = true;
             }
         }
 
-        let db = Database::create(&v9_path).map_err(|e| format!("Failed to open redb v9: {e}"))?;
-        ensure_migrated_and_seeded(&db, &server_name)?;
+        let db = Database::create(&v9_path)?;
+        let did_in_place_migration =
+            ensure_migrated_and_seeded(&db, &server_name).map_err(StorageError::Redb)?;
+        if (migrated_pre_v9 || did_in_place_migration)
+            && let Ok(entries) = fs::read_dir(&attachments_dir)
+        {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && (name.ends_with(".bin") || name.contains(".tmp"))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
 
         let storage = Self {
             db,
@@ -119,6 +135,7 @@ impl ServerStorage {
             server_name,
             max_orphan_blob_bytes_per_user,
             max_total_blob_disk_bytes,
+            blob_fs_locks: std::array::from_fn(|_| Mutex::new(())),
         };
         if let Some(code) = initial_invite_code {
             storage.users().set_invite_code(&code)?;
@@ -146,6 +163,7 @@ impl ServerStorage {
             attachments_dir: &self.attachments_dir,
             max_orphan_blob_bytes_per_user: self.max_orphan_blob_bytes_per_user,
             max_total_blob_disk_bytes: self.max_total_blob_disk_bytes,
+            blob_fs_locks: &self.blob_fs_locks,
         }
     }
 
@@ -159,7 +177,7 @@ impl ServerStorage {
         &self,
         for_user_id: UserId,
         live_users: Vec<UserProfile>,
-    ) -> Result<ServerSnapshot, String> {
+    ) -> Result<ServerSnapshot, StorageError> {
         let guilds = self.topology().list_guilds()?;
         let channels = self.topology().list_channels_for_user(for_user_id)?;
         let peer_bundles = self.users().list_all_bundles()?;
@@ -168,7 +186,7 @@ impl ServerStorage {
             .get_user_profile(for_user_id)?
             .is_some_and(|p| p.role.can_moderate_messages());
         let banned_users = if can_moderate {
-            self.users().list_banned_users().unwrap_or_default()
+            self.users().list_banned_users()?
         } else {
             Vec::new()
         };
@@ -316,10 +334,14 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
 
-    let tmp = path.with_extension("key.tmp");
+    let nonce = cescord_crypto::auth::random_bytes::<8>()
+        .map(u64::from_le_bytes)
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("key.tmp.{}.{nonce:016x}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
     let res = (|| -> std::io::Result<()> {
         let sddl_w: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
             .encode_utf16()
@@ -349,14 +371,14 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        // SAFETY: `tmp_w` and `sa` live across `CreateFileW`, and `sd` is freed immediately after.
+        // SAFETY: `CREATE_NEW` guarantees Win32 applies `lpSecurityDescriptor` on file creation.
         let handle = unsafe {
             CreateFileW(
                 tmp_w.as_ptr(),
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE,
                 0,
                 &sa,
-                CREATE_ALWAYS,
+                CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 ptr::null_mut(),
             )
@@ -483,6 +505,9 @@ fn seal_unix_server_identity(seed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> 
         return cescord_crypto::auth::seal_server_key_with_password(seed, pw.as_bytes())
             .map_err(|e| e.to_string());
     }
+    eprintln!(
+        "WARNING: CESCORD_SERVER_KEY_PASSPHRASE is not set; storing server_identity.key protected only by 0600 Unix permissions."
+    );
     let mut out = Zeroizing::new(Vec::with_capacity(UNIX_KEY_RAW_MAGIC.len() + seed.len()));
     out.extend_from_slice(UNIX_KEY_RAW_MAGIC);
     out.extend_from_slice(seed);

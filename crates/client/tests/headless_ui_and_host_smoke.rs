@@ -104,6 +104,8 @@ fn live_local_server_subprocess_ready_and_stdin_watchdog_exit() {
     cmd.args([
         "--tcp",
         "127.0.0.1:0",
+        "--udp",
+        "127.0.0.1:0",
         "--parent-stdin-watchdog",
         "--data",
         &watchdog_dir.to_string_lossy(),
@@ -187,9 +189,9 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         let c = alice_app.controller_mut();
         c.auth_tab = AuthTab::Register;
         c.username_input = "alice".into();
-        c.display_name_input = "Alice Bebek".into();
-        c.password_input = "super_aman_123".into();
-        c.password_confirm_input = "super_aman_123".into();
+        c.display_name_input = "Alice Duck".into();
+        c.password_input = "super_safe_123".into();
+        c.password_confirm_input = "super_safe_123".into();
         c.banner_message = None;
         c.start_local_server_and_connect();
     }
@@ -238,8 +240,8 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
     bob.begin_connect(
         AuthRequest::Register {
             username: "bob".into(),
-            display_name: "Bob Bebek".into(),
-            password: "bob_aman_123".into(),
+            display_name: "Bob Duck".into(),
+            password: "bob_safe_123".into(),
             invite_code,
             duck_color: [100, 180, 250],
         },
@@ -291,7 +293,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
     }
 
     if let SessionMode::Connected(ref mut sa) = alice_app.controller_mut().session {
-        sa.ui.draft = "**Halo** `rust` @bob@test.com \\*ok\\*\n```rs\nlet n = 5;\n```".into();
+        sa.ui.draft = "**Hello** `rust` @bob@test.com \\*ok\\*\n```rs\nlet n = 5;\n```".into();
         send_active_message(sa);
     }
 
@@ -367,7 +369,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         sa.ui.show_quick_switcher = true;
         sa.ui.show_create_guild = true;
         sa.ui.show_create_channel = true;
-        sa.ui.confirm_delete_channel = Some((2, "obrolan-umum".into()));
+        sa.ui.confirm_delete_channel = Some((2, "general-chat".into()));
     }
     render_frames(&mut alice_app, &ctx, 4);
 

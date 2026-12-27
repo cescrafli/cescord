@@ -373,9 +373,11 @@ pub fn render_message_row(
                                 *editing_message = Some((ch_id, msg.id));
                                 *editing_draft = msg.body.clone();
                             }
-                            let can_delete = msg.sender_id != 0
-                                && (msg.sender_id == me.id
-                                    || sender_role.is_some_and(|r| me.role.can_moderate_target(r)));
+                            let can_delete = msg.sender_id == me.id
+                                || me.role == cescord_proto::Role::Owner
+                                || (me.role == cescord_proto::Role::Moderator
+                                    && msg.sender_id != 0
+                                    && sender_role.is_none_or(|r| me.role.can_moderate_target(r)));
                             if can_delete
                                 && icon_button(
                                     ui,

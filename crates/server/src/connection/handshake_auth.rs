@@ -298,6 +298,24 @@ pub(super) async fn perform_handshake_and_auth(
         }
     };
 
+    // Serialize concurrent logins for the same account across eviction, UDP slot creation,
+    // snapshot build, `AuthOk` enqueue, and `state.clients` insertion.
+    let _login_guard = state.acquire_user_login_guard(user_profile.id).await;
+    let st_check = Arc::clone(&state);
+    let uid_check = user_profile.id;
+    let tok_check = zeroize::Zeroizing::new(*token.as_bytes());
+    let admissible = tokio::task::spawn_blocking(move || {
+        st_check
+            .storage
+            .users()
+            .verify_active_login_admissible(uid_check, &tok_check)
+    })
+    .await
+    .map_err(|e| format!("Login admissibility worker error: {e}"))?;
+    if let Err(err) = admissible {
+        return fail_auth_and_flush(out_tx, writer_task, err.user_message().to_string()).await;
+    }
+
     // Strict one-account-per-device takeover: evict any existing TCP/UDP session for this account
     // BEFORE registering the replacement session or sending AuthOk.
     state

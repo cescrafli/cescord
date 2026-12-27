@@ -78,13 +78,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
       - uses: taiki-e/install-action@cargo-fuzz
 
-      - name: Run coverage-guided libFuzzer across all 5 targets
+      - name: Generate seed corpus and run coverage-guided libFuzzer across all 5 targets
         run: |
           cd fuzz
+          CESCORD_EXPORT_CORPUS_DIR=corpus cargo test --lib export_seed_corpus_writes_valid_files_when_requested
           for t in fuzz_protocol fuzz_markdown fuzz_crypto_transport fuzz_crypto_e2ee fuzz_audio_codec; do
-            cargo fuzz run "$t" -- -runs=15000 -max_total_time=20
+            cargo fuzz run "$t" "corpus/$t" -- -runs=15000 -max_total_time=20
           done
 
   security-audit:

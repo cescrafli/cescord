@@ -1,9 +1,10 @@
 use crate::rooms::role_rank;
 use crate::storage::StorageError;
 use crate::storage::schema::{
-    BANNED_USERS_TABLE, META_TABLE, SESSIONS_TABLE, StoredBanRecord, StoredSession, StoredUser,
-    USER_BUNDLES_TABLE, USER_SESSIONS_TABLE, USERNAMES_TABLE, USERS_TABLE, alloc_id, encode_row,
-    generate_invite_code, now_unix_ms,
+    BANNED_USERS_TABLE, META_TABLE, SESSIONS_TABLE, StoredBanRecord, StoredPrekeyTimestamps,
+    StoredSession, StoredUser, USER_BUNDLES_TABLE, USER_PREKEY_TIMESTAMPS_TABLE,
+    USER_SESSIONS_TABLE, USERNAMES_TABLE, USERS_TABLE, alloc_id, encode_row, generate_invite_code,
+    now_unix_ms,
 };
 use cescord_crypto::auth::{
     hash_password, random_bytes, token_digest, verify_auth_proof, verify_password,
@@ -219,9 +220,18 @@ impl<'a> UsersRepo<'a> {
             usernames.insert(lower.as_str(), user_id)?;
             let mut bundles = write_txn.open_table(USER_BUNDLES_TABLE)?;
             bundles.insert(user_id, encode_row(&bundle)?.as_slice())?;
+            let pk_ts = StoredPrekeyTimestamps {
+                active_prekey_id: signed_prekey.prekey_id,
+                active_published_at_ms: now,
+                prev_prekey_id: None,
+                prev_retired_at_ms: None,
+            };
+            let mut pk_ts_tbl = write_txn.open_table(USER_PREKEY_TIMESTAMPS_TABLE)?;
+            pk_ts_tbl.insert(user_id, encode_row(&pk_ts)?.as_slice())?;
             drop(users);
             drop(usernames);
             drop(bundles);
+            drop(pk_ts_tbl);
             replace_user_session_tx(&write_txn, user_id, now)?
         };
         write_txn.commit()?;
@@ -292,7 +302,22 @@ impl<'a> UsersRepo<'a> {
         }
 
         let write_txn = self.db.begin_write()?;
-        let token = replace_user_session_tx(&write_txn, user_id, now_unix_ms())?;
+        let token = {
+            // Re-check ban status and user existence atomically in Phase 2 to prevent TOCTOU bypass.
+            let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(user_id)?.is_some() {
+                return Err(StorageError::Unauthorized(
+                    "Your account has been kicked and banned from this server.".into(),
+                ));
+            }
+            drop(banned);
+            let users = write_txn.open_table(USERS_TABLE)?;
+            if users.get(user_id)?.is_none() {
+                return Err(StorageError::Unauthorized("User record not found.".into()));
+            }
+            drop(users);
+            replace_user_session_tx(&write_txn, user_id, now_unix_ms())?
+        };
         write_txn.commit()?;
         Ok((stored.to_profile(true), token))
     }
@@ -386,6 +411,20 @@ impl<'a> UsersRepo<'a> {
 
         let write_txn = self.db.begin_write()?;
         let rotated = {
+            let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(sess.user_id)?.is_some() {
+                return Err(StorageError::Unauthorized(
+                    "Your account has been kicked and banned from this server.".into(),
+                ));
+            }
+            drop(banned);
+            let users = write_txn.open_table(USERS_TABLE)?;
+            if users.get(sess.user_id)?.is_none() {
+                return Err(StorageError::Unauthorized(
+                    "Account no longer exists.".into(),
+                ));
+            }
+            drop(users);
             let sessions_check = write_txn.open_table(SESSIONS_TABLE)?;
             if sessions_check.get(&t_digest)?.is_none() {
                 return Err(StorageError::Unauthorized(
@@ -409,6 +448,17 @@ impl<'a> UsersRepo<'a> {
     }
 
     pub fn ban_user_authorized(
+        &self,
+        target_user_id: UserId,
+        actor_role: Role,
+        actor_name: &str,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        self.ban_and_revoke_user_authorized(target_user_id, actor_role, actor_name, reason)
+    }
+
+    /// Atomically bans `target_user_id` and revokes all of their persisted sessions in one `write_txn`.
+    pub fn ban_and_revoke_user_authorized(
         &self,
         target_user_id: UserId,
         actor_role: Role,
@@ -442,8 +492,21 @@ impl<'a> UsersRepo<'a> {
                     "Cannot kick a user with equal or higher role.".into(),
                 ));
             }
+            drop(raw_t);
+            drop(users);
             let mut banned = write_txn.open_table(BANNED_USERS_TABLE)?;
             banned.insert(target_user_id, bytes.as_slice())?;
+            drop(banned);
+            let mut sessions = write_txn.open_table(SESSIONS_TABLE)?;
+            let mut user_sessions = write_txn.open_table(USER_SESSIONS_TABLE)?;
+            let old_digests: Vec<[u8; 32]> = user_sessions
+                .range((target_user_id, &[0u8; 32])..=(target_user_id, &[0xFFu8; 32]))?
+                .map(|res| res.map(|(k, _)| *k.value().1))
+                .collect::<Result<Vec<_>, _>>()?;
+            for d in old_digests {
+                user_sessions.remove((target_user_id, &d))?;
+                sessions.remove(&d)?;
+            }
         }
         write_txn.commit()?;
         Ok(())
@@ -544,16 +607,20 @@ impl<'a> UsersRepo<'a> {
         user_id: UserId,
         spk: SignedPrekeyBundle,
     ) -> Result<UserPublicBundle, StorageError> {
-        let write_txn = self.db.begin_write()?;
-        let updated = {
-            let mut bundles = write_txn.open_table(USER_BUNDLES_TABLE)?;
+        // Phase 1 (read-only): run ML-DSA-65 verification outside the global `redb` write lock.
+        let verified_keys = {
+            let read_txn = self.db.begin_read()?;
+            let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(user_id)?.is_some() {
+                return Err(StorageError::Unauthorized(
+                    "Banned accounts cannot rotate signed prekeys.".into(),
+                ));
+            }
+            let bundles = read_txn.open_table(USER_BUNDLES_TABLE)?;
             let raw = bundles.get(user_id)?.ok_or_else(|| {
                 StorageError::Validation("User identity bundle not found.".into())
             })?;
-            let mut bundle: UserPublicBundle = postcard::from_bytes(raw.value())?;
-            drop(raw);
-
-            verify_signed_prekey(&bundle.keys, &spk)?;
+            let bundle: UserPublicBundle = postcard::from_bytes(raw.value())?;
             if let Some(ref prev) = bundle.signed_prekey
                 && spk.prekey_id <= prev.prekey_id
             {
@@ -561,6 +628,62 @@ impl<'a> UsersRepo<'a> {
                     "New SignedPrekey must have a strictly higher prekey_id.".into(),
                 ));
             }
+            drop(raw);
+            drop(bundles);
+            drop(banned);
+            drop(read_txn);
+            verify_signed_prekey(&bundle.keys, &spk)?;
+            bundle.keys
+        };
+
+        // Phase 2 (write tx): re-verify ban status, key stability, and monotonicity atomically,
+        // and persist server-side receipt/retirement timestamps in `USER_PREKEY_TIMESTAMPS_TABLE`.
+        let now_ms = now_unix_ms();
+        let write_txn = self.db.begin_write()?;
+        let updated = {
+            let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(user_id)?.is_some() {
+                return Err(StorageError::Unauthorized(
+                    "Banned accounts cannot rotate signed prekeys.".into(),
+                ));
+            }
+            drop(banned);
+
+            let mut bundles = write_txn.open_table(USER_BUNDLES_TABLE)?;
+            let raw = bundles.get(user_id)?.ok_or_else(|| {
+                StorageError::Validation("User identity bundle not found.".into())
+            })?;
+            let mut bundle: UserPublicBundle = postcard::from_bytes(raw.value())?;
+            drop(raw);
+
+            if bundle.keys != verified_keys {
+                return Err(StorageError::Validation(
+                    "User identity keys changed while validating signed prekey.".into(),
+                ));
+            }
+            if let Some(ref prev) = bundle.signed_prekey
+                && spk.prekey_id <= prev.prekey_id
+            {
+                return Err(StorageError::Validation(
+                    "New SignedPrekey must have a strictly higher prekey_id.".into(),
+                ));
+            }
+
+            let mut pk_ts_tbl = write_txn.open_table(USER_PREKEY_TIMESTAMPS_TABLE)?;
+            let prev_active_id = pk_ts_tbl
+                .get(user_id)?
+                .and_then(|g| postcard::from_bytes::<StoredPrekeyTimestamps>(g.value()).ok())
+                .map(|ts| ts.active_prekey_id)
+                .or_else(|| bundle.signed_prekey.as_ref().map(|p| p.prekey_id));
+            let new_ts = StoredPrekeyTimestamps {
+                active_prekey_id: spk.prekey_id,
+                active_published_at_ms: now_ms,
+                prev_prekey_id: prev_active_id,
+                prev_retired_at_ms: prev_active_id.map(|_| now_ms),
+            };
+            pk_ts_tbl.insert(user_id, encode_row(&new_ts)?.as_slice())?;
+            drop(pk_ts_tbl);
+
             bundle.signed_prekey = Some(spk);
             bundle.key_version = bundle.key_version.saturating_add(1);
             bundles.insert(user_id, encode_row(&bundle)?.as_slice())?;
@@ -574,6 +697,37 @@ impl<'a> UsersRepo<'a> {
         let read_txn = self.db.begin_read()?;
         let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
         Ok(banned.get(user_id)?.is_some())
+    }
+
+    /// Re-verifies inside `UserLoginGuard` that the account is unbanned and that `token` is still
+    /// live in `SESSIONS_TABLE` (preventing concurrent dual-login races from storing a burned token).
+    pub fn verify_active_login_admissible(
+        &self,
+        user_id: UserId,
+        token: &[u8; 32],
+    ) -> Result<(), StorageError> {
+        let now = now_unix_ms();
+        let t_digest = token_digest(token);
+        let read_txn = self.db.begin_read()?;
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+        if banned.get(user_id)?.is_some() {
+            return Err(StorageError::Unauthorized(
+                "Your account has been kicked and banned from this server.".into(),
+            ));
+        }
+        let sessions = read_txn.open_table(SESSIONS_TABLE)?;
+        let Some(raw_sess) = sessions.get(&t_digest)? else {
+            return Err(StorageError::Unauthorized(
+                "Session was superseded or revoked by a newer login.".into(),
+            ));
+        };
+        let sess: StoredSession = postcard::from_bytes(raw_sess.value())?;
+        if sess.user_id != user_id || sess.expires_unix_ms < now {
+            return Err(StorageError::Unauthorized(
+                "Session is invalid or expired.".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_user_role(

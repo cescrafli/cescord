@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 const PREKEY_PUBLISH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Checks whether the server's snapshot advertises our current local `active_prekey` ID.
-/// If a restored `.cescord-id` backup lags behind the server's verified dual-signed prekey,
-/// performs a single authenticated fast-forward to `server_spk.prekey_id + 1`.
+/// If a local active prekey was imported from a `.cescord-id` backup or lags behind the server's
+/// verified dual-signed prekey, performs a single authenticated rotation/fast-forward to `base_id + 1`.
 pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[UserPublicBundle]) {
     let Some(local_spk) = sess.e2ee.active_prekey.clone() else {
         sess.e2ee.prekey_publish_confirmed = true;
@@ -19,85 +19,104 @@ pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[
         .find(|b| b.user_id == sess.me.id)
         .and_then(|b| b.signed_prekey.as_ref());
 
-    if let Some(server_spk) = server_spk_opt {
-        if server_spk.prekey_id == local_spk.prekey_id {
+    let needs_imported_rotation = sess.e2ee.active_is_imported;
+    if needs_imported_rotation || server_spk_opt.is_some_and(|s| s.prekey_id > local_spk.prekey_id)
+    {
+        if let Some(server_spk) = server_spk_opt
+            && server_spk.prekey_id > local_spk.prekey_id
+            && verify_signed_prekey(&sess.user_identity.public_keys(), server_spk).is_err()
+        {
+            sess.e2ee.prekey_recovery_halted = true;
             sess.e2ee.prekey_publish_confirmed = true;
-            sess.e2ee.last_prekey_publish_attempt = None;
+            sess.moderation.record_alert(
+                "SECURITY WARNING: Server advertised a higher signed prekey ID with an invalid self-signature. Automatic recovery halted.".into(),
+            );
             return;
         }
-        if server_spk.prekey_id > local_spk.prekey_id {
-            if verify_signed_prekey(&sess.user_identity.public_keys(), server_spk).is_err() {
-                sess.e2ee.prekey_recovery_halted = true;
-                sess.e2ee.prekey_publish_confirmed = true;
-                sess.moderation.record_alert(
-                    "SECURITY WARNING: Server advertised a higher signed prekey ID with an invalid self-signature. Automatic recovery halted.".into(),
-                );
-                return;
-            }
-            let Some(target_next_id) = server_spk.prekey_id.checked_add(1) else {
-                sess.e2ee.prekey_recovery_halted = true;
-                sess.e2ee.prekey_publish_confirmed = true;
-                sess.moderation.record_alert(
-                    "SECURITY WARNING: Server signed prekey ID overflowed u64. Automatic recovery halted.".into(),
-                );
-                return;
-            };
-            if sess.e2ee.prekey_fast_forwarded_once {
-                sess.e2ee.prekey_recovery_halted = true;
-                sess.e2ee.prekey_publish_confirmed = true;
-                let _ = sess.bg_tx.send(BgOpResult::Error(
-                    "Signed prekey fast-forward was rejected by the server. Automatic retries halted."
-                        .into(),
-                ));
-                sess.notify_wakeup();
-                return;
-            }
-            sess.e2ee.prekey_fast_forwarded_once = true;
-            sess.e2ee.prekey_publish_confirmed = false;
-            sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
+        let base_id = server_spk_opt.map_or(local_spk.prekey_id, |s| {
+            s.prekey_id.max(local_spk.prekey_id)
+        });
+        let Some(target_next_id) = base_id.checked_add(1) else {
+            sess.e2ee.prekey_recovery_halted = true;
+            sess.e2ee.prekey_publish_confirmed = true;
+            sess.moderation.record_alert(
+                "SECURITY WARNING: Server signed prekey ID overflowed u64. Automatic recovery halted.".into(),
+            );
+            return;
+        };
+        if sess.e2ee.prekey_fast_forwarded_once {
+            sess.e2ee.prekey_recovery_halted = true;
+            sess.e2ee.prekey_publish_confirmed = true;
+            let _ = sess.bg_tx.send(BgOpResult::Error(
+                "Signed prekey rotation after backup restore failed or was rejected by the server. Automatic retries halted."
+                    .into(),
+            ));
+            sess.notify_wakeup();
+            return;
+        }
+        sess.e2ee.prekey_fast_forwarded_once = true;
+        sess.e2ee.prekey_publish_confirmed = false;
+        sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
 
-            let Some(ref st) = sess.trust_store else {
-                sess.e2ee.prekey_recovery_halted = true;
-                return;
-            };
-            let store = Arc::clone(st);
-            let addr = sess.server_addr.clone();
-            let fp = sess.conn.server_fingerprint;
-            let uname = sess.me.username.clone();
-            let id = sess.user_identity.clone();
-            let tx = sess.bg_tx.clone();
-            let wakeup = Arc::clone(&sess.wakeup);
-            let now_ms = crate::unix_now_ms();
-            let old_id = local_spk.prekey_id;
-            sess.rt_handle.spawn_blocking(move || {
-                match store.ensure_or_rotate_prekeys_with_min_id(
-                    &addr,
-                    Some(&fp),
-                    &uname,
-                    &id,
-                    now_ms,
-                    true,
-                    Some(target_next_id),
-                ) {
-                    Ok(state) => {
-                        let new_id = state.active_bundle.prekey_id;
-                        let _ = tx.send(BgOpResult::PrekeyRotated {
-                            secrets: state.secrets,
-                            active_bundle: state.active_bundle,
-                            grace_count: state.grace_count,
-                            notice: Some(format!(
-                                "Older identity backup restored (prekey #{old_id} -> #{new_id}). Export a fresh .cescord-id backup in Settings."
-                            )),
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(BgOpResult::Error(e));
-                    }
-                }
-                crate::notify_wakeup_slot(&wakeup);
-            });
+        let Some(ref st) = sess.trust_store else {
+            sess.e2ee.prekey_recovery_halted = true;
+            sess.e2ee.prekey_publish_confirmed = true;
             return;
-        }
+        };
+        let store = Arc::clone(st);
+        let addr = sess.server_addr.clone();
+        let fp = sess.conn.server_fingerprint;
+        let uname = sess.me.username.clone();
+        let id = sess.user_identity.clone();
+        let tx = sess.bg_tx.clone();
+        let wakeup = Arc::clone(&sess.wakeup);
+        let now_ms = crate::unix_now_ms();
+        let old_id = local_spk.prekey_id;
+        let reason_label = if needs_imported_rotation
+            && !server_spk_opt.is_some_and(|s| s.prekey_id > local_spk.prekey_id)
+        {
+            "Imported identity backup prekey rotated"
+        } else {
+            "Older identity backup restored"
+        };
+        sess.rt_handle.spawn_blocking(move || {
+            match store.ensure_or_rotate_prekeys_with_min_id(
+                &addr,
+                Some(&fp),
+                &uname,
+                &id,
+                now_ms,
+                true,
+                Some(target_next_id),
+            ) {
+                Ok(state) => {
+                    let new_id = state.active_bundle.prekey_id;
+                    let _ = tx.send(BgOpResult::PrekeyRotated {
+                        secrets: state.secrets,
+                        active_bundle: state.active_bundle,
+                        active_is_imported: state.active_is_imported,
+                        imported_prekey_ids: state.imported_prekey_ids,
+                        grace_count: state.grace_count,
+                        notice: Some(format!(
+                            "{reason_label} (prekey #{old_id} -> #{new_id}). Export a fresh .cescord-id backup in Settings."
+                        )),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgOpResult::PrekeyFastForwardFailed(e));
+                }
+            }
+            crate::notify_wakeup_slot(&wakeup);
+        });
+        return;
+    }
+
+    if let Some(server_spk) = server_spk_opt
+        && server_spk.prekey_id == local_spk.prekey_id
+    {
+        sess.e2ee.prekey_publish_confirmed = true;
+        sess.e2ee.last_prekey_publish_attempt = None;
+        return;
     }
 
     sess.e2ee.prekey_publish_confirmed = false;
@@ -147,6 +166,8 @@ pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
                 let _ = tx.send(BgOpResult::PrekeyRotated {
                     secrets: state.secrets,
                     active_bundle: state.active_bundle,
+                    active_is_imported: state.active_is_imported,
+                    imported_prekey_ids: state.imported_prekey_ids,
                     grace_count: state.grace_count,
                     notice: None,
                 });

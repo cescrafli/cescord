@@ -48,6 +48,14 @@ impl ServerHandle {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn active_client_count(&self) -> usize {
+        self.state.active_client_count().await
+    }
+
+    pub async fn active_udp_peer_count(&self) -> usize {
+        self.state.udp_peers.read().await.len()
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
@@ -129,6 +137,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, String> 
         connection_semaphore: Arc::new(Semaphore::new(max_conns)),
         argon2_semaphore: Arc::new(Semaphore::new(max_argon2)),
         handshake_semaphore: Arc::new(Semaphore::new(max_handshakes)),
+        user_login_locks: Arc::new(StdMutex::new(HashMap::new())),
         audit: SecurityAuditLog::with_jsonl_file(audit_path),
         clients: RwLock::new(HashMap::new()),
         udp_peers: RwLock::new(HashMap::new()),

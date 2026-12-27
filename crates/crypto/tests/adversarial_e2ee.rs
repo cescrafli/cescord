@@ -694,12 +694,14 @@ fn peer_tofu_directory_blocks_key_substitution_and_prekey_rollback() {
     let (_, spk2) = generate_signed_prekey(&bob1, 2, NOW_MS + 1000).unwrap();
 
     let mut dir = PeerTrustDirectory::default();
-    let d1 = dir.ingest_bundle(UserPublicBundle {
-        user_id: 2,
-        key_version: 1,
-        keys: bob1.public_keys(),
-        signed_prekey: Some(spk2),
-    });
+    let d1 = dir
+        .ingest_bundle(UserPublicBundle {
+            user_id: 2,
+            key_version: 1,
+            keys: bob1.public_keys(),
+            signed_prekey: Some(spk2),
+        })
+        .unwrap();
     assert_eq!(d1, TofuDecision::FirstUsePin);
     assert_eq!(dir.get_verified_prekey(2).unwrap().prekey_id, 2);
 
@@ -710,7 +712,8 @@ fn peer_tofu_directory_blocks_key_substitution_and_prekey_rollback() {
             key_version: 1,
             keys: bob1.public_keys(),
             signed_prekey: Some(spk1),
-        }),
+        })
+        .unwrap(),
         TofuDecision::VerifiedMatch
     );
     assert_eq!(
@@ -719,12 +722,14 @@ fn peer_tofu_directory_blocks_key_substitution_and_prekey_rollback() {
         "stale prekey downgrade must be ignored"
     );
 
-    let d2 = dir.ingest_bundle(UserPublicBundle {
-        user_id: 2,
-        key_version: 2,
-        keys: bob2.public_keys(),
-        signed_prekey: None,
-    });
+    let d2 = dir
+        .ingest_bundle(UserPublicBundle {
+            user_id: 2,
+            key_version: 2,
+            keys: bob2.public_keys(),
+            signed_prekey: None,
+        })
+        .unwrap();
     assert!(matches!(d2, TofuDecision::KeyMismatch { .. }));
     assert!(dir.has_conflict(2));
     assert!(dir.get_verified_keys(2).is_err());
@@ -1021,7 +1026,8 @@ fn v9_1_pruned_install_lru_eviction_zero_argon_check_and_tofu_prekey_preserve() 
             key_version: 1,
             keys: bob.public_keys(),
             signed_prekey: Some(bob_spk.clone()),
-        }),
+        })
+        .unwrap(),
         TofuDecision::FirstUsePin
     );
     assert_eq!(
@@ -1030,8 +1036,63 @@ fn v9_1_pruned_install_lru_eviction_zero_argon_check_and_tofu_prekey_preserve() 
             key_version: 2,
             keys: bob.public_keys(),
             signed_prekey: None,
-        }),
+        })
+        .unwrap(),
         TofuDecision::VerifiedMatch
     );
     assert_eq!(dir.get_verified_prekey(2).unwrap().prekey_id, 3);
+
+    // Exact re-broadcast of the same prekey_id is idempotent.
+    assert_eq!(
+        dir.ingest_bundle(UserPublicBundle {
+            user_id: 2,
+            key_version: 2,
+            keys: bob.public_keys(),
+            signed_prekey: Some(bob_spk.clone()),
+        })
+        .unwrap(),
+        TofuDecision::VerifiedMatch
+    );
+
+    // Conflicting prekey keys under the same prekey_id must be rejected without overwriting.
+    let (_, bob_spk_equiv) = generate_signed_prekey(&bob, 3, NOW_MS + 500).unwrap();
+    assert!(
+        dir.ingest_bundle(UserPublicBundle {
+            user_id: 2,
+            key_version: 3,
+            keys: bob.public_keys(),
+            signed_prekey: Some(bob_spk_equiv),
+        })
+        .is_err()
+    );
+    assert_eq!(dir.get_verified_prekey(2).unwrap(), &bob_spk);
+
+    // Invalid Curve25519 / ML-KEM-768 keys must be rejected without pinning.
+    let mallory = HybridUserIdentity::generate().unwrap();
+    let mut bad_keys = mallory.public_keys();
+    bad_keys.x25519_pk = [0u8; 32];
+    assert!(
+        dir.ingest_bundle(UserPublicBundle {
+            user_id: 99,
+            key_version: 1,
+            keys: bad_keys,
+            signed_prekey: None,
+        })
+        .is_err()
+    );
+    assert!(dir.get_verified_fp(99).is_none());
+    assert!(dir.get_verified_keys(99).is_err());
+
+    let mut bad_kem = mallory.public_keys();
+    bad_kem.mlkem768_ek = vec![0xFF; bad_kem.mlkem768_ek.len()];
+    assert!(
+        dir.ingest_bundle(UserPublicBundle {
+            user_id: 100,
+            key_version: 1,
+            keys: bad_kem,
+            signed_prekey: None,
+        })
+        .is_err()
+    );
+    assert!(dir.get_verified_fp(100).is_none());
 }

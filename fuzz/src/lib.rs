@@ -101,7 +101,6 @@ impl Prng {
     }
 }
 
-#[cfg(windows)]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
@@ -111,8 +110,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-#[cfg(windows)]
-fn default_seeds() -> Vec<Vec<u8>> {
+pub fn default_seeds() -> Vec<Vec<u8>> {
     use cescord_crypto::e2ee_text::{ChatOpContext, seal_chat_payload};
     use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceSender, seal_voice_e2ee};
     use cescord_crypto::transport::{
@@ -485,7 +483,27 @@ where
     println!("[fuzz/{target_name}] OK: {runs} runs passed without panic (seed={seed})");
 }
 
-#[cfg(all(windows, test))]
+pub fn write_seed_corpus(base_dir: &std::path::Path) -> std::io::Result<usize> {
+    let seeds = default_seeds();
+    let targets = [
+        "fuzz_protocol",
+        "fuzz_markdown",
+        "fuzz_crypto_transport",
+        "fuzz_crypto_e2ee",
+        "fuzz_audio_codec",
+    ];
+    for target in targets {
+        let dir = base_dir.join(target);
+        std::fs::create_dir_all(&dir)?;
+        for s in &seeds {
+            let path = dir.join(format!("seed-{:016x}.bin", fnv1a_64(s)));
+            std::fs::write(path, s)?;
+        }
+    }
+    Ok(seeds.len())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cescord_crypto::e2ee_text::{
@@ -588,5 +606,32 @@ mod tests {
             tcp_ok,
             "fuzz_crypto_transport TCP seed must decrypt cleanly"
         );
+    }
+
+    #[test]
+    fn export_seed_corpus_writes_valid_files_when_requested() {
+        let target_dir = match std::env::var_os("CESCORD_EXPORT_CORPUS_DIR") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                std::env::temp_dir().join(format!("cescord_fuzz_corpus_{}", std::process::id()))
+            }
+        };
+        let written = write_seed_corpus(&target_dir).expect("write fuzz seed corpus");
+        assert!(written > 10);
+        for target in [
+            "fuzz_protocol",
+            "fuzz_markdown",
+            "fuzz_crypto_transport",
+            "fuzz_crypto_e2ee",
+            "fuzz_audio_codec",
+        ] {
+            let count = std::fs::read_dir(target_dir.join(target))
+                .expect("read target corpus dir")
+                .count();
+            assert_eq!(count, written);
+        }
+        if std::env::var_os("CESCORD_EXPORT_CORPUS_DIR").is_none() {
+            let _ = std::fs::remove_dir_all(&target_dir);
+        }
     }
 }

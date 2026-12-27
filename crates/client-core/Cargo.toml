@@ -14,7 +14,7 @@ blake3.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time", "fs", "io-util", "macros"] }
 redb.workspace = true
 cpal.workspace = true
 image.workspace = true

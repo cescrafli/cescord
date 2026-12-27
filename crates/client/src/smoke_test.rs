@@ -71,8 +71,8 @@ impl CesCordSmokeApp {
             c.auth_tab = AuthTab::Register;
             c.username_input = "smoke_alice".into();
             c.display_name_input = "Smoke Alice".into();
-            c.password_input = "smoke_aman_123".into();
-            c.password_confirm_input = "smoke_aman_123".into();
+            c.password_input = "smoke_safe_123".into();
+            c.password_confirm_input = "smoke_safe_123".into();
         }
         let bob = AppController::new(rt, bob_dir.clone());
         Self {

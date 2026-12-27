@@ -108,7 +108,7 @@ fn estimate_server_frame_bytes(frame: &ControlServerFrame) -> usize {
         ControlServerFrame::AuthOk { snapshot, .. } => {
             2048 + snapshot.channels.len() * 160
                 + snapshot.users.len() * 192
-                + snapshot.peer_bundles.len() * 3200
+                + snapshot.peer_bundles.len() * 7800
         }
         ControlServerFrame::MessageAdded(m) => 64 + estimate_msg_bytes(m),
         ControlServerFrame::MessageEdited { envelope, .. } => 3584 + envelope.ciphertext.len(),
@@ -344,6 +344,25 @@ impl UdpPeerState {
     }
 }
 
+pub struct UserLoginGuard {
+    locks: Arc<StdMutex<HashMap<UserId, Arc<tokio::sync::Mutex<()>>>>>,
+    user_id: UserId,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for UserLoginGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(mut map) = self.locks.lock()
+            && map
+                .get(&self.user_id)
+                .is_some_and(|entry| Arc::strong_count(entry) == 1)
+        {
+            map.remove(&self.user_id);
+        }
+    }
+}
+
 pub struct SharedState {
     pub storage: ServerStorage,
     pub identity: HybridServerIdentity,
@@ -355,6 +374,7 @@ pub struct SharedState {
     pub connection_semaphore: Arc<Semaphore>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub handshake_semaphore: Arc<Semaphore>,
+    pub user_login_locks: Arc<StdMutex<HashMap<UserId, Arc<tokio::sync::Mutex<()>>>>>,
     pub audit: SecurityAuditLog,
     /// Strict 1-to-1 active session map keyed by `UserId` (one account per device).
     pub clients: RwLock<HashMap<UserId, ConnectedClient>>,
@@ -365,6 +385,26 @@ pub struct SharedState {
 }
 
 impl SharedState {
+    /// Serializes concurrent login/eviction/insert flows for the same `UserId`.
+    /// Lock order invariant: acquire `UserLoginGuard` before `clients`/`udp_peers`/`udp_rooms`.
+    pub async fn acquire_user_login_guard(&self, user_id: UserId) -> UserLoginGuard {
+        let lock = {
+            let mut map = self
+                .user_login_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(user_id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let guard = lock.lock_owned().await;
+        UserLoginGuard {
+            locks: Arc::clone(&self.user_login_locks),
+            user_id,
+            guard: Some(guard),
+        }
+    }
     pub fn try_acquire_ip_slot(&self, ip: IpAddr) -> Option<IpConnectionGuard> {
         let cap = self.limits.max_connections_per_ip.max(1);
         let mut map = self.active_ips.lock().ok()?;
@@ -622,18 +662,18 @@ impl SharedState {
         actor_name: &str,
         reason: &str,
     ) -> Result<(), StorageError> {
+        // Serialize against in-flight logins so a user banned mid-handshake cannot insert into `clients`.
+        let _login_guard = self.acquire_user_login_guard(target_user_id).await;
         let st = Arc::clone(self);
         let actor_owned = actor_name.to_string();
         let reason_owned = reason.to_string();
         tokio::task::spawn_blocking(move || {
-            st.storage.users().ban_user_authorized(
+            st.storage.users().ban_and_revoke_user_authorized(
                 target_user_id,
                 actor_role,
                 &actor_owned,
                 &reason_owned,
-            )?;
-            st.storage.users().revoke_user_sessions(target_user_id)?;
-            Ok::<_, StorageError>(())
+            )
         })
         .await
         .map_err(|e| StorageError::Redb(format!("Ban worker join error: {e}")))??;

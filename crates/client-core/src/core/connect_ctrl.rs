@@ -1,5 +1,5 @@
 use crate::core::state::{AppController, AuthTab, SessionMode};
-use crate::net::{AuthRequest, ClientEvent, connect_client, spawn_local_server};
+use crate::net::{AuthRequest, ClientEvent, ConnectError, connect_client, spawn_local_server};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -156,7 +156,7 @@ impl AppController {
         let wakeup = Arc::clone(&self.wakeup);
         self.backup_import_busy = true;
         self.rt.spawn_blocking(move || {
-            let res = (|| -> Result<String, String> {
+            let res = (|| -> Result<(String, Arc<crate::store::TofuTrustStore>), String> {
                 let store = match store_opt {
                     Some(s) => s,
                     None => Arc::new(crate::store::TofuTrustStore::open(
@@ -169,15 +169,20 @@ impl AppController {
                 )?;
                 let fp = store.get_pinned(&addr).ok().flatten();
                 store.import_identity_backup_into_store(&addr, fp.as_ref(), &uname, &pw, &bytes)?;
-                Ok(format!(
-                    "Identity backup imported for @{uname}. You can now log in."
+                Ok((
+                    format!("Identity backup imported for @{uname}. You can now log in."),
+                    store,
                 ))
             })();
-            let (message, is_err) = match res {
-                Ok(ok_msg) => (ok_msg, false),
-                Err(err_msg) => (err_msg, true),
+            let (message, is_err, store) = match res {
+                Ok((ok_msg, st)) => (ok_msg, false, Some(st)),
+                Err(err_msg) => (err_msg, true, None),
             };
-            let _ = tx.send(crate::net::ClientEvent::AuthNotice { message, is_err });
+            let _ = tx.send(crate::net::ClientEvent::AuthNotice {
+                message,
+                is_err,
+                store,
+            });
             crate::notify_wakeup_slot(&wakeup);
         });
     }
@@ -270,7 +275,7 @@ impl AppController {
                 }
             }
 
-            if let Err(err) = connect_client(
+            match connect_client(
                 &target_addr,
                 auth,
                 local_store,
@@ -280,7 +285,10 @@ impl AppController {
             )
             .await
             {
-                let _ = tx.send(ClientEvent::Disconnected(err));
+                Ok(_) | Err(ConnectError::AuthRejected(_)) => {}
+                Err(ConnectError::Other(err)) => {
+                    let _ = tx.send(ClientEvent::Disconnected(err));
+                }
             }
             crate::notify_wakeup_slot(&wakeup);
         });
@@ -289,6 +297,7 @@ impl AppController {
 
     /// Starts or reuses the managed local server asynchronously without stalling the GUI thread.
     pub fn start_local_server_and_connect(&mut self) {
+        self.reconnect_attempts = 0;
         let auth = match self.build_auth_request() {
             Ok(a) => a,
             Err(e) => {
@@ -314,6 +323,7 @@ impl AppController {
     }
 
     pub fn quick_resume_saved_session(&mut self, host_local_first: bool) {
+        self.reconnect_attempts = 0;
         let Some((saved, tok)) = self.saved_session.clone() else {
             return;
         };
@@ -333,6 +343,7 @@ impl AppController {
     }
 
     pub fn begin_connect(&mut self, auth: AuthRequest, accept_changed_tofu: bool) {
+        self.reconnect_attempts = 0;
         let addr = self.server_addr_input.trim().to_string();
         if addr.is_empty() {
             self.banner_message = Some(("Server address cannot be empty.".into(), true));
@@ -368,13 +379,15 @@ impl AppController {
         }
         self.next_reconnect_at = None;
         if let Some((saved, tok)) = self.saved_session.clone() {
-            self.server_addr_input = saved.server_addr;
-            self.begin_connect(
+            self.server_addr_input = saved.server_addr.clone();
+            self.spawn_connect_worker(
+                saved.server_addr,
                 AuthRequest::LoginWithToken {
                     username: saved.username,
                     token: tok,
                 },
                 false,
+                LocalServerPlan::None,
             );
         }
     }

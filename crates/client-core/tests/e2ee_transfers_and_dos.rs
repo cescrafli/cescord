@@ -554,7 +554,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
             so.e2ee.keyring.raise_min_live_epoch(ch3, ch3_ep1 + 1);
             so.e2ee.queued_kick_rotations.push_back((ch3, 3));
             so.selected_channel = ch3;
-            so.ui.draft = "Pesan tertahan lalu ter-flush pasca preempt peer".into();
+            so.ui.draft = "Held message flushed after peer preempt".into();
             send_active_message(so);
             assert_eq!(so.history.pending_outgoing.get(&ch3).map(|v| v.len()).unwrap_or(0), 1);
         }
@@ -584,7 +584,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
                         && s.history.pending_outgoing.get(&ch3).is_none_or(|v| v.is_empty())
                         && s.messages
                             .get(&ch3)
-                            .is_some_and(|v| v.iter().any(|m| m.body == "Pesan tertahan lalu ter-flush pasca preempt peer" && m.locked_notice.is_none()))
+                            .is_some_and(|v| v.iter().any(|m| m.body == "Held message flushed after peer preempt" && m.locked_notice.is_none()))
             )
         })
         .await;
@@ -594,7 +594,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
                 SessionMode::Connected(ref s)
                     if s.messages
                         .get(&ch3)
-                        .is_some_and(|v| v.iter().any(|m| m.body == "Pesan tertahan lalu ter-flush pasca preempt peer" && m.locked_notice.is_none()))
+                        .is_some_and(|v| v.iter().any(|m| m.body == "Held message flushed after peer preempt" && m.locked_notice.is_none()))
             )
         })
         .await;
@@ -735,7 +735,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
                 .is_some_and(|(m, is_err)| *is_err && m.contains("Not authorized to upload")),
             "Rejected upload must display explicit AttachmentUploadFailed reason banner while healthy concurrent upload completes"
         );
-        // Verify an unrelated ActionError containing the word "lampiran" never wipes healthy pending_uploads.
+        // Verify an unrelated ActionError containing the word "attachment" never wipes healthy pending_uploads.
         if let SessionMode::Connected(ref mut so) = owner.session {
             so.transfers.pending_uploads.insert(
                 tid_ok,
@@ -754,12 +754,12 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         }
         handle_server_frame(
             &mut owner,
-            ControlServerFrame::ActionError("Pesan biasa menyebut lampiran gagal.".into()),
+            ControlServerFrame::ActionError("Ordinary message mentioning attachment failed.".into()),
         );
         if let SessionMode::Connected(ref so) = owner.session {
             assert!(
                 so.transfers.pending_uploads.contains_key(&tid_ok),
-                "Unrelated ActionError mentioning 'lampiran' MUST NOT wipe active upload tickets"
+                "Unrelated ActionError mentioning 'attachment' MUST NOT wipe active upload tickets"
             );
         }
 

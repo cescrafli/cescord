@@ -33,6 +33,17 @@ pub const CHANNEL_EPOCHS_TABLE: TableDefinition<(u64, u64), &[u8]> =
     TableDefinition::new("channel_epochs");
 pub const CHANNEL_ACTIVE_EPOCH_TABLE: TableDefinition<u64, u64> =
     TableDefinition::new("channel_active_epoch");
+/// Server-recorded signed prekey receipt and retirement timestamps (`user_id -> postcard(StoredPrekeyTimestamps)`).
+pub const USER_PREKEY_TIMESTAMPS_TABLE: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("user_prekey_timestamps");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredPrekeyTimestamps {
+    pub active_prekey_id: u64,
+    pub active_published_at_ms: u64,
+    pub prev_prekey_id: Option<u64>,
+    pub prev_retired_at_ms: Option<u64>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredUser {
@@ -99,6 +110,17 @@ pub fn now_unix_ms() -> u64 {
 
 pub fn hex_blake3(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn parse_hex_blake3(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Generates a 128-bit CSPRNG invite code formatted as `XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`.

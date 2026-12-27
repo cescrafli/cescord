@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn email_escape_and_fence_parsing_work_cleanly() {
-        let email_spans = parse_markdown_spans("Hubungi admin@example.com dan @cescr");
+        let email_spans = parse_markdown_spans("Contact admin@example.com and @cescr");
         assert!(
             !email_spans
                 .iter()
@@ -248,19 +248,19 @@ mod tests {
         assert_eq!(fence_spans[0].kind, MdSpanKind::Code);
         assert_eq!(fence_spans[0].text, "let x = 1;");
 
-        let esc_spans = parse_markdown_spans(r"\*bukan miring\*");
+        let esc_spans = parse_markdown_spans(r"\*not italic\*");
         assert!(esc_spans.iter().all(|s| s.kind == MdSpanKind::Plain));
 
-        let esc_bold = parse_markdown_spans(r"**teks \*\* tetap tebal**");
+        let esc_bold = parse_markdown_spans(r"**text \*\* stays bold**");
         assert_eq!(esc_bold.len(), 1);
         assert_eq!(esc_bold[0].kind, MdSpanKind::Bold);
-        assert_eq!(esc_bold[0].text, "teks ** tetap tebal");
+        assert_eq!(esc_bold[0].text, "text ** stays bold");
     }
 
     #[test]
     fn deterministic_utf8_markdown_fuzz_never_panics() {
         let samples = [
-            "Halo **Bos** cek `ML-KEM-768` dan @cescr *keren*! Unclosed **bintang `backtick",
+            "Hello **Boss** check `ML-KEM-768` and @cescr *cool*! Unclosed **star `backtick",
             "> kutipan **tebal**\n```\nlet x = 1;\n```",
             "🦆🚀✨**émoji** `@user_1-2` `````` **** ```\n> line",
         ];

@@ -2,7 +2,7 @@ use crate::storage::StorageError;
 use crate::storage::schema::{
     ATTACHMENTS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_BLOBS_TABLE, CHANNELS_TABLE,
     META_TABLE, ORPHAN_BLOBS_BY_USER_TABLE, StoredBlobRecord, encode_row, hex_blake3, now_unix_ms,
-    read_total_blob_bytes, write_total_blob_bytes,
+    parse_hex_blake3, read_total_blob_bytes, write_total_blob_bytes,
 };
 use cescord_proto::{AttachmentMeta, ChannelId, ChannelInfo, MAX_ATTACHMENT_BYTES, UserId};
 use redb::{Database, ReadableDatabase, ReadableTable};
@@ -365,8 +365,20 @@ impl<'a> BlobsRepo<'a> {
                     .and_then(|m| m.modified().ok())
                     .and_then(|mtime| sys_now.duration_since(mtime).ok())
                     .is_some_and(|age| age >= cutoff);
-                if is_stale && fs::remove_file(entry.path()).is_ok() && fname.ends_with(".bin") {
-                    unlinked_count += 1;
+                if !is_stale {
+                    continue;
+                }
+                if let Some(stem) = fname.strip_suffix(".bin")
+                    && let Some(hash) = parse_hex_blake3(stem)
+                {
+                    let _fs_guard = self.lock_hash(&hash);
+                    if matches!(self.is_committed_in_db(&hash), Ok(false))
+                        && fs::remove_file(entry.path()).is_ok()
+                    {
+                        unlinked_count += 1;
+                    }
+                } else {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
         }

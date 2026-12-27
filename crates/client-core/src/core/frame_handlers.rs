@@ -23,7 +23,18 @@ pub fn handle_server_frame(ctrl: &mut AppController, frame: ControlServerFrame) 
     match frame {
         ControlServerFrame::AuthOk { .. } => unreachable!("handled cleanly in dispatch"),
         ControlServerFrame::AuthError(err) => {
+            if matches!(
+                ctrl.pending_auth,
+                Some(crate::net::AuthRequest::LoginWithToken { .. })
+            ) {
+                ctrl.saved_session = None;
+                if let Some(ref store) = ctrl.trust_store {
+                    let _ = store.clear_last_session();
+                }
+            }
             ctrl.manual_disconnect = true;
+            ctrl.reconnect_attempts = 0;
+            ctrl.next_reconnect_at = None;
             ctrl.pending_auth = None;
             ctrl.tofu_conflict = None;
             ctrl.banner_message = Some((err, true));

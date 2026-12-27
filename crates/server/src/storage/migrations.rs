@@ -3,8 +3,8 @@ use crate::storage::schema::{
     CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_BLOBS_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE,
     DM_PAIRS_TABLE, GUILDS_TABLE, MESSAGES_TABLE, META_TABLE, MSG_BLOBS_TABLE,
     ORPHAN_BLOBS_BY_USER_TABLE, SCHEMA_VERSION_CURRENT, SESSIONS_TABLE, StoredSession,
-    USER_BUNDLES_TABLE, USER_SESSIONS_TABLE, USERNAMES_TABLE, USERS_TABLE, encode_row,
-    generate_invite_code, now_unix_ms,
+    USER_BUNDLES_TABLE, USER_PREKEY_TIMESTAMPS_TABLE, USER_SESSIONS_TABLE, USERNAMES_TABLE,
+    USERS_TABLE, encode_row, generate_invite_code, now_unix_ms,
 };
 use cescord_proto::{
     AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EpochId, GuildInfo,
@@ -231,19 +231,25 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<b
         let _ = write_txn
             .open_table(CHANNEL_ACTIVE_EPOCH_TABLE)
             .map_err(|e| e.to_string())?;
+        let _ = write_txn
+            .open_table(USER_PREKEY_TIMESTAMPS_TABLE)
+            .map_err(|e| e.to_string())?;
 
-        let stored_version = meta
-            .get("schema_version")
-            .map_err(|e| e.to_string())?
-            .map(|g| {
-                let mut arr = [0u8; 4];
-                if g.value().len() >= 4 {
-                    arr.copy_from_slice(&g.value()[..4]);
-                    u32::from_le_bytes(arr)
-                } else {
-                    0
+        let stored_version = match meta.get("schema_version").map_err(|e| e.to_string())? {
+            None => None,
+            Some(g) => {
+                let raw = g.value();
+                if raw.len() != 4 {
+                    return Err(format!(
+                        "Server database schema_version metadata is corrupted ({} bytes).",
+                        raw.len()
+                    ));
                 }
-            });
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(raw);
+                Some(u32::from_le_bytes(arr))
+            }
+        };
 
         let has_legacy_guilds = guilds.len().map_err(|e| e.to_string())? > 0;
         drop(guilds);
@@ -316,6 +322,11 @@ pub fn ensure_migrated_and_seeded(db: &Database, _server_name: &str) -> Result<b
                     meta.insert("total_blob_bytes", 0u64.to_le_bytes().as_slice())
                         .map_err(|e| e.to_string())?;
                 }
+            }
+            Some(v) if v < 2 => {
+                return Err(format!(
+                    "Server database schema_version metadata is invalid or corrupted (v{v})."
+                ));
             }
             Some(v) => {
                 return Err(format!(

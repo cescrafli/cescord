@@ -1,6 +1,6 @@
 use crate::net::ClientEvent;
 use crate::net::voice_client::{SharedVoiceCrypto, spawn_udp_voice_loops};
-use crate::store::{TofuTrustStore, fp_scope_key};
+use crate::store::{TofuTrustStore, VaultLoadSource, fp_scope_key};
 use crate::{WakeupSlot, notify_wakeup_slot};
 use cescord_crypto::auth::sign_auth_proof;
 use cescord_crypto::e2ee_text::encrypt_attachment_bytes;
@@ -257,10 +257,14 @@ impl ClientConnection {
     }
 
     pub fn join_voice(&self, channel_id: ChannelId, epoch: u64) {
-        self.voice_crypto
-            .set_active_voice_channel(channel_id, epoch);
-        self.ka_notify.notify_one();
-        let _ = self.try_send_checked(ControlClientFrame::JoinVoice { channel_id });
+        if self
+            .try_send_checked(ControlClientFrame::JoinVoice { channel_id })
+            .is_ok()
+        {
+            self.voice_crypto
+                .set_active_voice_channel(channel_id, epoch);
+            self.ka_notify.notify_one();
+        }
     }
 
     pub fn send_voice(&self, kind: VoicePayloadKind) {
@@ -321,6 +325,26 @@ impl ClientConnection {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum ConnectError {
+    AuthRejected(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthRejected(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for ConnectError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
 pub async fn connect_client(
     addr_str: &str,
     auth: AuthRequest,
@@ -328,7 +352,7 @@ pub async fn connect_client(
     accept_changed_tofu: bool,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
     wakeup: Option<WakeupSlot>,
-) -> Result<ClientConnection, String> {
+) -> Result<ClientConnection, ConnectError> {
     let connect_timeout = Duration::from_secs(8);
     let addrs: Vec<SocketAddr> =
         tokio::time::timeout(connect_timeout, tokio::net::lookup_host(addr_str))
@@ -337,7 +361,7 @@ pub async fn connect_client(
             .map_err(|e| format!("Invalid server address ({addr_str}): {e}"))?
             .collect();
     if addrs.is_empty() {
-        return Err(format!("Host {addr_str} could not be resolved."));
+        return Err(format!("Host {addr_str} could not be resolved.").into());
     }
 
     let connect_deadline = tokio::time::Instant::now() + connect_timeout;
@@ -405,7 +429,7 @@ pub async fn connect_client(
             format_fingerprint_short(&expected),
             format_fingerprint_short(&received)
         );
-        return Err(std::mem::take(&mut g_err));
+        return Err(ConnectError::Other(std::mem::take(&mut g_err)));
     }
 
     let expected_opt = if accept_changed_tofu {
@@ -460,10 +484,13 @@ pub async fn connect_client(
             let id = HybridUserIdentity::generate().map_err(|e| e.to_string())?;
             let (first_spk_sec, first_spk_bundle) =
                 generate_signed_prekey(&id, 1, now_ms).map_err(|e| e.to_string())?;
-            // Persist vault and initial prekey before transmitting Register so disk failures never orphan accounts.
+            // Stage vault and initial prekey under `staging:fp:<hex>` before transmitting Register:
+            // refuses overwriting any confirmed permanent vault and avoids orphaned server accounts.
+            let reg_username = username.clone();
             if let Some(ref store) = tofu_store {
                 let st = Arc::clone(store);
                 let addr_own = addr_str.to_string();
+                let fp_val = keys.server_fingerprint;
                 let uname_own = username.clone();
                 let pw_own = Zeroizing::new(password.clone());
                 let id_own = id.clone();
@@ -475,23 +502,9 @@ pub async fn connect_client(
                             &spk_bytes,
                         )
                         .map_err(|e| e.to_string())?;
-                    st.save_user_vault(
-                        &addr_own,
-                        server_fp.as_ref(),
-                        &uname_own,
-                        &pw_own,
-                        &id_own,
-                    )?;
-                    let _ = st.save_initial_prekey(
-                        &addr_own,
-                        server_fp.as_ref(),
-                        &uname_own,
-                        &id_own,
-                        1,
-                        reg_ms,
-                        &spk,
-                    )?;
-                    Ok(())
+                    st.stage_new_registration(
+                        &addr_own, &fp_val, &uname_own, &pw_own, &id_own, 1, reg_ms, &spk,
+                    )
                 })
                 .await
                 .map_err(|e| format!("Pre-register vault persist worker error: {e}"))??;
@@ -509,22 +522,20 @@ pub async fn connect_client(
                 signed_prekey: first_spk_bundle,
                 auth_proof,
             };
-            (
-                id,
-                Some((Zeroizing::new(password.clone()), first_spk_sec, now_ms)),
-                frame,
-            )
+            (id, Some((reg_username, true, Some(first_spk_sec))), frame)
         }
         AuthRequest::Login { username, password } => {
             let Some(ref store) = tofu_store else {
-                return Err("Local identity store is required for PQC-signed login.".into());
+                return Err(ConnectError::Other(
+                    "Local identity store is required for PQC-signed login.".into(),
+                ));
             };
             let st = Arc::clone(store);
             let addr_own = addr_str.to_string();
             let u_own = username.clone();
             let p_own = Zeroizing::new(password.clone());
-            let id = tokio::task::spawn_blocking(move || {
-                st.load_user_vault(&addr_own, server_fp.as_ref(), &u_own, &p_own)
+            let (id, src) = tokio::task::spawn_blocking(move || {
+                st.load_user_vault_with_source(&addr_own, server_fp.as_ref(), &u_own, &p_own)
             })
             .await
             .map_err(|e| format!("Vault unlock worker error: {e}"))??;
@@ -535,32 +546,54 @@ pub async fn connect_client(
                 password: password.clone().into(),
                 auth_proof,
             };
-            (id, None, frame)
+            let pending_stage =
+                (src == VaultLoadSource::Staging).then(|| (username.clone(), false, None));
+            (id, pending_stage, frame)
         }
         AuthRequest::LoginWithToken { username, token } => {
             let Some(ref store) = tofu_store else {
-                return Err("Local identity store is required for token resume.".into());
+                return Err(ConnectError::Other(
+                    "Local identity store is required for token resume.".into(),
+                ));
             };
             let st = Arc::clone(store);
             let expected_fp = keys.server_fingerprint;
             let expected_user = username.clone();
             let expected_tok = token.clone();
-            let id = tokio::task::spawn_blocking(move || {
-                let (saved, saved_tok) = st
-                    .load_last_session()?
-                    .ok_or_else(|| "Saved auto-login session not found.".to_string())?;
-                if saved.server_fp != Some(expected_fp)
-                    || !saved.username.eq_ignore_ascii_case(&expected_user)
-                    || saved_tok.as_bytes() != expected_tok.as_bytes()
-                {
-                    return Err(
-                        "Saved session does not match this server fingerprint or account.".into(),
-                    );
+            let id_res = tokio::task::spawn_blocking(move || {
+                let res = (|| -> Result<HybridUserIdentity, String> {
+                    let (saved, saved_tok) = st
+                        .load_last_session()?
+                        .ok_or_else(|| "Saved auto-login session not found.".to_string())?;
+                    if saved.server_fp != Some(expected_fp)
+                        || !saved.username.eq_ignore_ascii_case(&expected_user)
+                        || saved_tok.as_bytes() != expected_tok.as_bytes()
+                    {
+                        return Err(
+                            "Saved session does not match this server fingerprint or account."
+                                .into(),
+                        );
+                    }
+                    st.unlock_saved_identity(&saved)
+                })();
+                if res.is_err() {
+                    let _ = st.clear_last_session();
                 }
-                st.unlock_saved_identity(&saved)
+                res
             })
             .await
-            .map_err(|e| format!("Session keystore worker error: {e}"))??;
+            .map_err(|e| format!("Session keystore worker error: {e}"))?;
+            let id = match id_res {
+                Ok(id) => id,
+                Err(err) => {
+                    send_event_and_wake(
+                        &event_tx,
+                        &wakeup,
+                        ClientEvent::Server(ControlServerFrame::AuthError(err.clone())),
+                    );
+                    return Err(ConnectError::AuthRejected(err));
+                }
+            };
             let lower = username.trim().to_ascii_lowercase();
             let auth_proof = sign_auth_proof(&id, &transcript_hash, &format!("token:{lower}"));
             let frame = ControlClientFrame::LoginWithToken {
@@ -590,8 +623,9 @@ pub async fn connect_client(
         udp_port,
         prekey_secrets,
         active_prekey,
+        active_is_imported,
+        imported_prekey_ids,
         prekey_grace_count,
-        publish_rotated_spk,
         pinned_peers,
         verified_safety_peers,
         persisted_epoch_hashes,
@@ -610,32 +644,34 @@ pub async fn connect_client(
                 let st = Arc::clone(store);
                 let addr_own = addr_str.to_string();
                 let scope_own = scope.clone();
+                let fp_val = keys.server_fingerprint;
                 let uname = user.username.clone();
                 let tok = token.clone();
                 let id_clone = user_identity.clone();
                 let reg_opt = register_info;
                 let now_for_pk = now_unix_ms();
                 let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                    let pk_state = if let Some((_pw, _first_spk_sec, reg_ms)) = reg_opt {
-                        st.ensure_or_rotate_prekeys(
+                    let pk_state = if let Some((staged_uname, _is_register, _spk)) = reg_opt {
+                        st.commit_staged_registration(
                             &addr_own,
-                            server_fp.as_ref(),
+                            &fp_val,
+                            &staged_uname,
                             &uname,
+                            &tok,
                             &id_clone,
-                            reg_ms,
-                            false,
                         )?
                     } else {
-                        st.ensure_or_rotate_prekeys(
+                        let st_pk = st.ensure_or_rotate_prekeys(
                             &addr_own,
                             server_fp.as_ref(),
                             &uname,
                             &id_clone,
                             now_for_pk,
                             false,
-                        )?
+                        )?;
+                        st.save_last_session(&addr_own, server_fp, &uname, &tok, &id_clone)?;
+                        st_pk
                     };
-                    st.save_last_session(&addr_own, server_fp, &uname, &tok, &id_clone)?;
                     let peers = st.load_all_pinned_peers(&scope_own)?;
                     let verified = st.load_verified_safety_peers(&scope_own, &peers)?;
                     let (ep_hashes, ep_prev_hashes) = st.load_epoch_chains(&scope_own)?;
@@ -653,19 +689,15 @@ pub async fn connect_client(
                 })
                 .await
                 .map_err(|e| format!("Store persist worker error: {e}"))??;
-                let publish_opt = if res.0.rotated_or_created {
-                    Some(res.0.active_bundle.clone())
-                } else {
-                    None
-                };
                 (
                     user.id,
                     *udp_session_id,
                     *udp_port,
                     res.0.secrets,
                     Some(res.0.active_bundle),
+                    res.0.active_is_imported,
+                    res.0.imported_prekey_ids,
                     res.0.grace_count,
-                    publish_opt,
                     res.1,
                     res.2,
                     res.3,
@@ -676,7 +708,7 @@ pub async fn connect_client(
             } else {
                 let mut ephemeral_secrets = Vec::new();
                 let mut active_spk = None;
-                if let Some((_, sec, _)) = register_info {
+                if let Some((_, _, Some(sec))) = register_info {
                     active_spk = Some(sec.sign_bundle(&user_identity));
                     ephemeral_secrets.push(sec);
                 }
@@ -686,8 +718,9 @@ pub async fn connect_client(
                     *udp_port,
                     ephemeral_secrets,
                     active_spk,
+                    false,
+                    HashSet::new(),
                     0usize,
-                    None,
                     Vec::new(),
                     HashSet::new(),
                     Default::default(),
@@ -697,8 +730,28 @@ pub async fn connect_client(
                 )
             }
         }
-        ControlServerFrame::AuthError(err) => return Err(err.clone()),
-        other => return Err(format!("Unexpected login response: {other:?}")),
+        ControlServerFrame::AuthError(err) => {
+            if let (Some((reg_uname, true, _)), Some(store)) = (register_info, tofu_store.as_ref())
+            {
+                let st = Arc::clone(store);
+                let fp_val = keys.server_fingerprint;
+                let _ = tokio::task::spawn_blocking(move || {
+                    st.discard_staged_registration(&fp_val, &reg_uname)
+                })
+                .await;
+            }
+            send_event_and_wake(
+                &event_tx,
+                &wakeup,
+                ClientEvent::Server(ControlServerFrame::AuthError(err.clone())),
+            );
+            return Err(ConnectError::AuthRejected(err.clone()));
+        }
+        other => {
+            return Err(ConnectError::Other(format!(
+                "Unexpected login response: {other:?}"
+            )));
+        }
     };
 
     let udp_remote = SocketAddr::new(tcp_addr.ip(), udp_port);
@@ -997,10 +1050,6 @@ pub async fn connect_client(
         _tasks: Arc::clone(&tasks),
     };
 
-    if let Some(spk) = publish_rotated_spk {
-        let _ = conn.try_send_checked(ControlClientFrame::PublishSignedPrekey(spk));
-    }
-
     send_event_and_wake(
         &event_tx,
         &wakeup,
@@ -1008,6 +1057,8 @@ pub async fn connect_client(
             identity: Box::new(user_identity),
             prekey_secrets,
             active_prekey,
+            active_is_imported,
+            imported_prekey_ids,
             prekey_grace_count,
             pinned_peers,
             verified_safety_peers,

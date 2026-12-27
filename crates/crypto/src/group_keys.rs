@@ -536,13 +536,14 @@ pub fn verify_epoch_proposal_signature<'a>(
     Ok(VerifiedEpochProposal { proposal })
 }
 
-/// Unwraps a pre-verified v9 epoch proposal using the matching rotating `HybridSignedPrekeySecret`.
-pub fn unwrap_verified_epoch_proposal(
+/// Unwraps a pre-verified v9 epoch proposal using the matching rotating `HybridSignedPrekeySecret`,
+/// returning both the derived `ChannelEpochKey` and the `recipient_prekey_id` that unwrapped it.
+pub fn unwrap_verified_epoch_proposal_with_prekey_id(
     verified: VerifiedEpochProposal<'_>,
     recipient_id: UserId,
     recipient_fp: &[u8; 32],
     prekeys: &[&HybridSignedPrekeySecret],
-) -> Result<ChannelEpochKey, CryptoError> {
+) -> Result<(ChannelEpochKey, u64), CryptoError> {
     let proposal = verified.proposal;
     let env = proposal
         .envelopes
@@ -610,11 +611,21 @@ pub fn unwrap_verified_epoch_proposal(
     }
     let mut secret = Zeroizing::new([0u8; 32]);
     secret.copy_from_slice(&plain_secret);
-    Ok(ChannelEpochKey::from_zeroizing(
-        proposal.channel_id,
-        proposal.new_epoch,
-        secret,
+    Ok((
+        ChannelEpochKey::from_zeroizing(proposal.channel_id, proposal.new_epoch, secret),
+        env.recipient_prekey_id,
     ))
+}
+
+/// Unwraps a pre-verified v9 epoch proposal using the matching rotating `HybridSignedPrekeySecret`.
+pub fn unwrap_verified_epoch_proposal(
+    verified: VerifiedEpochProposal<'_>,
+    recipient_id: UserId,
+    recipient_fp: &[u8; 32],
+    prekeys: &[&HybridSignedPrekeySecret],
+) -> Result<ChannelEpochKey, CryptoError> {
+    unwrap_verified_epoch_proposal_with_prekey_id(verified, recipient_id, recipient_fp, prekeys)
+        .map(|(k, _)| k)
 }
 
 /// Verifies `proposal` dual-signature once and unwraps using `prekeys`.
@@ -747,42 +758,19 @@ pub fn commit_replay_map(
 /// Client-side live E2EE keyring guaranteeing intra-epoch RAM forward secrecy:
 /// raw `ChannelEpochKey` secrets are NEVER retained after seeding per-member
 /// ratcheted `ReceiverChainState`s, an optional live `SenderChainState`, and `VoiceEpochKey`.
+#[derive(Default)]
 pub struct ChannelKeyring {
-    sender_instance_id: u64,
     installed_epochs: HashSet<(ChannelId, EpochId)>,
     voice_keys: HashMap<(ChannelId, EpochId), VoiceEpochKey>,
     active_epoch: HashMap<ChannelId, EpochId>,
     min_live_epoch: HashMap<ChannelId, EpochId>,
     tx_text_chains: HashMap<(ChannelId, EpochId), SenderChainState>,
-    tx_voice_seq: HashMap<(ChannelId, EpochId), u64>,
     live_text_ratchets: HashMap<(ChannelId, EpochId, UserId), ReceiverChainState>,
-    live_voice_replay: ReplayMap,
-}
-
-impl Default for ChannelKeyring {
-    fn default() -> Self {
-        Self::new().expect("OS CSPRNG failed while initializing ChannelKeyring")
-    }
 }
 
 impl ChannelKeyring {
-    pub fn new() -> Result<Self, CryptoError> {
-        let buf = crate::identity::csprng_bytes::<8>()?;
-        Ok(Self {
-            sender_instance_id: u64::from_le_bytes(buf),
-            installed_epochs: HashSet::new(),
-            voice_keys: HashMap::new(),
-            active_epoch: HashMap::new(),
-            min_live_epoch: HashMap::new(),
-            tx_text_chains: HashMap::new(),
-            tx_voice_seq: HashMap::new(),
-            live_text_ratchets: HashMap::new(),
-            live_voice_replay: HashMap::new(),
-        })
-    }
-
-    pub fn sender_instance_id(&self) -> u64 {
-        self.sender_instance_id
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Consumes `epoch_key`, seeds per-member `ReceiverChainState`s for `roster`, derives an isolated
@@ -851,11 +839,7 @@ impl ChannelKeyring {
             .retain(|(cid, ep), _| *cid != channel_id || *ep >= min_keep_epoch);
         self.live_text_ratchets
             .retain(|(cid, ep, _), _| *cid != channel_id || *ep >= min_keep_epoch);
-        self.live_voice_replay
-            .retain(|(cid, ep, _, _), _| *cid != channel_id || *ep >= min_keep_epoch);
         self.tx_text_chains
-            .retain(|(cid, ep), _| *cid != channel_id || *ep >= min_keep_epoch);
-        self.tx_voice_seq
             .retain(|(cid, ep), _| *cid != channel_id || *ep >= min_keep_epoch);
     }
 
@@ -882,11 +866,8 @@ impl ChannelKeyring {
         self.voice_keys.retain(|&(cid, ep), _| is_active(cid, ep));
         self.live_text_ratchets
             .retain(|&(cid, ep, _), _| is_active(cid, ep));
-        self.live_voice_replay
-            .retain(|&(cid, ep, _, _), _| is_active(cid, ep));
         self.tx_text_chains
             .retain(|&(cid, ep), _| is_active(cid, ep));
-        self.tx_voice_seq.retain(|&(cid, ep), _| is_active(cid, ep));
     }
 
     pub fn min_live_epoch(&self, channel_id: ChannelId) -> EpochId {
@@ -966,54 +947,5 @@ impl ChannelKeyring {
                     "receiver chain for channel #{channel_id} epoch #{epoch} user #{sender_id}"
                 ))
             })
-    }
-
-    pub fn next_voice_seq(
-        &mut self,
-        channel_id: ChannelId,
-        epoch: EpochId,
-    ) -> Result<u64, CryptoError> {
-        let entry = self.tx_voice_seq.entry((channel_id, epoch)).or_insert(0);
-        let seq = *entry;
-        *entry = entry.checked_add(1).ok_or(CryptoError::RatchetExhausted(
-            "voice sequence u64 counter reached; rotate epoch",
-        ))?;
-        Ok(seq)
-    }
-
-    pub fn check_voice_replay(
-        &self,
-        channel_id: ChannelId,
-        epoch: EpochId,
-        sender_id: UserId,
-        sender_instance_id: u64,
-        seq: u64,
-    ) -> bool {
-        check_replay_map(
-            &self.live_voice_replay,
-            channel_id,
-            epoch,
-            sender_id,
-            sender_instance_id,
-            seq,
-        )
-    }
-
-    pub fn commit_voice_replay(
-        &mut self,
-        channel_id: ChannelId,
-        epoch: EpochId,
-        sender_id: UserId,
-        sender_instance_id: u64,
-        seq: u64,
-    ) {
-        commit_replay_map(
-            &mut self.live_voice_replay,
-            channel_id,
-            epoch,
-            sender_id,
-            sender_instance_id,
-            seq,
-        );
     }
 }

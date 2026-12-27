@@ -115,29 +115,34 @@ impl SharedVoiceCrypto {
         if !self.is_epoch_allowed_live(cid, ep) {
             return;
         }
-        let prune_active = {
+        {
             let Ok(mut target) = self.active_target.write() else {
                 return;
             };
             if target.0 == cid && ep > target.1 {
                 target.1 = ep;
-                Some(ep)
-            } else {
-                None
-            }
-        };
-        if let Ok(mut guard) = self.keys.write() {
-            guard.insert((cid, ep), key);
-            if let Some(active) = prune_active {
-                let floor = active.saturating_sub(1);
-                guard.retain(|&(k_cid, k_ep), _| k_cid != cid || k_ep >= floor);
             }
         }
-        if let Some(active) = prune_active {
-            let floor = active.saturating_sub(1);
-            if let Ok(mut replay) = self.rx_replay.lock() {
-                replay.retain(|&(r_cid, r_ep, _, _), _| r_cid != cid || r_ep >= floor);
-            }
+        // Always prune historical voice keys per channel (keeping only highest + previous epoch),
+        // even when the user is not currently connected to that channel.
+        let max_ep = {
+            let Ok(mut guard) = self.keys.write() else {
+                return;
+            };
+            guard.insert((cid, ep), key);
+            let max_for_ch = guard
+                .keys()
+                .filter(|&&(k_cid, _)| k_cid == cid)
+                .map(|&(_, k_ep)| k_ep)
+                .max()
+                .unwrap_or(ep);
+            let floor = max_for_ch.saturating_sub(1);
+            guard.retain(|&(k_cid, k_ep), _| k_cid != cid || k_ep >= floor);
+            max_for_ch
+        };
+        let floor = max_ep.saturating_sub(1);
+        if let Ok(mut replay) = self.rx_replay.lock() {
+            replay.retain(|&(r_cid, r_ep, _, _), _| r_cid != cid || r_ep >= floor);
         }
     }
 
@@ -388,5 +393,32 @@ async fn send_udp_keepalive(
         && let Ok(bytes) = cipher.seal_packet(session_id, &plain)
     {
         let _ = sock.send(&bytes).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cescord_crypto::group_keys::ChannelEpochKey;
+
+    #[test]
+    fn install_voice_key_prunes_inactive_channels_to_two_latest_epochs() {
+        let id = HybridUserIdentity::generate().expect("identity");
+        let vc = SharedVoiceCrypto::new(1, id).expect("voice crypto");
+        assert_eq!(vc.active_channel(), 0);
+        for ep in 1u64..=6 {
+            let ek = ChannelEpochKey::from_raw(99, ep, [ep as u8; 32]);
+            vc.install_voice_key(ek.derive_voice_epoch_key());
+        }
+        let kept: Vec<EpochId> = vc
+            .keys
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|&&(cid, _)| cid == 99)
+            .map(|&(_, ep)| ep)
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&5) && kept.contains(&6));
     }
 }

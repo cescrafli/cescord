@@ -19,7 +19,7 @@ cescord-proto = { path = "crates/proto", version = "0.2.0" }
 cescord-crypto = { path = "crates/crypto", version = "0.2.0" }
 cescord-client-core = { path = "crates/client-core", version = "0.2.0" }
 
-tokio = { version = "1.54", features = ["net", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util", "macros"] }
+tokio = { version = "1.54", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 redb = "5.0"

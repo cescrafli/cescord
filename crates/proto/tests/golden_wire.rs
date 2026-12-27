@@ -528,4 +528,17 @@ fn golden_wire_roundtrip_v9_frames_vectors_and_bounds() {
         decode_server_frame(&encode_bounded(&huge_auth_ok, MAX_SERVER_FRAME_LEN).unwrap()),
         Err(ProtoError::InvalidControlFrame(_))
     ));
+
+    let zero_ts_spk = ControlClientFrame::PublishSignedPrekey(cescord_proto::SignedPrekeyBundle {
+        prekey_id: 1,
+        created_at_ms: 0,
+        x25519_pk: [1u8; 32],
+        mlkem768_ek: vec![2u8; 1184],
+        ed25519_sig: vec![3u8; 64],
+        mldsa65_sig: vec![4u8; 64],
+    });
+    assert!(matches!(
+        decode_client_frame(&encode_bounded(&zero_ts_spk, MAX_AUTH_FRAME_LEN).unwrap()),
+        Err(ProtoError::InvalidCryptoField(_))
+    ));
 }

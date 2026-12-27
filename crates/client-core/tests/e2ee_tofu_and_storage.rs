@@ -231,7 +231,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             })
             .await;
             if let SessionMode::Connected(ref mut s1) = app1.session {
-                s1.ui.draft = format!("lampiran {label}");
+                s1.ui.draft = format!("attachment {label}");
                 send_active_message(s1);
             }
         }
@@ -325,7 +325,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
                     edit_revision: 2,
                 },
                 &PlainChatContent {
-                    body: "Versi Terbaru".into(),
+                    body: "Latest Version".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -343,7 +343,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
                     edit_revision: 1,
                 },
                 &PlainChatContent {
-                    body: "Versi Lama".into(),
+                    body: "Older Version".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -359,7 +359,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
                 .iter()
                 .find(|m| m.id == target_mid)
                 .unwrap();
-            assert_eq!(target.body, "Versi Terbaru");
+            assert_eq!(target.body, "Latest Version");
             assert_eq!(target.edited_at_ms, Some(2000));
         }
 
@@ -510,7 +510,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             &mut peer,
             ControlServerFrame::MemberKicked {
                 user_id: 3,
-                reason: "uji kick".into(),
+                reason: "kick test".into(),
             },
         );
         if let SessionMode::Connected(ref mut sp) = peer.session {
@@ -522,7 +522,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                 !ensure_channel_epoch(sp, 2, false),
                 "ensure_channel_epoch MUST return false while post-kick epoch is still pending"
             );
-            sp.ui.draft = "Pesan aman pasca rotasi".into();
+            sp.ui.draft = "Safe message after rotation".into();
             send_active_message(sp);
             cescord_client_core::core::chat_ctrl::flush_pending_messages(sp, 2);
             assert_eq!(
@@ -538,7 +538,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         if let SessionMode::Connected(ref mut so) = owner.session {
             so.conn.send(ControlClientFrame::KickUser {
                 user_id: 3,
-                reason: "uji kick gate".into(),
+                reason: "kick gate test".into(),
             });
         }
         pump_until(&mut owner, |a| {
@@ -556,7 +556,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                         && s.history.pending_outgoing.get(&2).is_none_or(|v| v.is_empty())
                         && s.messages
                             .get(&2)
-                            .is_some_and(|v| v.iter().any(|m| m.body == "Pesan aman pasca rotasi" && m.locked_notice.is_none()))
+                            .is_some_and(|v| v.iter().any(|m| m.body == "Safe message after rotation" && m.locked_notice.is_none()))
             )
         })
         .await;
@@ -566,7 +566,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                 SessionMode::Connected(ref s)
                     if s.messages
                         .get(&2)
-                        .is_some_and(|v| v.iter().any(|m| m.body == "Pesan aman pasca rotasi" && m.locked_notice.is_none()))
+                        .is_some_and(|v| v.iter().any(|m| m.body == "Safe message after rotation" && m.locked_notice.is_none()))
             )
         })
         .await;
@@ -594,7 +594,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             &mut owner_re,
             ControlServerFrame::MemberKicked {
                 user_id: 3,
-                reason: "uji kick".into(),
+                reason: "kick test".into(),
             },
         );
         if let SessionMode::Connected(ref s) = owner_re.session {

@@ -562,11 +562,13 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let tmp = path.with_extension("key.tmp");
+    let rand_bytes = cescord_crypto::auth::random_bytes::<8>()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let rand_suffix = u64::from_le_bytes(rand_bytes);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_suffix));
     let res = (|| -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp)?;

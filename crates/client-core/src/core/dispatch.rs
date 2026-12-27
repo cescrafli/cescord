@@ -38,6 +38,8 @@ impl AppController {
                     identity,
                     prekey_secrets,
                     active_prekey,
+                    active_is_imported,
+                    imported_prekey_ids,
                     prekey_grace_count,
                     pinned_peers,
                     verified_safety_peers,
@@ -51,6 +53,8 @@ impl AppController {
                         identity: *identity,
                         prekey_secrets,
                         active_prekey,
+                        active_is_imported,
+                        imported_prekey_ids,
                         prekey_grace_count,
                         pinned_peers,
                         verified_safety: verified_safety_peers,
@@ -120,8 +124,25 @@ impl AppController {
                         self.banner_message = Some((reason, true));
                     }
                 }
-                ClientEvent::AuthNotice { message, is_err } => {
+                ClientEvent::BackupFilePicked(picked) => {
+                    if let Some(path) = picked {
+                        self.backup_import_busy = false;
+                        self.spawn_import_identity_backup_from_path(path);
+                    } else {
+                        self.backup_import_busy = false;
+                    }
+                }
+                ClientEvent::AuthNotice {
+                    message,
+                    is_err,
+                    store,
+                } => {
                     self.backup_import_busy = false;
+                    if let Some(st) = store
+                        && self.trust_store.is_none()
+                    {
+                        self.trust_store = Some(st);
+                    }
                     if !message.is_empty() {
                         self.banner_message = Some((message, is_err));
                     }
@@ -195,6 +216,8 @@ impl AppController {
         let persisted_prev_hashes = pending_ctx.epoch_prev_hashes;
         let prekey_secrets = pending_ctx.prekey_secrets;
         let active_prekey = pending_ctx.active_prekey;
+        let active_is_imported = pending_ctx.active_is_imported;
+        let imported_prekey_ids = pending_ctx.imported_prekey_ids;
         let prekey_grace_count = pending_ctx.prekey_grace_count;
         let persisted_edit_revisions = pending_ctx.edit_revisions;
         let edit_revision_order = persisted_edit_revisions.keys().copied().collect();
@@ -228,14 +251,7 @@ impl AppController {
         let status_draft = user.status_line.clone();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let (persist_done_tx, persist_done_rx) = watch::channel(0u64);
-        let keyring = match ChannelKeyring::new() {
-            Ok(k) => k,
-            Err(e) => {
-                self.banner_message = Some((e.to_string(), true));
-                self.session = SessionMode::Disconnected;
-                return;
-            }
-        };
+        let keyring = ChannelKeyring::new();
 
         let known_server_epochs: HashMap<ChannelId, EpochId> =
             snapshot.active_channel_epochs.iter().copied().collect();
@@ -257,6 +273,8 @@ impl AppController {
                 verified_safety_peers,
                 prekey_secrets,
                 active_prekey,
+                active_is_imported,
+                imported_prekey_ids,
                 prekey_grace_count,
                 prekey_publish_confirmed: true,
                 prekey_fast_forwarded_once: false,

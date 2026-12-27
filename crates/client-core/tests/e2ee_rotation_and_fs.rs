@@ -63,14 +63,14 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         let addr = srv.tcp_addr.to_string();
         let invite = srv.invite_code().unwrap();
 
-        // 1. Register 3 full AppControllers (Owner = Ketua, Member = Warga, Eve = Rogue)
+        // 1. Register 3 full AppControllers (Owner = Leader, Member = Member, Eve = Rogue)
         let mut app1 = AppController::new(Arc::clone(&rt_owned), c1_root.clone());
         app1.server_addr_input = addr.clone();
         app1.auth_tab = AuthTab::Register;
-        app1.username_input = "ketua".into();
-        app1.display_name_input = "Ketua Bebek".into();
-        app1.password_input = "pass-ketua-pqc".into();
-        app1.password_confirm_input = "pass-ketua-pqc".into();
+        app1.username_input = "leader".into();
+        app1.display_name_input = "Leader Duck".into();
+        app1.password_input = "pass-leader-pqc".into();
+        app1.password_confirm_input = "pass-leader-pqc".into();
         let auth1 = app1.build_auth_request().unwrap();
         app1.begin_connect(auth1, false);
         assert!(
@@ -93,10 +93,10 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         let mut app2 = AppController::new(Arc::clone(&rt_owned), c2_root.clone());
         app2.server_addr_input = addr.clone();
         app2.auth_tab = AuthTab::Register;
-        app2.username_input = "warga".into();
-        app2.display_name_input = "Warga Bebek".into();
-        app2.password_input = "pass-warga-pqc".into();
-        app2.password_confirm_input = "pass-warga-pqc".into();
+        app2.username_input = "member".into();
+        app2.display_name_input = "Member Duck".into();
+        app2.password_input = "pass-member-pqc".into();
+        app2.password_confirm_input = "pass-member-pqc".into();
         app2.invite_code_input = invite.clone();
         let auth2 = app2.build_auth_request().unwrap();
         app2.begin_connect(auth2, false);
@@ -221,7 +221,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             s1.e2ee.pending_epochs.remove(&(2, cur + 2));
         }
 
-        // 2. Ensure both Ketua & Warga have converged on the same active epoch hash before competing rotation.
+        // 2. Ensure both Leader & Member have converged on the same active epoch hash before competing rotation.
         let s1_cur = {
             let SessionMode::Connected(ref s1) = app1.session else {
                 panic!()
@@ -336,7 +336,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
 
         // 3. Test E2EE encrypted attachment + channel/sender binding + full 8 MiB GUI BgOpResult upload + streaming download + ciphertext blindness
         let full_8m_plain = vec![0x3Cu8; cescord_proto::MAX_ATTACHMENT_BYTES];
-        let secret_file = b"RAHASIA_FILE_TIDAK_BOLEH_TERBACA_SERVER_XYZ".to_vec();
+        let secret_file = b"SECRET_FILE_MUST_NOT_BE_READABLE_BY_SERVER_XYZ".to_vec();
         let (_, tid_small) = {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
@@ -412,7 +412,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                     2,
                     1,
                     tid,
-                    "rahasia.bin".into(),
+                    "secret.bin".into(),
                     "application/octet-stream".into(),
                     secret_file.clone(),
                 )
@@ -430,16 +430,16 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                 panic!()
             };
             s1.selected_channel = 2;
-            s1.ui.draft = "Pesan **rahasia E2EE** sebelum kick!".into();
+            s1.ui.draft = "E2EE **secret message** before kick!".into();
             send_active_message(s1);
         }
 
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("rahasia E2EE"))))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("secret message"))))
         })
         .await;
         pump_until(&mut app3, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("rahasia E2EE"))))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("secret message"))))
         })
         .await;
 
@@ -449,7 +449,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             assert_ne!(raw_disk, secret_file, "Server disk blob must be E2EE ciphertext!");
         }
 
-        // 4. Test KICK MEMBER: Ketua kicks Eve (uid=3) -> Eve disconnects, banned, epoch advances, min_live_epoch enforced!
+        // 4. Test KICK MEMBER: Leader kicks Eve (uid=3) -> Eve disconnects, banned, epoch advances, min_live_epoch enforced!
         let tofu3_pre = app3.trust_store.clone().unwrap();
         let (saved3_pre, eve_tok_pre) = tofu3_pre.load_last_session().unwrap().unwrap();
         let (eve_identity, eve_prekeys) = {
@@ -471,7 +471,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             };
             s1.conn.send(ControlClientFrame::KickUser {
                 user_id: 3,
-                reason: "Pengujian kick E2EE".into(),
+                reason: "E2EE kick test".into(),
             });
         }
 
@@ -500,11 +500,11 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let SessionMode::Connected(ref mut s1) = app1.session else {
                 panic!()
             };
-            s1.ui.draft = "Rahasia setelah Eve di-kick!".into();
+            s1.ui.draft = "Secret after Eve was kicked!".into();
             send_active_message(s1);
         }
         pump_until(&mut app2, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Rahasia setelah Eve di-kick!")))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Secret after Eve was kicked!")))
         })
         .await;
 
@@ -543,7 +543,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             connect_client(
                 &addr,
                 AuthRequest::LoginWithToken {
-                    username: "warga".into(),
+                    username: "member".into(),
                     token: tok2,
                 },
                 Some(tofu2),
@@ -567,8 +567,8 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         // Under strict single-account takeover, the raw probe replaced app2 and Kicked cleared auto-login; re-login with password.
         pump_until(&mut app2, |a| matches!(a.session, SessionMode::Disconnected)).await;
         app2.auth_tab = AuthTab::Login;
-        app2.username_input = "warga".into();
-        app2.password_input = "pass-warga-pqc".into();
+        app2.username_input = "member".into();
+        app2.password_input = "pass-member-pqc".into();
         let relogin_req = app2.build_auth_request().unwrap();
         app2.begin_connect(relogin_req, false);
         pump_until(&mut app2, |a| matches!(a.session, SessionMode::Connected(_))).await;
@@ -688,7 +688,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             });
             assert!(matches!(
                 dec,
-                cescord_crypto::tofu::TofuDecision::KeyMismatch { .. }
+                Ok(cescord_crypto::tofu::TofuDecision::KeyMismatch { .. })
             ));
             assert!(s1.e2ee.peer_trust.has_conflict(2));
             assert!(s1.e2ee.peer_trust.get_verified_keys(2).is_err());
@@ -730,7 +730,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             connect_client(
                 &addr,
                 AuthRequest::LoginWithToken {
-                    username: "warga".into(),
+                    username: "member".into(),
                     token: tok2,
                 },
                 Some(tofu2),
@@ -865,11 +865,11 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         // Owner sends a historical message inside Epoch 2 before rotating 90 epochs.
         if let SessionMode::Connected(ref mut s) = owner.session {
             s.selected_channel = 2;
-            s.ui.draft = "Pesan sejarah Epoch 2 sebelum lompat 90 epoch!".into();
+            s.ui.draft = "Epoch 2 history message before 90 epoch jump!".into();
             send_active_message(s);
         }
         pump_until(&mut owner, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("lompat 90 epoch"))))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("90 epoch jump"))))
         })
         .await;
 
@@ -922,7 +922,7 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         pump_until(&mut hansip_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
                 if s.e2ee.keyring.active_epoch(2) == target_72
-                && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("lompat 90 epoch") && m.locked_notice.is_none())))
+                && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body.contains("90 epoch jump") && m.locked_notice.is_none())))
         })
         .await;
 
@@ -1224,7 +1224,7 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             };
             let ep = sa.e2ee.keyring.active_epoch(2);
             let synthetic_ek = cescord_crypto::group_keys::ChannelEpochKey::from_raw(2, ep, [0x77; 32]);
-            let mut local_ring = ChannelKeyring::new().unwrap();
+            let mut local_ring = ChannelKeyring::new();
             let _ = local_ring.install_epoch(synthetic_ek, &[1], Some(1));
             for step in 0..SOFT_ROTATE_RATCHET_THRESHOLD {
                 let (seq, _) = local_ring.next_text_message_key(2, ep).unwrap();
@@ -1239,7 +1239,7 @@ fn v8_prekey_forward_secrecy_and_ratchet_soft_rotate() {
             assert!(local_ring.next_text_message_key(2, ep).is_err());
 
             // Cold-hydrated epoch (my_live_uid = None) lacks live sender chain -> must return Err and trigger rotation.
-            let mut cold_ring = ChannelKeyring::new().unwrap();
+            let mut cold_ring = ChannelKeyring::new();
             let cold_ek = cescord_crypto::group_keys::ChannelEpochKey::from_raw(2, ep, [0x88; 32]);
             let _ = cold_ring.install_epoch(cold_ek, &[1], None);
             assert!(!cold_ring.has_live_sender_chain(2, ep));

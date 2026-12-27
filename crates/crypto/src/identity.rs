@@ -381,10 +381,9 @@ fn signed_prekey_digest(
 
 /// Ephemeral rotating Hybrid Prekey secret (`X25519 + ML-KEM-768`) zeroized on drop/purge
 /// so compromised long-term user identity seeds cannot retroactively unwrap historical epochs.
+/// Inner material is `Arc`-wrapped so `Clone` is O(1) without re-expanding ML-KEM-768 keys.
 #[derive(ZeroizeOnDrop)]
-pub struct HybridSignedPrekeySecret {
-    pub prekey_id: u64,
-    pub created_at_ms: u64,
+struct HybridSignedPrekeySecretInner {
     x25519_seed: [u8; 32],
     mlkem_seed: [u8; 64],
     #[zeroize(skip)]
@@ -395,15 +394,11 @@ pub struct HybridSignedPrekeySecret {
     cached_mlkem_dk: Box<DecapsulationKey<MlKem768>>,
 }
 
-impl Clone for HybridSignedPrekeySecret {
-    fn clone(&self) -> Self {
-        Self::from_parts(
-            self.prekey_id,
-            self.created_at_ms,
-            self.x25519_seed,
-            self.mlkem_seed,
-        )
-    }
+#[derive(Clone)]
+pub struct HybridSignedPrekeySecret {
+    pub prekey_id: u64,
+    pub created_at_ms: u64,
+    inner: Arc<HybridSignedPrekeySecretInner>,
 }
 
 impl std::fmt::Debug for HybridSignedPrekeySecret {
@@ -434,11 +429,13 @@ impl HybridSignedPrekeySecret {
         Self {
             prekey_id,
             created_at_ms,
-            x25519_seed,
-            mlkem_seed,
-            cached_x25519_pk,
-            cached_mlkem_ek,
-            cached_mlkem_dk: Box::new(cached_mlkem_dk),
+            inner: Arc::new(HybridSignedPrekeySecretInner {
+                x25519_seed,
+                mlkem_seed,
+                cached_x25519_pk,
+                cached_mlkem_ek,
+                cached_mlkem_dk: Box::new(cached_mlkem_dk),
+            }),
         }
     }
 
@@ -446,8 +443,8 @@ impl HybridSignedPrekeySecret {
         let mut out = Zeroizing::new([0u8; 112]);
         out[..8].copy_from_slice(&self.prekey_id.to_le_bytes());
         out[8..16].copy_from_slice(&self.created_at_ms.to_le_bytes());
-        out[16..48].copy_from_slice(&self.x25519_seed);
-        out[48..112].copy_from_slice(&self.mlkem_seed);
+        out[16..48].copy_from_slice(&self.inner.x25519_seed);
+        out[48..112].copy_from_slice(&self.inner.mlkem_seed);
         out
     }
 
@@ -476,11 +473,11 @@ impl HybridSignedPrekeySecret {
     }
 
     pub fn x25519_secret(&self) -> X25519StaticSecret {
-        X25519StaticSecret::from(self.x25519_seed)
+        X25519StaticSecret::from(self.inner.x25519_seed)
     }
 
     pub fn mlkem_decapsulation_key(&self) -> &DecapsulationKey<MlKem768> {
-        &self.cached_mlkem_dk
+        &self.inner.cached_mlkem_dk
     }
 
     pub fn sign_bundle(&self, owner: &HybridUserIdentity) -> SignedPrekeyBundle {
@@ -488,15 +485,15 @@ impl HybridSignedPrekeySecret {
             &owner.fingerprint(),
             self.prekey_id,
             self.created_at_ms,
-            &self.cached_x25519_pk,
-            &self.cached_mlkem_ek,
+            &self.inner.cached_x25519_pk,
+            &self.inner.cached_mlkem_ek,
         );
         let (ed25519_sig, mldsa65_sig) = owner.sign_hybrid(&digest);
         SignedPrekeyBundle {
             prekey_id: self.prekey_id,
             created_at_ms: self.created_at_ms,
-            x25519_pk: self.cached_x25519_pk,
-            mlkem768_ek: self.cached_mlkem_ek.clone(),
+            x25519_pk: self.inner.cached_x25519_pk,
+            mlkem768_ek: self.inner.cached_mlkem_ek.clone(),
             ed25519_sig,
             mldsa65_sig,
         }

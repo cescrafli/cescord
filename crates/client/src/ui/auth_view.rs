@@ -329,54 +329,17 @@ pub(crate) fn render_auth_screen(
                                             true,
                                         ));
                                     } else {
-                                        let pw = zeroize::Zeroizing::new(ctrl.password_input.clone());
-                                        let data_root = ctrl.data_root.clone();
-                                        let store_opt = ctrl.trust_store.clone();
                                         let tx = ctrl.event_tx.clone();
                                         let wakeup = std::sync::Arc::clone(&ctrl.wakeup);
                                         ctrl.backup_import_busy = true;
                                         ctrl.rt.spawn(async move {
-                                            let Some(handle) = rfd::AsyncFileDialog::new()
+                                            let picked = rfd::AsyncFileDialog::new()
                                                 .add_filter("CesCord Identity Backup", &["cescord-id"])
                                                 .pick_file()
                                                 .await
-                                            else {
-                                                let _ = tx.send(
-                                                    cescord_client_core::net::ClientEvent::AuthNotice {
-                                                        message: String::new(),
-                                                        is_err: false,
-                                                    },
-                                                );
-                                                cescord_client_core::notify_wakeup_slot(&wakeup);
-                                                return;
-                                            };
-                                            let path = handle.path().to_path_buf();
-                                            let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                                                let store = match store_opt {
-                                                    Some(s) => s,
-                                                    None => std::sync::Arc::new(
-                                                        cescord_client_core::store::TofuTrustStore::open(
-                                                            &data_root.join("client"),
-                                                        )?,
-                                                    ),
-                                                };
-                                                let bytes = cescord_client_core::core::read_bounded_attachment_file(&path, 4096)?;
-                                                let fp = store.get_pinned(&addr).ok().flatten();
-                                                store.import_identity_backup_into_store(&addr, fp.as_ref(), &uname, &pw, &bytes)?;
-                                                Ok(format!("Identity backup imported for @{uname}. You can now log in."))
-                                            })
-                                            .await
-                                            .map_err(|e| format!("Identity import worker error: {e}"))
-                                            .and_then(|r| r);
-                                            let (message, is_err) = match res {
-                                                Ok(ok_msg) => (ok_msg, false),
-                                                Err(err_msg) => (err_msg, true),
-                                            };
+                                                .map(|h| h.path().to_path_buf());
                                             let _ = tx.send(
-                                                cescord_client_core::net::ClientEvent::AuthNotice {
-                                                    message,
-                                                    is_err,
-                                                },
+                                                cescord_client_core::net::ClientEvent::BackupFilePicked(picked),
                                             );
                                             cescord_client_core::notify_wakeup_slot(&wakeup);
                                         });

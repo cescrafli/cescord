@@ -107,6 +107,7 @@ fn validate_public_keys(pk: &PublicIdentityKeys) -> Result<(), ProtoError> {
 
 fn validate_signed_prekey(spk: &SignedPrekeyBundle) -> Result<(), ProtoError> {
     if spk.prekey_id == 0
+        || spk.created_at_ms == 0
         || spk.mlkem768_ek.is_empty()
         || spk.mlkem768_ek.len() > MAX_PQC_KEY_LEN
         || spk.ed25519_sig.len() != ED25519_SIG_LEN

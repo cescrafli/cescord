@@ -1,7 +1,8 @@
 use crate::storage::StorageError;
 use crate::storage::schema::{
     BANNED_USERS_TABLE, CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE,
-    StoredUser, USER_BUNDLES_TABLE, USERS_TABLE, encode_row, now_unix_ms,
+    StoredPrekeyTimestamps, StoredUser, USER_BUNDLES_TABLE, USER_PREKEY_TIMESTAMPS_TABLE,
+    USERS_TABLE, encode_row, now_unix_ms,
 };
 use cescord_crypto::group_keys::{group_proposal_hash, verify_epoch_proposal_signature};
 use cescord_crypto::identity::user_bundle_fingerprint;
@@ -18,6 +19,7 @@ const PREKEY_INFLIGHT_GRACE_MS: u64 = 24 * 3600 * 1000;
 fn verify_recipient_envelope_bundle(
     env: &WrappedMemberKey,
     bundle: &UserPublicBundle,
+    server_ts: Option<&StoredPrekeyTimestamps>,
     now_ms: u64,
 ) -> Result<(), StorageError> {
     let expected_fp = user_bundle_fingerprint(&bundle.keys);
@@ -32,9 +34,14 @@ fn verify_recipient_envelope_bundle(
         ));
     };
     let matches_active = env.recipient_prekey_id == spk.prekey_id;
-    let matches_grace_prev = spk.prekey_id > 1
-        && env.recipient_prekey_id == spk.prekey_id - 1
-        && now_ms.saturating_sub(spk.created_at_ms) < PREKEY_INFLIGHT_GRACE_MS;
+    // Fail closed for legacy rows without server-recorded timestamps: never trust client `spk.created_at_ms`.
+    let matches_grace_prev = server_ts.is_some_and(|ts| {
+        ts.active_prekey_id == spk.prekey_id
+            && ts.prev_prekey_id == Some(env.recipient_prekey_id)
+            && ts
+                .prev_retired_at_ms
+                .is_some_and(|ret| now_ms.saturating_sub(ret) < PREKEY_INFLIGHT_GRACE_MS)
+    });
     if !matches_active && !matches_grace_prev {
         return Err(StorageError::Validation(
             "Epoch envelope recipient_prekey_id does not match recipient active or grace prekey."
@@ -83,6 +90,7 @@ impl<'a> EpochsRepo<'a> {
 
             let users_tbl = read_txn.open_table(USERS_TABLE)?;
             let bundles_tbl = read_txn.open_table(USER_BUNDLES_TABLE)?;
+            let pk_ts_tbl = read_txn.open_table(USER_PREKEY_TIMESTAMPS_TABLE)?;
             let banned_tbl = read_txn.open_table(BANNED_USERS_TABLE)?;
 
             if banned_tbl.get(proposal.proposer_id)?.is_some() {
@@ -122,7 +130,10 @@ impl<'a> EpochsRepo<'a> {
                     StorageError::Validation("Epoch recipient public key bundle not found.".into())
                 })?;
                 let r_bundle: UserPublicBundle = postcard::from_bytes(raw_b.value())?;
-                verify_recipient_envelope_bundle(env, &r_bundle, now_ms)?;
+                let ts_opt = pk_ts_tbl
+                    .get(env.recipient_id)?
+                    .and_then(|g| postcard::from_bytes::<StoredPrekeyTimestamps>(g.value()).ok());
+                verify_recipient_envelope_bundle(env, &r_bundle, ts_opt.as_ref(), now_ms)?;
             }
             if !proposed_members.contains(&proposal.proposer_id) {
                 return Err(StorageError::Validation(
@@ -158,6 +169,7 @@ impl<'a> EpochsRepo<'a> {
 
         let users_tbl = write_txn.open_table(USERS_TABLE)?;
         let bundles_tbl = write_txn.open_table(USER_BUNDLES_TABLE)?;
+        let pk_ts_tbl = write_txn.open_table(USER_PREKEY_TIMESTAMPS_TABLE)?;
         let banned_tbl = write_txn.open_table(BANNED_USERS_TABLE)?;
         if banned_tbl.get(proposal.proposer_id)?.is_some() {
             return Err(StorageError::Unauthorized(
@@ -181,7 +193,10 @@ impl<'a> EpochsRepo<'a> {
                 StorageError::Validation("Epoch recipient public key bundle not found.".into())
             })?;
             let r_bundle: UserPublicBundle = postcard::from_bytes(raw_b.value())?;
-            verify_recipient_envelope_bundle(env, &r_bundle, now_ms)?;
+            let ts_opt = pk_ts_tbl
+                .get(uid)?
+                .and_then(|g| postcard::from_bytes::<StoredPrekeyTimestamps>(g.value()).ok());
+            verify_recipient_envelope_bundle(env, &r_bundle, ts_opt.as_ref(), now_ms)?;
         }
 
         let mut active_tbl = write_txn.open_table(CHANNEL_ACTIVE_EPOCH_TABLE)?;
@@ -296,6 +311,7 @@ impl<'a> EpochsRepo<'a> {
 
         drop(users_tbl);
         drop(bundles_tbl);
+        drop(pk_ts_tbl);
         drop(banned_tbl);
 
         let signed = SignedGroupEpoch {
@@ -431,5 +447,239 @@ impl<'a> EpochsRepo<'a> {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::ServerStorage;
+    use crate::storage::migrations::ensure_migrated_and_seeded;
+    use crate::storage::schema::META_TABLE;
+    use cescord_crypto::auth::sign_auth_proof;
+    use cescord_crypto::group_keys::create_epoch_proposal;
+    use cescord_crypto::identity::{HybridUserIdentity, generate_signed_prekey};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cescord_srv_unit_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn server_prekey_grace_ignores_client_u64_max_and_fails_closed_when_missing() {
+        let dir = tmp_dir("pk_grace");
+        let (storage, _) = ServerStorage::open(&dir, "GraceTest".into(), 60_000).unwrap();
+        let alice = HybridUserIdentity::generate().unwrap();
+        let now = now_unix_ms();
+        let (_, spk1) = generate_signed_prekey(&alice, 1, now).unwrap();
+        let proof = sign_auth_proof(&alice, &[1u8; 32], "register:alice");
+        let (alice_prof, tok, _) = storage
+            .users()
+            .register_user(
+                "alice",
+                "Alice",
+                "StrongPass!1",
+                "",
+                true,
+                [245, 195, 65],
+                &alice.public_keys(),
+                &spk1,
+                &[1u8; 32],
+                &proof,
+            )
+            .unwrap();
+
+        // Rotate Alice to prekey #2 claiming client-signed created_at_ms = u64::MAX.
+        let (_, spk2_max) = generate_signed_prekey(&alice, 2, u64::MAX).unwrap();
+        storage
+            .users()
+            .update_signed_prekey(alice_prof.id, spk2_max.clone())
+            .unwrap();
+
+        // Immediately after rotation, prekey #1 is inside the 24h server-recorded grace window.
+        let (_, prop_grace_ok) = create_epoch_proposal(
+            &alice,
+            alice_prof.id,
+            2,
+            0,
+            [0u8; 32],
+            1,
+            &[(alice_prof.id, alice.public_keys(), spk1.clone())],
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.epochs().propose_epoch_cas(prop_grace_ok),
+            Ok(EpochCasOutcome::Confirmed(_))
+        ));
+
+        // Backdate server's `prev_retired_at_ms` past 24h -> prekey #1 MUST be rejected even with `spk2.created_at_ms == u64::MAX`.
+        {
+            let wtx = storage.db.begin_write().unwrap();
+            {
+                let mut tbl = wtx.open_table(USER_PREKEY_TIMESTAMPS_TABLE).unwrap();
+                let expired = StoredPrekeyTimestamps {
+                    active_prekey_id: 2,
+                    active_published_at_ms: now.saturating_sub(PREKEY_INFLIGHT_GRACE_MS + 10_000),
+                    prev_prekey_id: Some(1),
+                    prev_retired_at_ms: Some(now.saturating_sub(PREKEY_INFLIGHT_GRACE_MS + 10_000)),
+                };
+                tbl.insert(alice_prof.id, encode_row(&expired).unwrap().as_slice())
+                    .unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        let ep1 = storage.epochs().latest_channel_epoch(2).unwrap().unwrap();
+        let prev_hash = group_proposal_hash(&ep1.proposal);
+        let (_, prop_expired) = create_epoch_proposal(
+            &alice,
+            alice_prof.id,
+            2,
+            1,
+            prev_hash,
+            2,
+            &[(alice_prof.id, alice.public_keys(), spk1.clone())],
+        )
+        .unwrap();
+        assert!(
+            storage.epochs().propose_epoch_cas(prop_expired).is_err(),
+            "expired server grace window must reject prekey #1 despite spk.created_at_ms == u64::MAX"
+        );
+
+        // Delete server timestamp row entirely -> must fail closed for prekey #1 while allowing active prekey #2.
+        {
+            let wtx = storage.db.begin_write().unwrap();
+            {
+                let mut tbl = wtx.open_table(USER_PREKEY_TIMESTAMPS_TABLE).unwrap();
+                tbl.remove(alice_prof.id).unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        let (_, prop_missing_ts) = create_epoch_proposal(
+            &alice,
+            alice_prof.id,
+            2,
+            1,
+            prev_hash,
+            2,
+            &[(alice_prof.id, alice.public_keys(), spk1)],
+        )
+        .unwrap();
+        assert!(storage.epochs().propose_epoch_cas(prop_missing_ts).is_err());
+
+        let (_, prop_active_ok) = create_epoch_proposal(
+            &alice,
+            alice_prof.id,
+            2,
+            1,
+            prev_hash,
+            2,
+            &[(alice_prof.id, alice.public_keys(), spk2_max)],
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.epochs().propose_epoch_cas(prop_active_ok),
+            Ok(EpochCasOutcome::Confirmed(_))
+        ));
+
+        // Atomic ban + revoke: register Bob, ban him, and verify both token and password logins fail.
+        let bob = HybridUserIdentity::generate().unwrap();
+        let (_, bob_spk) = generate_signed_prekey(&bob, 1, now).unwrap();
+        let invite = storage.users().get_invite_code().unwrap();
+        let bob_reg = sign_auth_proof(&bob, &[2u8; 32], "register:bob");
+        let (bob_prof, bob_tok, _) = storage
+            .users()
+            .register_user(
+                "bob",
+                "Bob",
+                "StrongPass!2",
+                &invite,
+                false,
+                [90, 200, 120],
+                &bob.public_keys(),
+                &bob_spk,
+                &[2u8; 32],
+                &bob_reg,
+            )
+            .unwrap();
+        storage
+            .users()
+            .ban_and_revoke_user_authorized(bob_prof.id, Role::Owner, "Alice", "atomic test")
+            .unwrap();
+        let bob_tok_proof = sign_auth_proof(&bob, &[3u8; 32], "token:bob");
+        assert!(
+            storage
+                .users()
+                .login_token_signed(bob_tok.as_bytes(), &[3u8; 32], &bob_tok_proof)
+                .is_err()
+        );
+        let bob_pw_proof = sign_auth_proof(&bob, &[4u8; 32], "login:bob");
+        assert!(
+            storage
+                .users()
+                .login_password_signed("bob", "StrongPass!2", &[4u8; 32], &bob_pw_proof)
+                .is_err()
+        );
+        // Active login admissibility rejects banned accounts and superseded tokens.
+        assert!(
+            storage
+                .users()
+                .verify_active_login_admissible(bob_prof.id, bob_tok.as_bytes())
+                .is_err()
+        );
+        assert!(
+            storage
+                .users()
+                .verify_active_login_admissible(alice_prof.id, tok.as_bytes())
+                .is_ok()
+        );
+        assert!(
+            storage
+                .users()
+                .verify_active_login_admissible(alice_prof.id, &[0xAAu8; 32])
+                .is_err()
+        );
+        drop(storage);
+
+        // Corrupt 2-byte and v0 `schema_version` must return clear corruption errors, not "v0 is newer".
+        let bad_db_path = dir.join("corrupt.redb");
+        let bad_db = Database::create(&bad_db_path).unwrap();
+        {
+            let wtx = bad_db.begin_write().unwrap();
+            {
+                let mut meta = wtx.open_table(META_TABLE).unwrap();
+                meta.insert("schema_version", [9u8, 0u8].as_slice())
+                    .unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        let err = ensure_migrated_and_seeded(&bad_db, "Bad").unwrap_err();
+        assert!(err.contains("corrupted"), "unexpected error: {err}");
+        {
+            let wtx = bad_db.begin_write().unwrap();
+            {
+                let mut meta = wtx.open_table(META_TABLE).unwrap();
+                meta.insert("schema_version", 0u32.to_le_bytes().as_slice())
+                    .unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        let err_v0 = ensure_migrated_and_seeded(&bad_db, "Bad").unwrap_err();
+        assert!(
+            err_v0.contains("corrupted"),
+            "unexpected v0 error: {err_v0}"
+        );
+        drop(bad_db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

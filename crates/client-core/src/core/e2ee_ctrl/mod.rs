@@ -50,7 +50,9 @@ pub fn ingest_bundles_into_directory(
     for b in bundles {
         let uid = b.user_id;
         let ed_vk = b.keys.ed25519_vk;
-        let decision = dir.ingest_bundle(b.clone());
+        let Ok(decision) = dir.ingest_bundle(b.clone()) else {
+            continue;
+        };
         match decision {
             TofuDecision::FirstUsePin => {
                 first_use_pins.push((uid, user_bundle_fingerprint(&b.keys)));

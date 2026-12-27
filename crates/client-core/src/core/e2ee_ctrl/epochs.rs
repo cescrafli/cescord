@@ -3,13 +3,13 @@ use super::bridging::{channel_epoch_bounds, send_epoch_sync_request};
 use crate::core::state::{ActiveSession, BgOpResult};
 use crate::store::EpochPersistRecord;
 use cescord_crypto::group_keys::{
-    ChannelEpochKey, create_epoch_proposal, group_proposal_hash, unwrap_verified_epoch_proposal,
-    verify_epoch_proposal_signature,
+    ChannelEpochKey, create_epoch_proposal, group_proposal_hash,
+    unwrap_verified_epoch_proposal_with_prekey_id, verify_epoch_proposal_signature,
 };
 use cescord_crypto::identity::HybridSignedPrekeySecret;
 use cescord_proto::{
-    ChannelId, ChannelInfo, EpochId, MAX_MEMBERS_PER_EPOCH, PublicIdentityKeys, SignedGroupEpoch,
-    SignedPrekeyBundle, UserId,
+    ChannelId, ChannelInfo, ChannelKind, EpochId, MAX_MEMBERS_PER_EPOCH, PublicIdentityKeys,
+    SignedGroupEpoch, SignedPrekeyBundle, UserId,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -145,14 +145,19 @@ fn apply_single_epoch_step(
             .cloned()
     };
 
-    if let Some(ref pk) = proposer_keys
-        && verify_epoch_proposal_signature(&signed.proposal, pk).is_err()
-    {
-        sess.moderation.record_alert(format!(
-            "SECURITY WARNING: Invalid epoch proposal signature for channel #{cid} epoch #{ep}."
-        ));
-        return EpochApplyOutcome::NoOp;
-    }
+    let verified_opt = if let Some(ref pk) = proposer_keys {
+        match verify_epoch_proposal_signature(&signed.proposal, pk) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                sess.moderation.record_alert(format!(
+                    "SECURITY WARNING: Invalid epoch proposal signature for channel #{cid} epoch #{ep}."
+                ));
+                return EpochApplyOutcome::NoOp;
+            }
+        }
+    } else {
+        None
+    };
 
     if ep == 1 {
         if signed.proposal.prev_epoch_hash != [0u8; 32] {
@@ -201,21 +206,11 @@ fn apply_single_epoch_step(
         return EpochApplyOutcome::NoOp;
     }
 
-    let Some(pk) = proposer_keys else {
+    let Some(verified) = verified_opt else {
         if sess.e2ee.pending_epochs.len() < MAX_PENDING_EPOCHS {
             sess.e2ee.pending_epochs.insert((cid, ep), signed.clone());
         }
         return EpochApplyOutcome::NoOp;
-    };
-
-    let verified = match verify_epoch_proposal_signature(&signed.proposal, &pk) {
-        Ok(v) => v,
-        Err(_) => {
-            sess.moderation.record_alert(format!(
-                "SECURITY WARNING: Invalid epoch proposal signature for channel #{cid} epoch #{ep}."
-            ));
-            return EpochApplyOutcome::NoOp;
-        }
     };
 
     let roster_vec: Vec<UserId> = signed
@@ -272,16 +267,24 @@ fn apply_single_epoch_step(
     let own_key = sess.e2ee.proposed_epoch_keys.remove(&(cid, ep, this_hash));
     let is_own_proposal = own_key.is_some();
     let prekey_refs: Vec<&HybridSignedPrekeySecret> = sess.e2ee.prekey_secrets.iter().collect();
-    let unwrapped_key = own_key.or_else(|| {
-        unwrap_verified_epoch_proposal(
+    let (unwrapped_key, unwrapped_via_imported_prekey) = if let Some(k) = own_key {
+        (Some(k), false)
+    } else {
+        match unwrap_verified_epoch_proposal_with_prekey_id(
             verified,
             sess.me.id,
             &sess.user_identity.fingerprint(),
             &prekey_refs,
-        )
-        .ok()
-    });
+        ) {
+            Ok((k, pk_id)) => (Some(k), sess.e2ee.imported_prekey_ids.contains(&pk_id)),
+            Err(_) => (None, false),
+        }
+    };
 
+    let is_voice_channel = sess
+        .channels
+        .iter()
+        .any(|c| c.id == cid && c.kind == ChannelKind::Voice);
     let mut secret_to_persist = None;
     if let Some(key) = unwrapped_key {
         if !sess.e2ee.strict_ephemeral_fs {
@@ -289,7 +292,7 @@ fn apply_single_epoch_step(
             transient_keys.insert((cid, ep), key.clone());
         }
         // Double-lock against ChaCha20-Poly1305 nonce reuse: never initialize a live SenderChainState
-        // for cold-hydrated, pre-boot, already-pinned, or previously-sent epochs.
+        // for cold-hydrated, pre-boot, already-pinned, backup-imported-prekey, or previously-sent epochs.
         let boot_ep = sess
             .e2ee
             .session_boot_epochs
@@ -299,6 +302,7 @@ fn apply_single_epoch_step(
         let my_live_uid = if is_own_proposal
             || (is_live_confirm
                 && !hash_already_pinned
+                && !unwrapped_via_imported_prekey
                 && ep > boot_ep
                 && !sess.e2ee.own_sent_epochs_seen.contains(&(cid, ep)))
         {
@@ -310,6 +314,7 @@ fn apply_single_epoch_step(
             .e2ee
             .keyring
             .install_epoch(key, &roster_vec, my_live_uid)
+            && is_voice_channel
         {
             sess.conn.voice_crypto.install_voice_key(voice_key);
         }

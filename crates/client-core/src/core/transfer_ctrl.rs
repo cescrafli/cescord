@@ -431,9 +431,15 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
 }
 
 fn decode_guarded_image(hash: [u8; 32], plain_bytes: &[u8]) -> Option<DecodedImageReady> {
+    use image::{ImageFormat, Limits};
+
     let reader = ImageReader::new(Cursor::new(plain_bytes))
         .with_guessed_format()
         .ok()?;
+    let fmt = match reader.format() {
+        Some(f @ (ImageFormat::Png | ImageFormat::Jpeg)) => f,
+        _ => return None,
+    };
     let (w, h) = reader.into_dimensions().ok()?;
     if w == 0
         || h == 0
@@ -443,7 +449,13 @@ fn decode_guarded_image(hash: [u8; 32], plain_bytes: &[u8]) -> Option<DecodedIma
     {
         return None;
     }
-    let img = image::load_from_memory(plain_bytes).ok()?;
+    let mut strict_reader = ImageReader::with_format(Cursor::new(plain_bytes), fmt);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
+    strict_reader.limits(limits);
+    let img = strict_reader.decode().ok()?;
     let rgba = img.to_rgba8();
     Some(DecodedImageReady {
         hash,
@@ -561,11 +573,15 @@ pub fn handle_bg_op_result(
         BgOpResult::PrekeyRotated {
             secrets,
             active_bundle,
+            active_is_imported,
+            imported_prekey_ids,
             grace_count,
             notice,
         } => {
             sess.e2ee.prekey_secrets = secrets;
             sess.e2ee.active_prekey = Some(active_bundle.clone());
+            sess.e2ee.active_is_imported = active_is_imported;
+            sess.e2ee.imported_prekey_ids = imported_prekey_ids;
             sess.e2ee.prekey_grace_count = grace_count;
             sess.e2ee.prekey_publish_confirmed = false;
             sess.e2ee.last_prekey_publish_attempt = Some(Instant::now());
@@ -581,6 +597,11 @@ pub fn handle_bg_op_result(
                 }));
             }
         }
+        BgOpResult::PrekeyFastForwardFailed(err) => {
+            sess.e2ee.prekey_recovery_halted = true;
+            sess.e2ee.prekey_publish_confirmed = true;
+            bg_errors.push(err);
+        }
         BgOpResult::EpochCachePurged { removed } => {
             sess.pending_banner_notice = Some(format!(
                 "Local epoch key cache cleared ({removed} DPAPI entries removed)."
@@ -590,5 +611,27 @@ pub fn handle_bg_op_result(
             sess.pending_banner_notice = Some(msg);
         }
         BgOpResult::Error(err) => bg_errors.push(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_guarded_image_rejects_tiff_even_with_feature_unification() {
+        // Little-endian TIFF magic ("II*\0" + IFD offset 8) works standalone and under feature unification.
+        let tiff_bytes: &[u8] = b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        assert!(
+            decode_guarded_image([1u8; 32], tiff_bytes).is_none(),
+            "TIFF payload must be rejected despite feature unification"
+        );
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode test png");
+        let decoded = decode_guarded_image([2u8; 32], &png_bytes).expect("valid PNG must decode");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
     }
 }

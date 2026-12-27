@@ -223,7 +223,7 @@ fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), String> 
     map
 }
 
-fn is_dependency_section(name: &str) -> bool {
+fn is_dependency_table(name: &str) -> bool {
     name == "dependencies"
         || name == "dev-dependencies"
         || name == "build-dependencies"
@@ -231,6 +231,88 @@ fn is_dependency_section(name: &str) -> bool {
         || name.ends_with(".dependencies")
         || name.ends_with(".dev-dependencies")
         || name.ends_with(".build-dependencies")
+}
+
+fn is_dependency_subtable(name: &str) -> bool {
+    name.starts_with("dependencies.")
+        || name.starts_with("dev-dependencies.")
+        || name.starts_with("build-dependencies.")
+        || name.starts_with("workspace.dependencies.")
+        || name.contains(".dependencies.")
+        || name.contains(".dev-dependencies.")
+        || name.contains(".build-dependencies.")
+}
+
+fn is_dependency_section(name: &str) -> bool {
+    is_dependency_table(name) || is_dependency_subtable(name)
+}
+
+fn check_manifest_dependency_policies(
+    path: &std::path::Path,
+    parsed: &BTreeMap<String, BTreeMap<String, TomlVal>>,
+) -> Result<(), String> {
+    for (sec_name, table) in parsed {
+        if is_dependency_subtable(sec_name) {
+            if let Some(ver) = table.get("version").and_then(TomlVal::as_str)
+                && ver.trim() == "*"
+            {
+                return Err(format!(
+                    "Wildcard version dependency `*` forbidden in {} [{sec_name}]",
+                    path.display()
+                ));
+            }
+            if table.contains_key("path")
+                && !table
+                    .get("version")
+                    .and_then(TomlVal::as_str)
+                    .is_some_and(|v| !v.is_empty())
+            {
+                return Err(format!(
+                    "Path dependency sub-table without explicit version triggers cargo-deny wildcard error in {} [{sec_name}]",
+                    path.display()
+                ));
+            }
+            continue;
+        }
+        if !is_dependency_table(sec_name) {
+            continue;
+        }
+        for (dep_name, dep_val) in table {
+            match dep_val {
+                TomlVal::Str(ver) => {
+                    if ver.trim() == "*" {
+                        return Err(format!(
+                            "Wildcard version dependency `*` forbidden for `{dep_name}` in {} [{sec_name}]",
+                            path.display()
+                        ));
+                    }
+                }
+                TomlVal::InlineTable(it) => {
+                    if let Some(ver) = it.get("version").and_then(TomlVal::as_str)
+                        && ver.trim() == "*"
+                    {
+                        return Err(format!(
+                            "Wildcard version dependency `*` forbidden for `{dep_name}` in {} [{sec_name}]",
+                            path.display()
+                        ));
+                    }
+                    if it.contains_key("path")
+                        && !it
+                            .get("version")
+                            .and_then(TomlVal::as_str)
+                            .is_some_and(|v| !v.is_empty())
+                    {
+                        return Err(format!(
+                            "Path dependency `{dep_name}` without explicit version triggers cargo-deny wildcard error in {} [{sec_name}]",
+                            path.display()
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -298,42 +380,8 @@ fn repo_policy_no_license_private_publish_and_no_wildcard_dependencies() {
                 path.display()
             );
         }
-        for (sec_name, table) in &parsed {
-            if !is_dependency_section(sec_name) {
-                continue;
-            }
-            for (dep_name, dep_val) in table {
-                match dep_val {
-                    TomlVal::Str(ver) => {
-                        assert_ne!(
-                            ver.trim(),
-                            "*",
-                            "Wildcard version dependency `*` forbidden for `{dep_name}` in {} [{sec_name}]",
-                            path.display()
-                        );
-                    }
-                    TomlVal::InlineTable(it) => {
-                        if let Some(ver) = it.get("version").and_then(TomlVal::as_str) {
-                            assert_ne!(
-                                ver.trim(),
-                                "*",
-                                "Wildcard version dependency `*` forbidden for `{dep_name}` in {} [{sec_name}]",
-                                path.display()
-                            );
-                        }
-                        if it.contains_key("path") {
-                            assert!(
-                                it.get("version")
-                                    .and_then(TomlVal::as_str)
-                                    .is_some_and(|v| !v.is_empty()),
-                                "Path dependency `{dep_name}` without explicit version triggers cargo-deny wildcard error in {} [{sec_name}]",
-                                path.display()
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if let Err(err) = check_manifest_dependency_policies(&path, &parsed) {
+            panic!("{err}");
         }
     }
 
@@ -354,4 +402,29 @@ fn repo_policy_no_license_private_publish_and_no_wildcard_dependencies() {
             }
         }
     }
+
+    assert!(is_dependency_section("dependencies.foo"));
+    assert!(is_dependency_section(
+        "target.'cfg(windows)'.dependencies.bar"
+    ));
+    assert!(is_dependency_section("workspace.dependencies.baz"));
+    assert!(is_dependency_section("dev-dependencies.qux"));
+    assert!(!is_dependency_section("package"));
+
+    let bad_subtable = parse_toml_sections("[dependencies.foo]\npath = \"../foo\"\n");
+    assert!(
+        check_manifest_dependency_policies(std::path::Path::new("test.toml"), &bad_subtable)
+            .is_err()
+    );
+    let good_subtable =
+        parse_toml_sections("[dependencies.foo]\npath = \"../foo\"\nversion = \"0.2.0\"\n");
+    assert!(
+        check_manifest_dependency_policies(std::path::Path::new("test.toml"), &good_subtable)
+            .is_ok()
+    );
+    let wild_subtable = parse_toml_sections("[dependencies.foo]\nversion = \"*\"\n");
+    assert!(
+        check_manifest_dependency_policies(std::path::Path::new("test.toml"), &wild_subtable)
+            .is_err()
+    );
 }

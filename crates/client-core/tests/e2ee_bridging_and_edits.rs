@@ -64,23 +64,23 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         })
         .await;
 
-        // Alice sends two genuine New messages: first "Jangan transfer uangnya!", then "Gas, setuju banget!"
+        // Alice sends two genuine New messages: first "Do not wire the funds!", then "Go ahead, agreed!"
         if let SessionMode::Connected(ref mut s) = alice.session {
             s.selected_channel = 2;
-            s.ui.draft = "Jangan transfer uangnya!".into();
+            s.ui.draft = "Do not wire the funds!".into();
             send_active_message(s);
         }
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Jangan transfer uangnya!")))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Do not wire the funds!")))
         })
         .await;
 
         if let SessionMode::Connected(ref mut s) = alice.session {
-            s.ui.draft = "Gas, setuju banget!".into();
+            s.ui.draft = "Go ahead, agreed!".into();
             send_active_message(s);
         }
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Gas, setuju banget!")))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Go ahead, agreed!")))
         })
         .await;
 
@@ -89,8 +89,8 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
                 panic!()
             };
             let list = s.messages.get(&2).unwrap();
-            let m1 = list.iter().find(|m| m.body == "Jangan transfer uangnya!").unwrap();
-            let m2 = list.iter().find(|m| m.body == "Gas, setuju banget!").unwrap();
+            let m1 = list.iter().find(|m| m.body == "Do not wire the funds!").unwrap();
+            let m2 = list.iter().find(|m| m.body == "Go ahead, agreed!").unwrap();
             let ep = s.e2ee.keyring.active_epoch(2);
             let mut done_rx = s.e2ee.persist_done_rx.clone();
             let target_gen = s.e2ee.persist_gen;
@@ -114,7 +114,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
                 999_999,
                 ChatOpContext::New,
                 &PlainChatContent {
-                    body: "Gas, setuju banget!".into(),
+                    body: "Go ahead, agreed!".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -129,7 +129,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
                 1000,
                 ChatOpContext::New,
                 &PlainChatContent {
-                    body: "Baris asli B".into(),
+                    body: "Original line B".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -144,7 +144,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
                 1001,
                 ChatOpContext::New,
                 &PlainChatContent {
-                    body: "Baris asli A".into(),
+                    body: "Original line A".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -171,7 +171,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         .await;
         if let SessionMode::Connected(ref s) = alice.session {
             let m1 = s.messages[&2].iter().find(|m| m.id == msg1_id).unwrap();
-            assert_eq!(m1.body, "Jangan transfer uangnya!");
+            assert_eq!(m1.body, "Do not wire the funds!");
             assert!(m1.locked_notice.is_none());
             assert!(m1.edited_at_ms.is_none());
         }
@@ -364,7 +364,7 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         if let SessionMode::Connected(ref mut s) = owner_re.session {
             s.conn.send(ControlClientFrame::KickUser {
                 user_id: 3,
-                reason: "uji rotasi restart".into(),
+                reason: "restart rotation test".into(),
             });
         }
         pump_until(&mut owner_re, |a| {
@@ -501,35 +501,35 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
 
         if let SessionMode::Connected(ref mut sa) = alice.session {
             sa.selected_channel = 2;
-            sa.ui.draft = "Teks Asli".into();
+            sa.ui.draft = "Original Text".into();
             send_active_message(sa);
         }
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Teks Asli")))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.body == "Original Text")))
         })
         .await;
 
         let mid = match &bob.session {
-            SessionMode::Connected(s) => s.messages[&2].iter().find(|m| m.body == "Teks Asli").unwrap().id,
+            SessionMode::Connected(s) => s.messages[&2].iter().find(|m| m.body == "Original Text").unwrap().id,
             _ => panic!(),
         };
         if let SessionMode::Connected(ref mut sa) = alice.session {
-            save_edited_message(sa, 2, mid, "Edit Pertama".into());
+            save_edited_message(sa, 2, mid, "First Edit".into());
         }
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Edit Pertama" && m.edit_revision == 1)))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "First Edit" && m.edit_revision == 1)))
         })
         .await;
         pump_until(&mut alice, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Edit Pertama" && m.edit_revision == 1)))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "First Edit" && m.edit_revision == 1)))
         })
         .await;
 
         if let SessionMode::Connected(ref mut sa) = alice.session {
-            save_edited_message(sa, 2, mid, "Edit Kedua Final".into());
+            save_edited_message(sa, 2, mid, "Second Final Edit".into());
         }
         pump_until(&mut bob, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Edit Kedua Final" && m.edit_revision == 2)))
+            matches!(a.session, SessionMode::Connected(ref s) if s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Second Final Edit" && m.edit_revision == 2)))
         })
         .await;
 
@@ -565,7 +565,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
                 500,
                 ChatOpContext::New,
                 &PlainChatContent {
-                    body: "Rollback ke Asli!".into(),
+                    body: "Rollback to Original!".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -601,7 +601,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
                     edit_revision: 2,
                 },
                 &PlainChatContent {
-                    body: "Palsu di revisi 2!".into(),
+                    body: "Forged at revision 2!".into(),
                     reply_to: None,
                     reply_preview: None,
                     attachment: None,
@@ -646,7 +646,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         pump_until(&mut bob_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
                 if s.history.edit_revisions.get(&(2, mid)) == Some(&(2, ts_v2))
-                && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Edit Kedua Final")))
+                && s.messages.get(&2).is_some_and(|v| v.iter().any(|m| m.id == mid && m.body == "Second Final Edit")))
         })
         .await;
 
@@ -684,7 +684,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         if let SessionMode::Connected(ref mut sb) = bob_re.session {
             let final_m = sb.messages[&2].iter().find(|m| m.id == mid).unwrap();
             assert_eq!(
-                final_m.body, "Edit Kedua Final",
+                final_m.body, "Second Final Edit",
                 "Persisted MESSAGE_EDIT_LEDGER_TABLE MUST block OlderMessages edit rollback across restarts!"
             );
             assert_eq!(final_m.edit_revision, 2);

@@ -431,11 +431,13 @@ impl DirectionalStreamState {
         kh.update(b"cescord_next_key");
         kh.update(&self.epoch.to_le_bytes());
         let next_key = Zeroizing::new(*kh.finalize().as_bytes());
+        kh.reset();
 
         let mut ch = Hasher::new_keyed(&self.chain_key);
         ch.update(b"cescord_next_chain");
         ch.update(&self.epoch.to_le_bytes());
         let next_chain = Zeroizing::new(*ch.finalize().as_bytes());
+        ch.reset();
 
         self.cipher = ChaCha20Poly1305::new((&*next_key).into());
         self.chain_key = next_chain;

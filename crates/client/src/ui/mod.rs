@@ -61,6 +61,10 @@ impl CesCordApp {
         &mut self.controller
     }
 
+    pub fn ui_caches_empty(&self) -> bool {
+        self.caches.is_empty()
+    }
+
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let (new_images, save_dialogs) = self.controller.process_events();
@@ -94,6 +98,9 @@ impl CesCordApp {
         }
 
         let pqc_connected = matches!(self.controller.session, SessionMode::Connected(_));
+        if !pqc_connected && !self.caches.is_empty() {
+            self.caches.clear();
+        }
         titlebar::render_dark_titlebar(ui, pqc_connected);
 
         let needs_anim_repaint = match &self.controller.session {
@@ -148,6 +155,7 @@ impl CesCordApp {
                     }
                     if logout {
                         self.controller.logout();
+                        self.caches.clear();
                     }
                 } else {
                     server_rail::render_server_rail(sess, ui);

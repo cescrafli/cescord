@@ -77,15 +77,15 @@ impl AppController {
                     }
                 }
                 ClientEvent::HandshakeInfo { .. } => {}
-                ClientEvent::TofuMismatch { expected, received } => {
+                ClientEvent::TofuMismatch {
+                    addr,
+                    expected,
+                    received,
+                } => {
                     self.next_reconnect_at = None;
                     if let Some(auth) = self.pending_auth.take() {
-                        self.tofu_conflict = Some(TofuConflict::new(
-                            self.server_addr_input.clone(),
-                            expected,
-                            received,
-                            auth,
-                        ));
+                        self.tofu_conflict =
+                            Some(TofuConflict::new(addr, expected, received, auth));
                     }
                     self.pending_connect_task = None;
                     self.session = SessionMode::Disconnected;

@@ -22,6 +22,19 @@ pub struct UiCaches {
 }
 
 impl UiCaches {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.markdown_jobs.is_empty() && self.row_heights.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.image_order.clear();
+        self.markdown_jobs.clear();
+        self.markdown_order.clear();
+        self.row_heights.clear();
+        self.row_height_order.clear();
+    }
+
     pub fn insert_image(&mut self, hash: [u8; 32], tex: egui::TextureHandle) {
         if !self.images.contains_key(&hash) {
             while self.image_order.len() >= MAX_TEXTURE_CACHE {

@@ -52,18 +52,24 @@ fn track_epoch_meta_entry(
     if !e2ee.epoch_meta_order.contains(&key) {
         e2ee.epoch_meta_order.push_back(key);
     }
-    while e2ee.epoch_meta_order.len() > MAX_EPOCH_META_CACHE {
-        let Some((old_c, old_e)) = e2ee.epoch_meta_order.pop_front() else {
-            break;
-        };
-        let active_e = e2ee.keyring.active_epoch(old_c);
-        let latest_known = e2ee.known_server_epochs.get(&old_c).copied().unwrap_or(0);
-        if old_e == active_e || old_e >= latest_known {
-            continue;
+    if e2ee.epoch_meta_order.len() > MAX_EPOCH_META_CACHE {
+        let mut remaining = e2ee.epoch_meta_order.len();
+        while e2ee.epoch_meta_order.len() > MAX_EPOCH_META_CACHE && remaining > 0 {
+            remaining -= 1;
+            let Some((old_c, old_e)) = e2ee.epoch_meta_order.pop_front() else {
+                break;
+            };
+            let active_e = e2ee.keyring.active_epoch(old_c);
+            let latest_known = e2ee.known_server_epochs.get(&old_c).copied().unwrap_or(0);
+            if old_e == active_e || old_e >= latest_known {
+                // Re-queue protected entries so they can still be evicted once the channel rotates.
+                e2ee.epoch_meta_order.push_back((old_c, old_e));
+                continue;
+            }
+            // Only evict bulky `epoch_rosters`; keep `epoch_hashes`/`epoch_prev_hashes` pinned in RAM
+            // (64 B per epoch) so anti-equivocation verification never loses historical anchors.
+            e2ee.epoch_rosters.remove(&(old_c, old_e));
         }
-        // Only evict bulky `epoch_rosters`; keep `epoch_hashes`/`epoch_prev_hashes` pinned in RAM
-        // (64 B per epoch) so anti-equivocation verification never loses historical anchors.
-        e2ee.epoch_rosters.remove(&(old_c, old_e));
     }
 }
 

@@ -41,6 +41,7 @@ pub enum ClientEvent {
         fingerprint: [u8; 32],
     },
     TofuMismatch {
+        addr: String,
         expected: [u8; 32],
         received: [u8; 32],
     },

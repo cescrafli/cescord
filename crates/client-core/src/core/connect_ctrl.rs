@@ -96,6 +96,7 @@ impl AppController {
     pub fn clear_password_buffers(&mut self) {
         self.password_input.zeroize();
         self.password_confirm_input.zeroize();
+        self.invite_code_input.zeroize();
     }
 
     /// Imports an encrypted `.cescord-id` backup file into the local DPAPI vault so login succeeds on a new PC.
@@ -369,6 +370,7 @@ impl AppController {
         self.next_reconnect_at = None;
         self.clear_password_buffers();
         self.pending_auth = None;
+        self.pending_session = None;
         self.tofu_conflict = None;
         if let Some(prev) = self.pending_connect_task.take() {
             prev.abort();

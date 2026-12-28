@@ -209,7 +209,8 @@ impl VoiceEngine {
         let host = cpal::default_host();
         let probed_rate = self::device::pick_output_device(&host, output_name)
             .and_then(|d| d.default_output_config().ok())
-            .map(|c| c.sample_rate().max(8000))
+            .map(|c| c.sample_rate())
+            .filter(|&r| self::codec::is_valid_audio_rate(r))
             .unwrap_or(VOICE_SAMPLE_RATE);
 
         let shared = Arc::new(SharedAudioState::new(probed_rate));
@@ -220,7 +221,7 @@ impl VoiceEngine {
                 Ok((s, rate)) => (Some(s), rate),
                 Err(e) => {
                     notes.push(format!("Speaker: {e}"));
-                    (None, probed_rate)
+                    (None, VOICE_SAMPLE_RATE)
                 }
             };
 

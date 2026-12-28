@@ -196,7 +196,8 @@ pub(crate) fn render_auth_screen(
                             );
                         }
 
-                        if let Some((ref saved, _)) = ctrl.saved_session {
+                        ui.add_enabled_ui(!connecting, |ui| {
+                            if let Some((ref saved, _)) = ctrl.saved_session {
                             let uname = saved.username.clone();
                             let saddr = saved.server_addr.clone();
                             Frame::NONE
@@ -427,38 +428,38 @@ pub(crate) fn render_auth_screen(
                         }
 
                         ui.add_space(10.0);
-                        ui.add_enabled_ui(!connecting, |ui| {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 34.0],
-                                    Button::new(
-                                        RichText::new("Host Local Server & Enter")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(ACCENT_BLURPLE),
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 34.0],
+                                Button::new(
+                                    RichText::new("Host Local Server & Enter")
+                                        .strong()
+                                        .color(Color32::WHITE),
                                 )
-                                .clicked()
-                            {
-                                ctrl.start_local_server_and_connect();
+                                .fill(ACCENT_BLURPLE),
+                            )
+                            .clicked()
+                        {
+                            ctrl.start_local_server_and_connect();
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 30.0],
+                                Button::new("Connect to Running Local/LAN Server")
+                                    .fill(BG_COMPOSER),
+                            )
+                            .clicked()
+                            || submit_enter
+                        {
+                            match ctrl.build_auth_request() {
+                                Ok(auth) => ctrl.begin_connect(auth, None),
+                                Err(e) => ctrl.banner_message = Some((e, true)),
                             }
-                            ui.add_space(6.0);
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 30.0],
-                                    Button::new("Connect to Running Local/LAN Server")
-                                        .fill(BG_COMPOSER),
-                                )
-                                .clicked()
-                                || submit_enter
-                            {
-                                match ctrl.build_auth_request() {
-                                    Ok(auth) => ctrl.begin_connect(auth, None),
-                                    Err(e) => ctrl.banner_message = Some((e, true)),
-                                }
-                            }
+                        }
                         });
 
+                        let mut cancel_connecting = false;
                         if let SessionMode::Connecting(addr) = &ctrl.session {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -466,7 +467,15 @@ pub(crate) fn render_auth_screen(
                                 ui.label(format!(
                                     "Hybrid Handshake X25519 + ML-KEM-768 -> {addr}..."
                                 ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Cancel").clicked() {
+                                        cancel_connecting = true;
+                                    }
+                                });
                             });
+                        }
+                        if cancel_connecting {
+                            ctrl.logout();
                         }
                     });
 

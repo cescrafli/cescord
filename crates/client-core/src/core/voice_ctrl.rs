@@ -13,6 +13,12 @@ fn ensure_voice_engine_running(sess: &mut ActiveSession) {
             sess.selected_output_device.as_deref(),
         );
         sync_audio_params(sess, &engine);
+        if !engine.has_input_stream() || !engine.has_output_stream() {
+            let _ = sess.bg_tx.send_ui(crate::core::state::BgOpResult::Error(
+                engine.status_message.clone(),
+            ));
+            sess.notify_wakeup();
+        }
         sess.conn
             .voice_crypto
             .set_audio_sink(Some(engine.audio_sink()));

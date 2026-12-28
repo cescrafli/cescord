@@ -443,12 +443,24 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
                 // Move Zeroizing<Vec<u8>> into the decode closure and back to avoid cloning 8 MiB.
                 let (plain_bytes, decoded_image) = if is_image {
                     if let Ok(_permit) = sem.acquire_owned().await {
-                        tokio::task::spawn_blocking(move || {
+                        match tokio::task::spawn_blocking(move || {
                             let img = decode_guarded_image(hash, &plain_bytes);
                             (plain_bytes, img)
                         })
                         .await
-                        .unwrap_or_else(|_| (Zeroizing::new(Vec::new()), None))
+                        {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                let _ = tx
+                                    .send_worker_async(BgOpResult::AttachmentDecryptFailed {
+                                        hash,
+                                        reason: "Image preview worker failed.".into(),
+                                    })
+                                    .await;
+                                crate::notify_wakeup_slot(&wakeup);
+                                return;
+                            }
+                        }
                     } else {
                         (plain_bytes, None)
                     }

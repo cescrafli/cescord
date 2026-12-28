@@ -1150,8 +1150,15 @@ fn v9_1_3_tofu_exact_override_rejects_third_key_and_post_auth_frame_disconnects(
         assert!(res1.is_err());
         let mut saw_mismatch = false;
         while let Ok(ev) = rx1.try_recv() {
-            if let ClientEvent::TofuMismatch { expected, received } = ev {
-                assert_eq!(expected, fp_c);
+            if let ClientEvent::TofuMismatch {
+                addr,
+                expected,
+                received,
+            } = ev
+            {
+                assert_eq!(addr, addr_b);
+                // UI must display the true on-disk pinned key (`fp_a`), not `fp_c`.
+                assert_eq!(expected, fp_a);
                 assert_eq!(received, fp_b);
                 saw_mismatch = true;
             }
@@ -1185,6 +1192,11 @@ fn v9_1_3_tofu_exact_override_rejects_third_key_and_post_auth_frame_disconnects(
                 .unwrap(),
             Some(fp_b)
         );
+        // Logout must wipe pending_session and zeroize invite_code_input.
+        app.invite_code_input = "SECRET-INVITE-1234".into();
+        app.logout();
+        assert!(app.pending_session.is_none());
+        assert!(app.invite_code_input.is_empty());
         drop(app);
         srv_b.shutdown();
 

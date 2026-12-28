@@ -419,6 +419,15 @@ fn render_audio_tab(sess: &mut ActiveSession, ui: &mut egui::Ui) {
                     sess.request_audio_devices_refresh();
                 }
             });
+            if let Some(ref v) = sess.voice {
+                let is_err =
+                    !v.has_input_stream() || !v.has_output_stream() || v.has_stream_error();
+                let color = if is_err { STATUS_DND } else { STATUS_ONLINE };
+                ui.label(RichText::new(&v.status_message).size(11.5).color(color));
+                if let Some(err) = v.last_stream_error() {
+                    ui.label(RichText::new(err).size(11.5).color(STATUS_DND));
+                }
+            }
             ui.add_space(8.0);
 
             let mut dev_changed = false;

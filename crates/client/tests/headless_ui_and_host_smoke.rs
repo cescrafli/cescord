@@ -471,6 +471,10 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
     bob.logout();
     alice_app.controller_mut().logout();
     render_frames(&mut alice_app, &ctx, 1);
+    assert!(
+        alice_app.ui_caches_empty(),
+        "UiCaches (VRAM textures and Markdown LayoutJobs) must be cleared on logout"
+    );
 
     // Verify 2-step TOFU mismatch confirmation guard renders and stays locked until both checks pass.
     let expected_fp = [0x11u8; 32];

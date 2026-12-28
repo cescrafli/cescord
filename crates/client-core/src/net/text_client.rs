@@ -427,7 +427,8 @@ pub async fn connect_client(
                     &event_tx,
                     &wakeup,
                     ClientEvent::TofuMismatch {
-                        expected: approved_fp,
+                        addr: addr_str.to_string(),
+                        expected: pinned.unwrap_or(approved_fp),
                         received: received_fp,
                     },
                 );
@@ -448,7 +449,11 @@ pub async fn connect_client(
                 send_priority_and_wake(
                     &event_tx,
                     &wakeup,
-                    ClientEvent::TofuMismatch { expected, received },
+                    ClientEvent::TofuMismatch {
+                        addr: addr_str.to_string(),
+                        expected,
+                        received,
+                    },
                 );
                 let mut g_err = format!(
                     "SECURITY WARNING (TOFU): Server key for {} changed from {} to {}!",

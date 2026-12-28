@@ -6,11 +6,12 @@ use crate::storage::schema::{
     USER_BUNDLES_TABLE, USER_PREKEY_TIMESTAMPS_TABLE, USERNAMES_TABLE, USERS_TABLE, encode_row,
     now_unix_ms,
 };
+use cescord_crypto::e2ee_text::{ChatOpContext, seal_chat_payload};
 use cescord_crypto::group_keys::{ChannelEpochKey, create_epoch_proposal};
 use cescord_crypto::identity::{HybridUserIdentity, generate_signed_prekey};
 use cescord_proto::{
-    GroupEpochProposal, PresenceStatus, Role, SignedGroupEpoch, SignedPrekeyBundle,
-    UserPublicBundle,
+    EncryptedChatMessage, GroupEpochProposal, MessageBody, PlainChatContent, PresenceStatus, Role,
+    SignedGroupEpoch, SignedPrekeyBundle, UserPublicBundle,
 };
 use redb::{BackendError, Database, StorageBackend};
 use std::io;
@@ -196,9 +197,12 @@ fn base_snapshot_bytes() -> &'static [u8] {
             let mut meta = txn.open_table(META_TABLE).unwrap();
             meta.insert("next_user_id", 4u64.to_le_bytes().as_slice())
                 .unwrap();
+            meta.insert("next_message_id", 4u64.to_le_bytes().as_slice())
+                .unwrap();
             drop(meta);
-            // Seed a confirmed Genesis Epoch 1 on channel #2 so message/edit/CAS-rotate fuzz paths are live.
-            let (_, prop) = fuzz_channel2_genesis_epoch1();
+            // Seed a confirmed Genesis Epoch 1 on channel #2 plus one Owner E2EE message (id = 3)
+            // so Mode 1 add/edit/CAS-rotate fuzz paths all pierce storage validation.
+            let (ep1_key, prop) = fuzz_channel2_genesis_epoch1();
             let confirmed = SignedGroupEpoch {
                 proposal: prop.clone(),
                 confirmed_at_ms: now,
@@ -209,6 +213,38 @@ fn base_snapshot_bytes() -> &'static [u8] {
                 .unwrap();
             let mut act_tbl = txn.open_table(CHANNEL_ACTIVE_EPOCH_TABLE).unwrap();
             act_tbl.insert(2, 1u64).unwrap();
+            let seed_plain = PlainChatContent {
+                body: "seeded owner message".into(),
+                reply_to: None,
+                reply_preview: None,
+                attachment: None,
+            };
+            let seed_env = seal_chat_payload(
+                ep1_key,
+                &users[0].identity,
+                users[0].id,
+                0,
+                1_700_000_000_000,
+                ChatOpContext::New,
+                &seed_plain,
+            )
+            .expect("seed owner e2ee message");
+            let seed_msg = EncryptedChatMessage {
+                id: 3,
+                channel_id: 2,
+                sender_id: users[0].id,
+                sender_name: "owner".into(),
+                sender_color: [245, 195, 65],
+                timestamp_unix_ms: now,
+                edited_at_ms: None,
+                pinned: false,
+                payload: MessageBody::E2ee(seed_env),
+                reactions: Vec::new(),
+            };
+            let mut msg_tbl = txn.open_table(MESSAGES_TABLE).unwrap();
+            msg_tbl
+                .insert((2, 3), encode_row(&seed_msg).unwrap().as_slice())
+                .unwrap();
         }
         txn.commit().expect("commit seed txn");
         drop(db);

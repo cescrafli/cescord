@@ -625,13 +625,13 @@ pub fn seeds_for_target(target_name: &str) -> Vec<Vec<u8>> {
                 2,
                 1_700_000_001_000,
                 ChatOpContext::Edit {
-                    message_id: 1,
+                    message_id: 3,
                     edit_revision: 1,
                 },
                 &plain,
             ) && let Ok(bytes) = postcard::to_allocvec(&env_edit)
             {
-                let mut s = vec![1u8, 0, 2, 1];
+                let mut s = vec![1u8, 0, 2, 3];
                 s.extend_from_slice(&bytes);
                 out.push(s);
             }
@@ -945,6 +945,17 @@ mod tests {
                 .load_messages(2, None, 10)
                 .expect("list messages")
                 .is_empty()
+        );
+        let edit_seed = &storage_seeds[3];
+        assert_eq!(&edit_seed[..4], &[1, 0, 2, 3]);
+        let edit_env =
+            decode_bounded::<EncryptedChatPayload>(&edit_seed[4..], MAX_SERVER_FRAME_LEN)
+                .expect("decode mode 1 edit payload");
+        assert!(
+            st.messages()
+                .edit_encrypted_message(2, 3, &owner_profile, edit_env)
+                .is_ok(),
+            "Mode 1 edit seed must commit an edited message on seeded message (2, 3)"
         );
 
         // 4. Image decode seeds pierce PNG/JPEG while rejecting TIFF/WEBP.

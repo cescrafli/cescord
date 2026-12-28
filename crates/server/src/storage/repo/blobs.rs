@@ -161,6 +161,11 @@ impl<'a> BlobsRepo<'a> {
         let encoded = encode_row(&rec)?;
         let write_txn = self.db.begin_write()?;
         let commit_res = (|| -> Result<(), StorageError> {
+            let channels = write_txn.open_table(CHANNELS_TABLE)?;
+            if channels.get(channel_id)?.is_none() {
+                return Err(StorageError::ChannelNotFound("Channel not found.".into()));
+            }
+            drop(channels);
             let mut total_delta: Option<u64> = None;
             {
                 let mut tbl = write_txn.open_table(ATTACHMENTS_TABLE)?;

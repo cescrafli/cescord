@@ -184,7 +184,7 @@ pub(super) async fn perform_handshake_and_auth(
         Err(err) => return fail_auth_and_flush(out_tx, writer_task, err.to_string()).await,
     };
 
-    let (user_profile, token, new_bundle) = match first_frame {
+    let (mut user_profile, token, new_bundle) = match first_frame {
         ControlClientFrame::Register {
             username,
             display_name,
@@ -305,7 +305,7 @@ pub(super) async fn perform_handshake_and_auth(
                 )
             })
             .await
-            .map_err(|e| format!("Token auth worker error: {e}"))?;
+            .map_err(|_| "Internal authentication worker error.".to_string())?;
 
             match res {
                 Ok((profile, rotated_token)) => (profile, rotated_token, None),
@@ -337,9 +337,14 @@ pub(super) async fn perform_handshake_and_auth(
             .verify_active_login_admissible(uid_check, &tok_check)
     })
     .await
-    .map_err(|e| format!("Login admissibility worker error: {e}"))?;
-    if let Err(err) = admissible {
-        return fail_auth_and_flush(out_tx, writer_task, err.user_message().to_string()).await;
+    .map_err(|_| "Internal authentication worker error.".to_string())?;
+    match admissible {
+        Ok(fresh_profile) => {
+            user_profile = fresh_profile;
+        }
+        Err(err) => {
+            return fail_auth_and_flush(out_tx, writer_task, err.user_message().to_string()).await;
+        }
     }
 
     // Strict one-account-per-device takeover: evict any existing TCP/UDP session for this account

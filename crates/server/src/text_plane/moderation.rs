@@ -301,6 +301,7 @@ pub async fn handle_moderation_frame(
                     .await;
                 return Ok(());
             }
+            let _login_guard = state.acquire_user_login_guard(user_id).await;
             let st = Arc::clone(state);
             let res = tokio::task::spawn_blocking(move || {
                 st.storage.users().set_user_role(user_id, role)

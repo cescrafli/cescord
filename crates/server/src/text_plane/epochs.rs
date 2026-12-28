@@ -40,7 +40,7 @@ pub(super) async fn handle_epoch_frame(
                 Ok::<_, crate::storage::StorageError>((outcome, ch))
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok((EpochCasOutcome::Confirmed(signed), Some(ch)))) => {

@@ -15,6 +15,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 const MAX_CONCURRENT_UPLOADS_PER_CONN: usize = 2;
+pub const MAX_CHUNKS_PER_UPLOAD: usize = 512;
+const MAX_WIRE_UPLOAD_BYTES: u64 = (MAX_ATTACHMENT_BYTES + 64) as u64;
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UPLOAD_HARD_CEILING: Duration = Duration::from_secs(15 * 60);
 
@@ -63,6 +65,8 @@ pub struct PendingUpload {
     pub filename: String,
     pub mime: String,
     pub total_bytes: usize,
+    pub chunks_received: usize,
+    pub max_chunks: usize,
     pub expected_blake3: [u8; 32],
     pub buf: Vec<u8>,
     pub started_at: Instant,
@@ -90,7 +94,7 @@ pub fn start_upload_reassembly_step(
     total_bytes: u64,
     expected_blake3: [u8; 32],
 ) -> Result<(), String> {
-    if total_bytes == 0 || total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 {
+    if total_bytes == 0 || total_bytes > MAX_WIRE_UPLOAD_BYTES {
         return Err("Attachment size must be between 1 B and 8 MiB.".into());
     }
     if !pending_uploads.contains_key(&transfer_id)
@@ -103,6 +107,9 @@ pub fn start_upload_reassembly_step(
         UploadMemoryLease::try_acquire(global_upload_bytes, global_cap, total_bytes as usize)?;
     let now = Instant::now();
     let initial_cap = (total_bytes as usize).min(ATTACHMENT_CHUNK_SIZE);
+    // Scale allowed chunks with payload size (half of 32 KiB chunk size) to stop tiny-upload chunk storms.
+    let max_chunks = (total_bytes.div_ceil((ATTACHMENT_CHUNK_SIZE / 2).max(1) as u64) as usize)
+        .clamp(4, MAX_CHUNKS_PER_UPLOAD);
     pending_uploads.insert(
         transfer_id,
         PendingUpload {
@@ -111,6 +118,8 @@ pub fn start_upload_reassembly_step(
             filename,
             mime,
             total_bytes: total_bytes as usize,
+            chunks_received: 0,
+            max_chunks,
             expected_blake3,
             buf: Vec::with_capacity(initial_cap),
             started_at: now,
@@ -137,6 +146,10 @@ pub fn append_upload_chunk_step(
     {
         return Err("Invalid attachment chunk.".into());
     }
+    if up.chunks_received >= up.max_chunks {
+        return Err("Too many chunks for attachment size.".into());
+    }
+    up.chunks_received += 1;
     up.last_chunk_at = Instant::now();
     up.buf.extend_from_slice(data);
     if up.buf.len() == up.total_bytes {
@@ -192,7 +205,7 @@ pub(super) async fn handle_transfer_frame(
             {
                 return;
             }
-            if total_bytes == 0 || total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 {
+            if total_bytes == 0 || total_bytes > MAX_WIRE_UPLOAD_BYTES {
                 send_upload_failed(
                     out_tx,
                     transfer_id,
@@ -247,7 +260,17 @@ pub(super) async fn handle_transfer_frame(
                 Ok(Some(up)) => up,
                 Ok(None) => return,
                 Err(reason) => {
-                    send_upload_failed(out_tx, transfer_id, reason).await;
+                    if bucket.allow_cost(BUCKET_CAP, BUCKET_REFILL, 2.0) {
+                        send_upload_failed(out_tx, transfer_id, reason).await;
+                    } else {
+                        state.audit.record(
+                            SecurityEventKind::ActionRateLimited,
+                            format!(
+                                "Rate limited UID {} on invalid upload chunk",
+                                user_profile.id
+                            ),
+                        );
+                    }
                     return;
                 }
             };
@@ -317,7 +340,7 @@ pub(super) async fn handle_transfer_frame(
                     st.storage.blobs().open_blob_for_streaming_user(&hash, uid)
                 })
                 .await
-                .map_err(|e| format!("Blob load worker error: {e}"));
+                .map_err(|_| "Internal server worker error.".to_string());
 
                 match res {
                     Ok(Ok((meta, std_file))) => {
@@ -339,11 +362,28 @@ pub(super) async fn handle_transfer_frame(
                         let mut file = tokio::fs::File::from_std(std_file);
                         let mut chunk_buf = vec![0u8; ATTACHMENT_DOWNLOAD_CHUNK_SIZE];
                         let mut hasher = blake3::Hasher::new();
+                        let mut sent_bytes = 0u64;
                         let mut stream_ok = true;
                         loop {
                             match file.read(&mut chunk_buf).await {
                                 Ok(0) => break,
                                 Ok(n) => {
+                                    let next_sent = sent_bytes.saturating_add(n as u64);
+                                    if next_sent > meta.size_bytes {
+                                        let _ = tx
+                                            .send_non_evicting(
+                                                ControlServerFrame::AttachmentDownloadFailed {
+                                                    hash,
+                                                    reason:
+                                                        "Attachment blob integrity check failed."
+                                                            .into(),
+                                                },
+                                            )
+                                            .await;
+                                        stream_ok = false;
+                                        break;
+                                    }
+                                    sent_bytes = next_sent;
                                     hasher.update(&chunk_buf[..n]);
                                     if let Err(err) = tx
                                         .send_bulk(ControlServerFrame::AttachmentDownloadChunk {
@@ -364,14 +404,12 @@ pub(super) async fn handle_transfer_frame(
                                         break;
                                     }
                                 }
-                                Err(e) => {
+                                Err(_) => {
                                     let _ = tx
                                         .send_non_evicting(
                                             ControlServerFrame::AttachmentDownloadFailed {
                                                 hash,
-                                                reason: format!(
-                                                    "Failed reading attachment chunk: {e}"
-                                                ),
+                                                reason: "Internal storage I/O error.".into(),
                                             },
                                         )
                                         .await;

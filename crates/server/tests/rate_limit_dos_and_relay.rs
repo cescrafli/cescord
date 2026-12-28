@@ -1436,3 +1436,158 @@ async fn per_ip_connection_cap_static_udp_port_and_delete_voice_channel_atomicit
 
     handle.shutdown_graceful().await;
 }
+
+#[tokio::test]
+async fn upload_chunk_proportional_cap_bogus_flood_and_role_demotion_refresh() {
+    use cescord_server::text_plane::{
+        MAX_CHUNKS_PER_UPLOAD, append_upload_chunk_step, start_upload_reassembly_step,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Pure unit checks: 512 B upload caps at 4 chunks; 8 MiB caps at 512; u64 overflow rejected.
+    let global_bytes = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut pending = HashMap::new();
+    assert!(
+        start_upload_reassembly_step(
+            &mut pending,
+            &global_bytes,
+            16 * 1024 * 1024,
+            2,
+            1,
+            "overflow.bin".into(),
+            "application/octet-stream".into(),
+            (1u64 << 32) + 100,
+            [0u8; 32],
+        )
+        .is_err()
+    );
+    start_upload_reassembly_step(
+        &mut pending,
+        &global_bytes,
+        16 * 1024 * 1024,
+        2,
+        10,
+        "tiny.bin".into(),
+        "application/octet-stream".into(),
+        512,
+        [1u8; 32],
+    )
+    .unwrap();
+    assert_eq!(pending.get(&10).unwrap().max_chunks, 4);
+    for _ in 0..4 {
+        assert!(
+            append_upload_chunk_step(&mut pending, 10, &[0x42u8])
+                .unwrap()
+                .is_none()
+        );
+    }
+    let chunk_err = append_upload_chunk_step(&mut pending, 10, &[0x42u8])
+        .err()
+        .expect("5th 1-byte chunk on 512 B upload must fail");
+    assert!(chunk_err.contains("Too many chunks"), "got: {chunk_err}");
+    assert_eq!(global_bytes.load(std::sync::atomic::Ordering::Acquire), 0);
+
+    start_upload_reassembly_step(
+        &mut pending,
+        &global_bytes,
+        16 * 1024 * 1024,
+        2,
+        11,
+        "big.bin".into(),
+        "application/octet-stream".into(),
+        (cescord_proto::MAX_ATTACHMENT_BYTES + 64) as u64,
+        [2u8; 32],
+    )
+    .unwrap();
+    assert_eq!(pending.get(&11).unwrap().max_chunks, MAX_CHUNKS_PER_UPLOAD);
+    pending.clear();
+
+    // 2. Live TCP: bogus UploadAttachmentChunk flood drains TokenBucket and suppresses replies.
+    let dir = TempDir::new("chunk_flood_role");
+    let cfg = ServerConfig::local_default(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        dir.0.clone(),
+        "ChunkFlood".into(),
+    );
+    let mut handle = start_server(cfg).await.unwrap();
+    let (id_a, mut tx_a, mut rx_a, _, _, _, _, _, _) =
+        connect_and_register_with_invite(handle.tcp_addr, "owner_cf", "").await;
+    tx_a.send(&ControlClientFrame::GetInviteCode).await.unwrap();
+    let inv = recv_matching(&mut rx_a, |f| match f {
+        ControlServerFrame::InviteCodeInfo { invite_code } => {
+            Some(invite_code.as_str().to_string())
+        }
+        _ => None,
+    })
+    .await;
+    let (id_b, mut tx_b, mut rx_b, _, _, _, _, u_b, tok_b) =
+        connect_and_register_with_invite(handle.tcp_addr, "bob_cf", &inv).await;
+
+    for i in 0..35u64 {
+        tx_b.send(&ControlClientFrame::UploadAttachmentChunk {
+            transfer_id: 90_000 + i,
+            data: vec![1],
+        })
+        .await
+        .unwrap();
+    }
+    tx_b.send(&ControlClientFrame::Ping(77)).await.unwrap();
+    let mut fail_replies = 0usize;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), rx_b.recv::<ControlServerFrame>()).await
+        {
+            Ok(Ok(ControlServerFrame::AttachmentUploadFailed { .. })) => fail_replies += 1,
+            Ok(Ok(ControlServerFrame::Pong(77))) => break,
+            Ok(Ok(_)) => continue,
+            other => panic!("unexpected frame during bogus chunk flood: {other:?}"),
+        }
+    }
+    assert!(
+        (1..=25).contains(&fail_replies),
+        "bogus chunk flood must be throttled by TokenBucket, got {fail_replies} replies"
+    );
+
+    // 3. Role demotion updates `verify_active_login_admissible` authoritatively.
+    tx_a.send(&ControlClientFrame::SetUserRole {
+        user_id: u_b.id,
+        role: cescord_proto::Role::Moderator,
+    })
+    .await
+    .unwrap();
+    recv_matching(&mut rx_a, |f| match f {
+        ControlServerFrame::PresenceDelta { user }
+            if user.id == u_b.id && user.role == cescord_proto::Role::Moderator =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    tx_a.send(&ControlClientFrame::SetUserRole {
+        user_id: u_b.id,
+        role: cescord_proto::Role::Member,
+    })
+    .await
+    .unwrap();
+    recv_matching(&mut rx_a, |f| match f {
+        ControlServerFrame::PresenceDelta { user }
+            if user.id == u_b.id && user.role == cescord_proto::Role::Member =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let (relog, _tx_b2, _rx_b2) = login_token_raw(handle.tcp_addr, &id_b, "bob_cf", &tok_b).await;
+    match relog {
+        ControlServerFrame::AuthOk { user, .. } => {
+            assert_eq!(user.role, cescord_proto::Role::Member);
+        }
+        other => panic!("expected AuthOk with demoted Member role, got {other:?}"),
+    }
+    let _ = id_a;
+
+    handle.shutdown_graceful().await;
+}

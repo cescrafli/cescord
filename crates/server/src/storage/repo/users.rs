@@ -701,13 +701,14 @@ impl<'a> UsersRepo<'a> {
         Ok(banned.get(user_id)?.is_some())
     }
 
-    /// Re-verifies inside `UserLoginGuard` that the account is unbanned and that `token` is still
-    /// live in `SESSIONS_TABLE` (preventing concurrent dual-login races from storing a burned token).
+    /// Re-verifies inside `UserLoginGuard` that the account is unbanned, reloads its current
+    /// `UserProfile` (preventing stale `Role` admission after a concurrent `SetUserRole`), and
+    /// verifies that `token` is still live in `SESSIONS_TABLE`.
     pub fn verify_active_login_admissible(
         &self,
         user_id: UserId,
         token: &[u8; 32],
-    ) -> Result<(), StorageError> {
+    ) -> Result<UserProfile, StorageError> {
         let now = now_unix_ms();
         let t_digest = token_digest(token);
         let read_txn = self.db.begin_read()?;
@@ -729,7 +730,12 @@ impl<'a> UsersRepo<'a> {
                 "Session is invalid or expired.".into(),
             ));
         }
-        Ok(())
+        let users = read_txn.open_table(USERS_TABLE)?;
+        let raw_user = users
+            .get(user_id)?
+            .ok_or_else(|| StorageError::Unauthorized("User record not found.".into()))?;
+        let stored: StoredUser = postcard::from_bytes(raw_user.value())?;
+        Ok(stored.to_profile(true))
     }
 
     pub fn set_user_role(
@@ -836,6 +842,7 @@ impl<'a> UsersRepo<'a> {
             let stored: StoredUser = postcard::from_bytes(val.value())?;
             out.push(stored.to_profile(false));
         }
+        out.truncate(MAX_SNAPSHOT_USERS);
         Ok(out)
     }
 

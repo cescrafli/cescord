@@ -828,3 +828,213 @@ fn v9_1_3_snapshot_prioritization_reaction_cap_and_error_sanitization() {
         "Internal storage I/O error."
     );
 }
+
+#[test]
+fn v9_1_3_topology_caps_three_tier_channels_and_dm_ban_check() {
+    use cescord_proto::UserPublicBundle;
+    use cescord_server::storage::StorageError;
+    use cescord_server::storage::repo::topology::MAX_GUILD_CHANNELS;
+    use cescord_server::storage::schema::{
+        BANNED_USERS_TABLE, DM_PAIRS_TABLE, StoredBanRecord, StoredUser, USER_BUNDLES_TABLE,
+        USERS_TABLE, encode_row,
+    };
+
+    let dir = TempDir::new("v9_1_3_topology");
+    let (storage, _) = ServerStorage::open(&dir.0, "TopoHQ".into(), 300_000).unwrap();
+    let owner_id = HybridUserIdentity::generate().unwrap();
+    let (_, owner_spk) = generate_signed_prekey(&owner_id, 1, 1_700_000_000_000).unwrap();
+    let t_hash = [9u8; 32];
+    let proof = sign_auth_proof(&owner_id, &t_hash, "register:owner_t");
+    let (owner, owner_tok, _) = storage
+        .users()
+        .register_user(
+            "owner_t",
+            "Owner T",
+            "StrongPass!9",
+            "",
+            false,
+            [245, 195, 65],
+            &owner_id.public_keys(),
+            &owner_spk,
+            &t_hash,
+            &proof,
+        )
+        .unwrap();
+
+    // 1. Cap guilds strictly at 64 (1 seeded + 63 created).
+    for i in 2..=64 {
+        storage
+            .topology()
+            .create_guild(&format!("Guild {i}"), "motto")
+            .unwrap();
+    }
+    assert!(matches!(
+        storage.topology().create_guild("Guild 65", "overflow"),
+        Err(StorageError::QuotaExceeded(_))
+    ));
+    assert_eq!(storage.topology().list_guilds().unwrap().len(), 64);
+
+    // 2. Cap non-DM guild channels strictly at 384 (6 seeded + 378 created).
+    for i in 7..=MAX_GUILD_CHANNELS {
+        storage
+            .topology()
+            .create_channel(1, "TEXT", &format!("ch-{i}"), ChannelKind::Text, "")
+            .unwrap();
+    }
+    assert!(matches!(
+        storage
+            .topology()
+            .create_channel(1, "TEXT", "ch-overflow", ChannelKind::Text, ""),
+        Err(StorageError::QuotaExceeded(_))
+    ));
+
+    // 3. Seed 127 active peers (2..=128) + 40 banned peers (129..=168).
+    let dummy_id = HybridUserIdentity::generate().unwrap();
+    let (_, dummy_spk) = generate_signed_prekey(&dummy_id, 1, 1_700_000_000_000).unwrap();
+    let dummy_keys = dummy_id.public_keys();
+    drop(storage);
+    {
+        let db = Database::open(dir.0.join("cescord_server_v9.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut u_tbl = txn.open_table(USERS_TABLE).unwrap();
+            let mut b_tbl = txn.open_table(USER_BUNDLES_TABLE).unwrap();
+            let mut ban_tbl = txn.open_table(BANNED_USERS_TABLE).unwrap();
+            let mut ch_tbl = txn.open_table(CHANNELS_TABLE).unwrap();
+            let mut dm_tbl = txn.open_table(DM_PAIRS_TABLE).unwrap();
+            let mut next_cid = (MAX_GUILD_CHANNELS + 1) as u64;
+            for uid in 2u64..=168 {
+                let su = StoredUser {
+                    id: uid,
+                    username: format!("tu{uid}"),
+                    display_name: format!("TU {uid}"),
+                    password_phc: String::new(),
+                    role: cescord_proto::Role::Member,
+                    duck_color: [100, 150, 200],
+                    status_line: String::new(),
+                    presence: cescord_proto::PresenceStatus::Online,
+                };
+                u_tbl
+                    .insert(uid, encode_row(&su).unwrap().as_slice())
+                    .unwrap();
+                let bundle = UserPublicBundle {
+                    user_id: uid,
+                    key_version: 1,
+                    keys: dummy_keys.clone(),
+                    signed_prekey: Some(dummy_spk.clone()),
+                };
+                b_tbl
+                    .insert(uid, encode_row(&bundle).unwrap().as_slice())
+                    .unwrap();
+                if uid > 128 {
+                    let ban = StoredBanRecord {
+                        user_id: uid,
+                        banned_by: "owner_t".into(),
+                        reason: "archived dm test".into(),
+                        banned_at_ms: 1_700_000_000_000 + uid,
+                    };
+                    ban_tbl
+                        .insert(uid, encode_row(&ban).unwrap().as_slice())
+                        .unwrap();
+                    let pair = (owner.id, uid);
+                    let dm = ChannelInfo {
+                        id: next_cid,
+                        guild_id: 0,
+                        category: "DIRECT MESSAGES".into(),
+                        name: format!("dm-{}-{}", pair.0, pair.1),
+                        kind: ChannelKind::DirectMessage,
+                        topic: "archived".into(),
+                        dm_participants: Some(pair),
+                    };
+                    ch_tbl
+                        .insert(next_cid, encode_row(&dm).unwrap().as_slice())
+                        .unwrap();
+                    dm_tbl.insert(pair, next_cid).unwrap();
+                    next_cid += 1;
+                }
+            }
+            let mut meta = txn.open_table(META_TABLE).unwrap();
+            meta.insert("next_channel_id", next_cid.to_le_bytes().as_slice())
+                .unwrap();
+            // Insert a 65th guild directly to verify list_guilds defensive truncation.
+            let extra_g = GuildInfo {
+                id: 65,
+                name: "Legacy 65".into(),
+                motto: String::new(),
+                badge_text: "L6".into(),
+            };
+            let mut g_tbl = txn.open_table(GUILDS_TABLE).unwrap();
+            g_tbl
+                .insert(65, encode_row(&extra_g).unwrap().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let (storage, _) = ServerStorage::open(&dir.0, "TopoHQ".into(), 300_000).unwrap();
+    assert_eq!(storage.topology().list_guilds().unwrap().len(), 64);
+
+    // Banned `user_a` must be rejected by open_or_create_dm.
+    assert!(matches!(
+        storage.topology().open_or_create_dm(129, owner.id),
+        Err(StorageError::Unauthorized(_))
+    ));
+
+    // All 127 active DMs succeed even with 384 guild channels + 40 archived banned DMs already stored.
+    for uid in 2u64..=128 {
+        storage.topology().open_or_create_dm(owner.id, uid).unwrap();
+    }
+
+    // 3-tier snapshot returns exactly 512: 384 guild + 127 active DMs + newest banned DM (peer 168).
+    let visible = storage.topology().list_channels_for_user(owner.id).unwrap();
+    assert_eq!(visible.len(), 512);
+    assert_eq!(
+        visible
+            .iter()
+            .filter(|c| c.kind != ChannelKind::DirectMessage)
+            .count(),
+        384
+    );
+    assert_eq!(
+        visible
+            .iter()
+            .filter(|c| c.dm_participants.is_some_and(|(_, p1)| p1 <= 128))
+            .count(),
+        127
+    );
+    let archived: Vec<_> = visible
+        .iter()
+        .filter(|c| c.dm_participants.is_some_and(|(_, p1)| p1 > 128))
+        .collect();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].dm_participants, Some((owner.id, 168)));
+
+    // `store_blob` must reject a deleted channel inside write_txn without leaving zombie rows.
+    let _ = storage.topology().delete_channel(384).unwrap();
+    let blob_data = b"deleted channel payload";
+    let blob_hash = *blake3::hash(blob_data).as_bytes();
+    assert!(matches!(
+        storage.blobs().store_blob(
+            384,
+            owner.id,
+            "late.bin",
+            "application/octet-stream",
+            blob_hash,
+            blob_data
+        ),
+        Err(StorageError::ChannelNotFound(_))
+    ));
+    assert!(storage.blobs().load_blob(&blob_hash).is_err());
+
+    // `verify_active_login_admissible` reloads the authoritative role from USERS_TABLE.
+    storage
+        .users()
+        .set_user_role(2, cescord_proto::Role::Moderator)
+        .unwrap();
+    let fresh_owner = storage
+        .users()
+        .verify_active_login_admissible(owner.id, owner_tok.as_bytes())
+        .unwrap();
+    assert_eq!(fresh_owner.role, cescord_proto::Role::Owner);
+    assert_eq!(storage.users().list_all_users().unwrap().len(), 128);
+}

@@ -5,7 +5,8 @@ mod transfers;
 
 pub use moderation::handle_moderation_frame;
 pub use transfers::{
-    PendingUpload, UploadMemoryLease, append_upload_chunk_step, start_upload_reassembly_step,
+    MAX_CHUNKS_PER_UPLOAD, PendingUpload, UploadMemoryLease, append_upload_chunk_step,
+    start_upload_reassembly_step,
 };
 
 use crate::audit::SecurityEventKind;

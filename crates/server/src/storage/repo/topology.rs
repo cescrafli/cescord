@@ -5,10 +5,14 @@ use crate::storage::schema::{
     MESSAGES_TABLE, MSG_BLOBS_TABLE, USERS_TABLE, alloc_id, encode_row,
 };
 use cescord_proto::{
-    ChannelId, ChannelInfo, ChannelKind, GuildId, GuildInfo, MAX_NAME_LEN, MAX_TOPIC_LEN, UserId,
+    ChannelId, ChannelInfo, ChannelKind, GuildId, GuildInfo, MAX_MEMBERS_PER_EPOCH, MAX_NAME_LEN,
+    MAX_SNAPSHOT_CHANNELS, MAX_SNAPSHOT_GUILDS, MAX_TOPIC_LEN, UserId,
 };
-use redb::{Database, ReadableDatabase, ReadableTable};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use std::collections::HashSet;
+
+/// Leaves full 128-peer DM headroom (`512 - 128 = 384`) so active members can always DM each other.
+pub const MAX_GUILD_CHANNELS: usize = MAX_SNAPSHOT_CHANNELS - MAX_MEMBERS_PER_EPOCH;
 
 pub struct TopologyRepo<'a> {
     pub(crate) db: &'a Database,
@@ -40,6 +44,14 @@ impl<'a> TopologyRepo<'a> {
             .collect::<String>()
             .to_uppercase();
         let write_txn = self.db.begin_write()?;
+        {
+            let guilds = write_txn.open_table(GUILDS_TABLE)?;
+            if guilds.len()? >= MAX_SNAPSHOT_GUILDS as u64 {
+                return Err(StorageError::QuotaExceeded(
+                    "Maximum 64 server workspaces reached.".into(),
+                ));
+            }
+        }
         let id = alloc_id(&write_txn, "next_guild_id")?;
         let guild = GuildInfo {
             id,
@@ -120,6 +132,21 @@ impl<'a> TopologyRepo<'a> {
             if guilds.get(guild_id)?.is_none() {
                 return Err(StorageError::Validation("Server not found.".into()));
             }
+            drop(guilds);
+            let channels = write_txn.open_table(CHANNELS_TABLE)?;
+            let mut non_dm_count = 0usize;
+            for entry in channels.iter()? {
+                let (_, val) = entry?;
+                let ch: ChannelInfo = postcard::from_bytes(val.value())?;
+                if ch.kind != ChannelKind::DirectMessage {
+                    non_dm_count += 1;
+                }
+            }
+            if non_dm_count >= MAX_GUILD_CHANNELS {
+                return Err(StorageError::QuotaExceeded(
+                    "Maximum 384 guild channels reached.".into(),
+                ));
+            }
         }
         let id = alloc_id(&write_txn, "next_channel_id")?;
         let ch = ChannelInfo {
@@ -159,10 +186,18 @@ impl<'a> TopologyRepo<'a> {
         let write_txn = self.db.begin_write()?;
         let existing_id = {
             let users = write_txn.open_table(USERS_TABLE)?;
+            if users.get(user_a)?.is_none() {
+                return Err(StorageError::Unauthorized("User account not found.".into()));
+            }
             if users.get(user_b)?.is_none() {
                 return Err(StorageError::Validation("Target user not found.".into()));
             }
             let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+            if banned.get(user_a)?.is_some() {
+                return Err(StorageError::Unauthorized(
+                    "Your account has been kicked and banned from this server.".into(),
+                ));
+            }
             if banned.get(user_b)?.is_some() {
                 return Err(StorageError::Validation(
                     "Cannot open a direct message with a banned user.".into(),
@@ -179,6 +214,40 @@ impl<'a> TopologyRepo<'a> {
             })?;
             (postcard::from_bytes(raw.value())?, false)
         } else {
+            {
+                // Defense-in-depth for legacy migrated DBs: count guild + active-peer DMs for both users.
+                let users = write_txn.open_table(USERS_TABLE)?;
+                let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+                let channels = write_txn.open_table(CHANNELS_TABLE)?;
+                let mut count_a = 0usize;
+                let mut count_b = 0usize;
+                for entry in channels.iter()? {
+                    let (_, val) = entry?;
+                    let ch: ChannelInfo = postcard::from_bytes(val.value())?;
+                    if ch.kind != ChannelKind::DirectMessage {
+                        count_a += 1;
+                        count_b += 1;
+                    } else if let Some((p0, p1)) = ch.dm_participants {
+                        if p0 == user_a || p1 == user_a {
+                            let peer = if p0 == user_a { p1 } else { p0 };
+                            if users.get(peer)?.is_some() && banned.get(peer)?.is_none() {
+                                count_a += 1;
+                            }
+                        }
+                        if p0 == user_b || p1 == user_b {
+                            let peer = if p0 == user_b { p1 } else { p0 };
+                            if users.get(peer)?.is_some() && banned.get(peer)?.is_none() {
+                                count_b += 1;
+                            }
+                        }
+                    }
+                }
+                if count_a >= MAX_SNAPSHOT_CHANNELS || count_b >= MAX_SNAPSHOT_CHANNELS {
+                    return Err(StorageError::QuotaExceeded(
+                        "Maximum active channel limit reached.".into(),
+                    ));
+                }
+            }
             let cid = alloc_id(&write_txn, "next_channel_id")?;
             let ch = ChannelInfo {
                 id: cid,
@@ -300,6 +369,7 @@ impl<'a> TopologyRepo<'a> {
             let (_, val) = entry?;
             guilds.push(postcard::from_bytes(val.value())?);
         }
+        guilds.truncate(MAX_SNAPSHOT_GUILDS);
         Ok(guilds)
     }
 
@@ -317,20 +387,46 @@ impl<'a> TopologyRepo<'a> {
         Ok(ids)
     }
 
+    /// Returns at most `MAX_SNAPSHOT_CHANNELS` (512) visible channels using 3-tier prioritization:
+    /// guild (non-DM) channels, active-peer DMs (`<= 127`), and archived DMs with banned/deleted
+    /// peers ordered newest-first (`ch.id DESC`) to fill remaining headroom.
     pub fn list_channels_for_user(
         &self,
         user_id: UserId,
     ) -> Result<Vec<ChannelInfo>, StorageError> {
         let read_txn = self.db.begin_read()?;
         let channels_tbl = read_txn.open_table(CHANNELS_TABLE)?;
-        let mut channels = Vec::new();
+        let users_tbl = read_txn.open_table(USERS_TABLE)?;
+        let banned_tbl = read_txn.open_table(BANNED_USERS_TABLE)?;
+        let mut guild_chs = Vec::new();
+        let mut active_dms = Vec::new();
+        let mut archived_dms = Vec::new();
         for entry in channels_tbl.iter()? {
             let (_, val) = entry?;
             let ch: ChannelInfo = postcard::from_bytes(val.value())?;
-            if ch.allows_user(user_id) {
-                channels.push(ch);
+            if !ch.allows_user(user_id) {
+                continue;
+            }
+            if ch.kind != ChannelKind::DirectMessage {
+                guild_chs.push(ch);
+            } else if let Some((p0, p1)) = ch.dm_participants {
+                let peer = if p0 == user_id { p1 } else { p0 };
+                if users_tbl.get(peer)?.is_some() && banned_tbl.get(peer)?.is_none() {
+                    active_dms.push(ch);
+                } else {
+                    archived_dms.push(ch);
+                }
             }
         }
-        Ok(channels)
+        archived_dms.sort_by_key(|c| std::cmp::Reverse(c.id));
+        let mut out = Vec::with_capacity(
+            (guild_chs.len() + active_dms.len() + archived_dms.len()).min(MAX_SNAPSHOT_CHANNELS),
+        );
+        out.extend(guild_chs);
+        out.extend(active_dms);
+        let remaining = MAX_SNAPSHOT_CHANNELS.saturating_sub(out.len());
+        out.extend(archived_dms.into_iter().take(remaining));
+        out.truncate(MAX_SNAPSHOT_CHANNELS);
+        Ok(out)
     }
 }

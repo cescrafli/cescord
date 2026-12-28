@@ -130,12 +130,20 @@ impl SecurityAuditLog {
                             let _ = f.flush();
                         }
                     }
+                    if file.is_none() {
+                        file = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .ok();
+                    }
                     rotate_if_oversized(&path, max_bytes, &mut file);
-                    if let Some(f) = file.as_mut()
-                        && writeln!(f, "{line}").is_ok()
-                    {
-                        let _ = f.flush();
-                        continue;
+                    if let Some(f) = file.as_mut() {
+                        if writeln!(f, "{line}").is_ok() {
+                            let _ = f.flush();
+                            continue;
+                        }
+                        file = None;
                     }
                     let _ = writeln!(std::io::stderr(), "[AUDIT] {line}");
                 }

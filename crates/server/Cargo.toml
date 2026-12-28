@@ -7,12 +7,18 @@ publish.workspace = true
 [[bin]]
 name = "cescord-server"
 path = "src/main.rs"
+required-features = ["cli-signal"]
+
+[features]
+default = ["cli-signal"]
+cli-signal = ["tokio/signal"]
+fuzzing = []
 
 [dependencies]
 cescord-proto.workspace = true
 cescord-crypto.workspace = true
 
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util", "macros"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time", "fs", "io-util", "macros"] }
 serde.workspace = true
 postcard.workspace = true
 redb.workspace = true

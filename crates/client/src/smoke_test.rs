@@ -199,7 +199,7 @@ impl eframe::App for CesCordSmokeApp {
                             invite_code: inv,
                             duck_color: [100, 180, 250],
                         },
-                        false,
+                        None,
                     );
                 }
 

@@ -1,6 +1,9 @@
 mod handshake_auth;
 mod session_loop;
 
+pub use handshake_auth::decode_preauth_client_hello_step;
+pub use session_loop::{PostAuthStepOutcome, process_postauth_frame_step};
+
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::HandshakeRateLimiter;
 use crate::rooms::SharedState;

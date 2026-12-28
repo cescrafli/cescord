@@ -16,6 +16,25 @@ use std::time::{Duration, SystemTime};
 
 static TMP_BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn verify_existing_blob_blake3(path: &Path, expected: &[u8; 32]) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    hasher.finalize().as_bytes() == expected
+}
+
 pub struct BlobsRepo<'a> {
     pub(crate) db: &'a Database,
     pub(crate) attachments_dir: &'a PathBuf,
@@ -111,8 +130,8 @@ impl<'a> BlobsRepo<'a> {
         let hex = hex_blake3(&actual);
         let disk_path = self.attachments_dir.join(format!("{hex}.bin"));
         let needs_write = match fs::metadata(&disk_path) {
-            Ok(md) => md.len() != size_bytes,
-            Err(_) => true,
+            Ok(md) if md.len() == size_bytes => !verify_existing_blob_blake3(&disk_path, &actual),
+            _ => true,
         };
         if needs_write {
             let seq = TMP_BLOB_SEQ.fetch_add(1, Ordering::Relaxed);

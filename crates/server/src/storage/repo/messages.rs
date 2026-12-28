@@ -1,19 +1,32 @@
 use crate::storage::StorageError;
 use crate::storage::schema::{
-    ATTACHMENTS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE, CHANNEL_ACTIVE_EPOCH_TABLE,
-    CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, MESSAGES_TABLE, MSG_BLOBS_TABLE,
-    ORPHAN_BLOBS_BY_USER_TABLE, StoredBlobRecord, StoredUser, USERS_TABLE, alloc_id, encode_row,
-    now_unix_ms,
+    ATTACHMENTS_TABLE, BANNED_USERS_TABLE, BLOB_CHANNELS_TABLE, BLOB_REFS_TABLE,
+    CHANNEL_ACTIVE_EPOCH_TABLE, CHANNEL_EPOCHS_TABLE, CHANNELS_TABLE, MESSAGES_TABLE,
+    MSG_BLOBS_TABLE, ORPHAN_BLOBS_BY_USER_TABLE, StoredBlobRecord, StoredUser, USERS_TABLE,
+    alloc_id, encode_row, now_unix_ms,
 };
 use cescord_proto::codec::validate_chat_payload;
 use cescord_proto::{
     ChannelId, ChannelInfo, ChannelKind, EncryptedChatMessage, EncryptedChatPayload,
-    MAX_BLOBS_PER_MESSAGE, MessageBody, MessageId, ReactionCount, ReactionKind, Role,
-    SignedGroupEpoch, UserId, UserProfile,
+    MAX_BLOBS_PER_MESSAGE, MAX_MEMBERS_PER_EPOCH, MessageBody, MessageId, ReactionCount,
+    ReactionKind, Role, SignedGroupEpoch, UserId, UserProfile,
 };
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 const EPOCH_SEND_GRACE_MS: u64 = 10_000;
+
+fn ensure_not_banned(
+    write_txn: &redb::WriteTransaction,
+    user_id: UserId,
+) -> Result<(), StorageError> {
+    let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+    if banned.get(user_id)?.is_some() {
+        return Err(StorageError::Unauthorized(
+            "Your account has been kicked and banned from this server.".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn verify_sender_epoch_eligibility(
     write_txn: &redb::WriteTransaction,
@@ -96,6 +109,7 @@ impl<'a> MessagesRepo<'a> {
         }
         let now_ms = now_unix_ms();
         let write_txn = self.db.begin_write()?;
+        ensure_not_banned(&write_txn, sender.id)?;
         let ch: ChannelInfo = {
             let channels = write_txn.open_table(CHANNELS_TABLE)?;
             let raw = channels
@@ -178,6 +192,7 @@ impl<'a> MessagesRepo<'a> {
         }
         let edited_at = now_unix_ms();
         let write_txn = self.db.begin_write()?;
+        ensure_not_banned(&write_txn, actor.id)?;
         let ch: ChannelInfo = {
             let channels = write_txn.open_table(CHANNELS_TABLE)?;
             let raw = channels
@@ -238,6 +253,7 @@ impl<'a> MessagesRepo<'a> {
         actor: &UserProfile,
     ) -> Result<(ChannelInfo, bool), StorageError> {
         let write_txn = self.db.begin_write()?;
+        ensure_not_banned(&write_txn, actor.id)?;
         let ch: ChannelInfo = {
             let channels = write_txn.open_table(CHANNELS_TABLE)?;
             let raw = channels
@@ -282,6 +298,7 @@ impl<'a> MessagesRepo<'a> {
         actor: &UserProfile,
     ) -> Result<(ChannelInfo, Vec<[u8; 32]>), StorageError> {
         let write_txn = self.db.begin_write()?;
+        ensure_not_banned(&write_txn, actor.id)?;
         let ch: ChannelInfo = {
             let channels = write_txn.open_table(CHANNELS_TABLE)?;
             let raw = channels
@@ -343,6 +360,7 @@ impl<'a> MessagesRepo<'a> {
         kind: ReactionKind,
     ) -> Result<(ChannelInfo, Vec<ReactionCount>), StorageError> {
         let write_txn = self.db.begin_write()?;
+        ensure_not_banned(&write_txn, user_id)?;
         let ch: ChannelInfo = {
             let channels = write_txn.open_table(CHANNELS_TABLE)?;
             let raw = channels
@@ -364,8 +382,22 @@ impl<'a> MessagesRepo<'a> {
             drop(raw);
             if let Some(rc) = msg.reactions.iter_mut().find(|r| r.kind == kind) {
                 if let Some(pos) = rc.users.iter().position(|&u| u == user_id) {
+                    // Always allow users to remove their own reaction before enforcing the cap.
                     rc.users.remove(pos);
                 } else {
+                    if rc.users.len() >= MAX_MEMBERS_PER_EPOCH {
+                        let banned = write_txn.open_table(BANNED_USERS_TABLE)?;
+                        let users = write_txn.open_table(USERS_TABLE)?;
+                        rc.users.retain(|&uid| {
+                            banned.get(uid).ok().flatten().is_none()
+                                && users.get(uid).ok().flatten().is_some()
+                        });
+                    }
+                    if rc.users.len() >= MAX_MEMBERS_PER_EPOCH {
+                        return Err(StorageError::QuotaExceeded(format!(
+                            "Reaction limit reached ({MAX_MEMBERS_PER_EPOCH} users)."
+                        )));
+                    }
                     rc.users.push(user_id);
                 }
             } else {

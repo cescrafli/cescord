@@ -154,9 +154,8 @@ pub(crate) fn render_workspace_modals(
                                 .clicked()
                             && let Err(err) = verify_peer_safety_number(sess, data_root, peer.id)
                         {
-                            let _ = sess
-                                .bg_tx
-                                .send(cescord_client_core::core::BgOpResult::Error(err));
+                            sess.bg_tx
+                                .send_ui(cescord_client_core::core::BgOpResult::Error(err));
                             sess.notify_wakeup();
                         }
                     } else if sess.e2ee.peer_trust.has_conflict(peer.id) {

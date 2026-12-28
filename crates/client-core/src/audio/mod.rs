@@ -1,53 +1,53 @@
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod capture;
 pub mod codec;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod device;
 pub mod jitter;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod mixer;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod playback;
 pub mod ringbuf;
 pub mod synth;
 pub mod vad;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub use device::list_audio_devices;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use self::capture::open_capture_pipeline;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use self::codec::{VOICE_SAMPLE_RATE, resample_linear};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use self::mixer::spawn_mixer_worker;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use self::playback::open_playback_stream;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use self::ringbuf::SpscRing;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use self::synth::synthesize_effect;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use cescord_proto::{ChannelId, SoundEffect, UserId, VoicePayloadKind};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use cpal::Stream;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use cpal::traits::DeviceTrait;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use std::thread::JoinHandle;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use std::time::Instant;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use tokio::sync::mpsc;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub const MAX_PEER_SLOTS: usize = 16;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 #[derive(Clone, Debug)]
 pub struct DecodedVoiceEvent {
     pub sender_id: UserId,
@@ -57,14 +57,14 @@ pub struct DecodedVoiceEvent {
     pub kind: VoicePayloadKind,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub struct PeerAudioSlot {
     pub user_id: AtomicU64,
     pub last_heard_ms: AtomicU64,
     pub ring: SpscRing,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub struct SharedAudioState {
     epoch: Instant,
     pub shutdown: AtomicBool,
@@ -88,7 +88,7 @@ pub struct SharedAudioState {
     pub last_stream_error: Mutex<Option<String>>,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl SharedAudioState {
     fn new(out_rate: u32) -> Self {
         let cap = (out_rate as usize).max(VOICE_SAMPLE_RATE as usize);
@@ -128,10 +128,10 @@ impl SharedAudioState {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub struct WinMmTimerGuard(bool);
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl WinMmTimerGuard {
     fn acquire() -> Self {
         // SAFETY: Balanced WinMM `timeBeginPeriod(1)` / `timeEndPeriod(1)` call pair on active voice session.
@@ -140,7 +140,7 @@ impl WinMmTimerGuard {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl Drop for WinMmTimerGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -153,14 +153,14 @@ impl Drop for WinMmTimerGuard {
 
 /// Lock-free handle delivering decoded remote voice directly to the OS mixer thread
 /// without depending on GUI event-loop redraws.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 #[derive(Clone)]
 pub struct VoiceAudioSink {
     shared: Arc<SharedAudioState>,
     mixer_tx: std_mpsc::SyncSender<DecodedVoiceEvent>,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl VoiceAudioSink {
     pub fn push(&self, payload: DecodedVoiceEvent) {
         if !self.shared.deafened.load(Ordering::Relaxed) {
@@ -169,7 +169,7 @@ impl VoiceAudioSink {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub struct VoiceEngine {
     shared: Arc<SharedAudioState>,
     out_rate: u32,
@@ -182,7 +182,7 @@ pub struct VoiceEngine {
     pub status_message: String,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl Drop for VoiceEngine {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
@@ -195,7 +195,7 @@ impl Drop for VoiceEngine {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl VoiceEngine {
     pub fn start(outgoing_tx: mpsc::Sender<VoicePayloadKind>) -> Self {
         Self::start_with_devices(outgoing_tx, None, None)
@@ -301,7 +301,7 @@ impl VoiceEngine {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub(crate) fn record_stream_error(
     shared: &SharedAudioState,
     kind: &str,
@@ -318,7 +318,7 @@ pub(crate) fn record_stream_error(
     flag.store(true, Ordering::Release);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 impl VoiceEngine {
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);

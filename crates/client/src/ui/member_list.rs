@@ -162,9 +162,8 @@ pub(crate) fn render_profile_popover(
                                 && ui.small_button("Mark Safety Number Verified").clicked()
                                 && let Err(err) = verify_peer_safety_number(sess, data_root, uid)
                             {
-                                let _ = sess
-                                    .bg_tx
-                                    .send(cescord_client_core::core::BgOpResult::Error(err));
+                                sess.bg_tx
+                                    .send_ui(cescord_client_core::core::BgOpResult::Error(err));
                                 sess.notify_wakeup();
                             }
                         }

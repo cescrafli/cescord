@@ -107,7 +107,7 @@ fn v9_1_post_restart_epoch_confirm_and_collision_block_nonce_reuse_and_passive_c
         alice2.username_input = "alice_v91".into();
         alice2.password_input = "StrongPass!9".into();
         let req = alice2.build_auth_request().unwrap();
-        alice2.begin_connect(req, false);
+        alice2.begin_connect(req, None);
         pump_until(&mut alice2, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.epoch_rosters.contains_key(&(2, 1)))
         })
@@ -206,7 +206,7 @@ fn v9_1_backup_import_fast_forwards_prekey_and_preserves_grace_ring() {
         dev_b.password_input = "BackupPass!9".into();
         dev_b.import_identity_backup_file(&backup_path).unwrap();
         let req = dev_b.build_auth_request().unwrap();
-        dev_b.begin_connect(req, false);
+        dev_b.begin_connect(req, None);
 
         // Must verify server's own prekey #2 signature, fast-forward once to #3, and keep backup #1 in 24h grace ring.
         pump_until(&mut dev_b, |a| {
@@ -298,7 +298,7 @@ fn v9_1_reconnect_backoff_survives_consecutive_failures_and_edit_retry_ignores_u
         }
 
         // 2. Test multi-step exponential backoff when retry #1 fails from Connecting state.
-        let _ = alice.event_tx.send(ClientEvent::Disconnected("drop1".into()));
+        let _ = alice.event_tx.send_priority(ClientEvent::Disconnected("drop1".into()));
         alice.process_events();
         assert_eq!(alice.reconnect_attempts, 1);
         assert!(alice.next_reconnect_at.is_some());
@@ -306,7 +306,7 @@ fn v9_1_reconnect_backoff_survives_consecutive_failures_and_edit_retry_ignores_u
         alice.next_reconnect_at = Some(Instant::now() - Duration::from_millis(10));
         alice.process_events();
         assert!(matches!(alice.session, SessionMode::Connecting(_)));
-        let _ = alice.event_tx.send(ClientEvent::Disconnected("drop2".into()));
+        let _ = alice.event_tx.send_priority(ClientEvent::Disconnected("drop2".into()));
         alice.process_events();
         assert_eq!(
             alice.reconnect_attempts, 2,
@@ -370,7 +370,7 @@ fn v9_1_1_register_staging_refuses_overwrite_discards_auth_error_and_recovers_dr
         dup.password_input = "NewWrong!9".into();
         dup.password_confirm_input = "NewWrong!9".into();
         let dup_req = dup.build_auth_request().unwrap();
-        dup.begin_connect(dup_req, false);
+        dup.begin_connect(dup_req, None);
         pump_until(&mut dup, |a| {
             a.banner_message
                 .as_ref()
@@ -386,7 +386,7 @@ fn v9_1_1_register_staging_refuses_overwrite_discards_auth_error_and_recovers_dr
         alice_ok.username_input = "alice_stg".into();
         alice_ok.password_input = "OrigPass!9".into();
         let ok_req = alice_ok.build_auth_request().unwrap();
-        alice_ok.begin_connect(ok_req, false);
+        alice_ok.begin_connect(ok_req, None);
         pump_until(&mut alice_ok, |a| {
             matches!(a.session, SessionMode::Connected(_))
         })
@@ -409,7 +409,7 @@ fn v9_1_1_register_staging_refuses_overwrite_discards_auth_error_and_recovers_dr
         bad_bob.password_confirm_input = "BobPass!9".into();
         bad_bob.invite_code_input = "INVALID-CODE-0000".into();
         let bob_req = bad_bob.build_auth_request().unwrap();
-        bad_bob.begin_connect(bob_req, false);
+        bad_bob.begin_connect(bob_req, None);
         pump_until(&mut bad_bob, |a| {
             a.manual_disconnect && a.banner_message.as_ref().is_some_and(|(_, is_err)| *is_err)
         })
@@ -459,7 +459,7 @@ fn v9_1_1_register_staging_refuses_overwrite_discards_auth_error_and_recovers_dr
         carol_login.username_input = "carol_drop".into();
         carol_login.password_input = "CarolPass!9".into();
         let login_req = carol_login.build_auth_request().unwrap();
-        carol_login.begin_connect(login_req, false);
+        carol_login.begin_connect(login_req, None);
         pump_until(&mut carol_login, |a| {
             a.manual_disconnect && a.banner_message.as_ref().is_some_and(|(_, is_err)| *is_err)
         })
@@ -479,7 +479,7 @@ fn v9_1_1_register_staging_refuses_overwrite_discards_auth_error_and_recovers_dr
         carol_login.password_confirm_input = "CarolPass!9".into();
         carol_login.invite_code_input = invite_code;
         let reg_req = carol_login.build_auth_request().unwrap();
-        carol_login.begin_connect(reg_req, false);
+        carol_login.begin_connect(reg_req, None);
         pump_until(&mut carol_login, |a| {
             matches!(a.session, SessionMode::Connected(_))
         })
@@ -675,7 +675,7 @@ fn v9_1_1_imported_backup_taint_blocks_nonce_reuse_and_auto_rotates_same_id() {
         dev_b.password_input = "ImpPass!9".into();
         dev_b.import_identity_backup_file(&backup_path).unwrap();
         let req = dev_b.build_auth_request().unwrap();
-        dev_b.begin_connect(req, false);
+        dev_b.begin_connect(req, None);
 
         // Device B MUST auto-rotate prekey #1 -> #2 even though server_spk.prekey_id == local_spk.prekey_id == 1,
         // and retain #1 inside imported_prekey_ids across its grace period.
@@ -711,7 +711,7 @@ fn v9_1_1_imported_backup_taint_blocks_nonce_reuse_and_auto_rotates_same_id() {
             sb.e2ee.prekey_publish_confirmed = false;
             let _ = sb
                 .bg_tx
-                .send(BgOpResult::PrekeyFastForwardFailed("simulated failure".into()));
+                .send_ui(BgOpResult::PrekeyFastForwardFailed("simulated failure".into()));
         }
         dev_b.process_events();
         if let SessionMode::Connected(ref sb) = dev_b.session {
@@ -754,31 +754,34 @@ fn v9_1_1_concurrent_dual_logins_serialize_to_single_session() {
         alice.logout();
         drop(alice);
 
-        // Fire 6 parallel Login connections for the same UserId.
+        // Fire 6 parallel Login connections for the same UserId (retain receivers so live sessions stay open).
         let mut join_set = tokio::task::JoinSet::new();
         for _ in 0..6 {
             let a = addr.clone();
             let st = Arc::clone(&store);
-            let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (ev_tx, ev_rx) = cescord_client_core::core::client_event_channel();
             join_set.spawn(async move {
-                connect_client(
+                let res = connect_client(
                     &a,
                     cescord_client_core::net::AuthRequest::Login {
                         username: "alice_dual".into(),
                         password: "DualPass!9".into(),
                     },
                     Some(st),
-                    false,
+                    None,
                     ev_tx,
                     None,
                 )
-                .await
+                .await;
+                (res, ev_rx)
             });
         }
         let mut conns = Vec::new();
+        let mut _ev_rxs = Vec::new();
         while let Some(res) = join_set.join_next().await {
-            if let Ok(Ok(c)) = res {
+            if let Ok((Ok(c), rx)) = res {
                 conns.push(c);
+                _ev_rxs.push(rx);
             }
         }
         assert!(!conns.is_empty());
@@ -887,7 +890,7 @@ fn v9_1_2_auto_rotate_single_publish_fail_closed_import_and_manual_connect_reset
         alice_rot.username_input = "alice_v912".into();
         alice_rot.password_input = "StrongPass!9".into();
         let req = alice_rot.build_auth_request().unwrap();
-        alice_rot.begin_connect(req, false);
+        alice_rot.begin_connect(req, None);
         pump_until(&mut alice_rot, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.active_prekey.as_ref().is_some_and(|p| p.prekey_id == 2) && s.e2ee.prekey_publish_confirmed)
         })
@@ -910,12 +913,12 @@ fn v9_1_2_auto_rotate_single_publish_fail_closed_import_and_manual_connect_reset
                 username: "alice_v912".into(),
                 password: "StrongPass!9".into(),
             },
-            false,
+            None,
         );
         assert_eq!(alice_rot.reconnect_attempts, 0);
         let _ = alice_rot
             .event_tx
-            .send(ClientEvent::Disconnected("manual fail".into()));
+            .send_priority(ClientEvent::Disconnected("manual fail".into()));
         alice_rot.process_events();
         assert_eq!(alice_rot.reconnect_attempts, 0);
         assert!(alice_rot.next_reconnect_at.is_none());
@@ -936,4 +939,439 @@ fn v9_1_2_auto_rotate_single_publish_fail_closed_import_and_manual_connect_reset
         srv.shutdown_graceful().await;
         let _ = fs::remove_dir_all(&root);
     });
+}
+
+#[test]
+fn v9_1_3_bounded_event_queue_disconnects_cleanly_on_stalled_ui_flood() {
+    let rt = common::make_runtime();
+    rt.block_on(async {
+        use cescord_crypto::identity::HybridServerIdentity;
+        use cescord_crypto::transport::{
+            EncryptedTcpReader, EncryptedTcpWriter, read_client_hello, server_respond_handshake,
+            write_preauth_frame,
+        };
+        use cescord_proto::{
+            ChannelInfo, ChannelKind, ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN,
+            MAX_SERVER_FRAME_LEN, PresenceStatus, Role, ServerSnapshot, UserProfile,
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv_id = HybridServerIdentity::generate().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (mut r, mut w) = sock.into_split();
+            let ch = read_client_hello(&mut r).await.unwrap();
+            let (sh, keys) = server_respond_handshake(&srv_id, &ch).unwrap();
+            write_preauth_frame(&mut w, &sh).await.unwrap();
+            let mut tcp_rx = EncryptedTcpReader::new(
+                r,
+                keys.c2s_tcp_cipher,
+                keys.rekey_chain_key.clone(),
+                "c2s",
+                MAX_AUTH_FRAME_LEN,
+            );
+            let mut tcp_tx = EncryptedTcpWriter::new(
+                w,
+                keys.s2c_tcp_cipher,
+                keys.rekey_chain_key,
+                "s2c",
+                MAX_SERVER_FRAME_LEN,
+            );
+            let _auth: ControlClientFrame = tcp_rx.recv().await.unwrap();
+            let me = UserProfile {
+                id: 1,
+                username: "flood".into(),
+                display_name: "Flood".into(),
+                role: Role::Owner,
+                duck_color: [245, 195, 65],
+                status_line: String::new(),
+                presence: PresenceStatus::Online,
+                online: true,
+                voice_channel: None,
+                muted: false,
+                deafened: false,
+            };
+            let snap = ServerSnapshot {
+                server_name: "FloodSrv".into(),
+                guilds: vec![],
+                channels: vec![ChannelInfo {
+                    id: 2,
+                    guild_id: 1,
+                    name: "general".into(),
+                    kind: ChannelKind::Text,
+                    category: "Text".into(),
+                    topic: String::new(),
+                    dm_participants: None,
+                }],
+                users: vec![me.clone()],
+                peer_bundles: vec![],
+                banned_users: vec![],
+                active_channel_epochs: vec![],
+            };
+            tcp_tx
+                .send(&ControlServerFrame::AuthOk {
+                    user: me,
+                    token: [7u8; 32].into(),
+                    udp_port: 4243,
+                    udp_session_id: 1,
+                    snapshot: snap,
+                })
+                .await
+                .unwrap();
+
+            let chunk = vec![0xAAu8; 64 * 1024];
+            for _ in 0..450 {
+                if tcp_tx
+                    .send(&ControlServerFrame::AttachmentDownloadChunk {
+                        hash: [0x11u8; 32],
+                        data: chunk.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let root = temp_test_root("v9_1_3_backpressure");
+        let store = Arc::new(
+            cescord_client_core::store::TofuTrustStore::open(&root.join("client")).unwrap(),
+        );
+        let (ev_tx, mut ev_rx) = cescord_client_core::core::client_event_channel();
+        let ev_tx_probe = ev_tx.clone();
+        let _conn = connect_client(
+            &addr,
+            cescord_client_core::net::AuthRequest::Register {
+                username: "flood".into(),
+                display_name: "Flood".into(),
+                password: "StrongPass!9".into(),
+                invite_code: String::new(),
+                duck_color: [245, 195, 65],
+            },
+            Some(store),
+            None,
+            ev_tx,
+            None,
+        )
+        .await
+        .expect("connect to flood mock server");
+
+        // Wait until the bounded 16 MiB queue actually saturates (debug ChaCha20 takes ~1-2s),
+        // then wait past the 10s backpressure timeout without draining `ev_rx`.
+        let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < fill_deadline {
+            if ev_tx_probe.queued_data_bytes()
+                >= cescord_client_core::core::bounded_queue::CLIENT_EVENT_BYTE_BUDGET - 256 * 1024
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let saturated_bytes = ev_tx_probe.queued_data_bytes();
+        assert!(
+            saturated_bytes >= 15 * 1024 * 1024,
+            "expected queue to saturate near 16 MiB budget, saw {saturated_bytes}"
+        );
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let peak_bytes = ev_tx_probe.queued_data_bytes();
+        assert!(
+            peak_bytes
+                <= cescord_client_core::core::bounded_queue::CLIENT_EVENT_BYTE_BUDGET + 128 * 1024,
+            "queued bytes exceeded budget: {peak_bytes}"
+        );
+        let mut disconnects = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ClientEvent::Disconnected(reason) = ev {
+                disconnects.push(reason);
+            }
+        }
+        assert!(
+            disconnects.iter().any(|r| r.contains("overflow")),
+            "expected clean priority Disconnected overflow event, saw: {disconnects:?}"
+        );
+        let _ = srv_task.await;
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn v9_1_3_tofu_exact_override_rejects_third_key_and_post_auth_frame_disconnects() {
+    let rt = common::make_runtime();
+    let rt_run = Arc::clone(&rt);
+    rt_run.block_on(async move {
+        use cescord_crypto::identity::HybridServerIdentity;
+        use cescord_crypto::transport::{
+            EncryptedTcpReader, EncryptedTcpWriter, read_client_hello, server_respond_handshake,
+            write_preauth_frame,
+        };
+        use cescord_proto::{
+            ChannelInfo, ChannelKind, ControlClientFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN,
+            PresenceStatus, Role, ServerSnapshot, UserProfile,
+        };
+        use tokio::net::TcpListener;
+
+        let root = temp_test_root("v9_1_3_tofu_postauth");
+        let srv_dir = root.join("server_b");
+        let mut srv_b = start_server(test_server_cfg(srv_dir, "ServerB"))
+            .await
+            .unwrap();
+        let addr_b = srv_b.tcp_addr.to_string();
+        let fp_b = srv_b.fingerprint;
+        let fp_a = [0x11u8; 32];
+        let fp_c = [0x99u8; 32];
+        assert_ne!(fp_b, fp_a);
+        assert_ne!(fp_b, fp_c);
+
+        let store = Arc::new(TofuTrustStore::open(&root.join("client")).unwrap());
+        store.pin(&addr_b, &fp_a).unwrap();
+
+        let reg_req = cescord_client_core::net::AuthRequest::Register {
+            username: "tofu_user".into(),
+            display_name: "Tofu".into(),
+            password: "StrongPass!9".into(),
+            invite_code: String::new(),
+            duck_color: [245, 195, 65],
+        };
+
+        // 1. Overriding with a third key `fp_c != fp_b` MUST fail with TofuMismatch and keep `fp_a` pinned.
+        let (tx1, mut rx1) = cescord_client_core::core::client_event_channel();
+        let res1 = connect_client(
+            &addr_b,
+            reg_req.clone(),
+            Some(Arc::clone(&store)),
+            Some(fp_c),
+            tx1,
+            None,
+        )
+        .await;
+        assert!(res1.is_err());
+        let mut saw_mismatch = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if let ClientEvent::TofuMismatch { expected, received } = ev {
+                assert_eq!(expected, fp_c);
+                assert_eq!(received, fp_b);
+                saw_mismatch = true;
+            }
+        }
+        assert!(saw_mismatch, "expected TofuMismatch against fp_c");
+        assert_eq!(store.get_pinned(&addr_b).unwrap(), Some(fp_a));
+        drop(store);
+
+        // 2. `begin_connect_to_addr` pins connect target to `conflict.addr` even if input changed,
+        //    and succeeds when `expected_override_fp == Some(fp_b)`.
+        let mut app = AppController::new(Arc::clone(&rt), root.join("client"));
+        app.server_addr_input = "127.0.0.1:1".into();
+        let conflict = cescord_client_core::core::state::TofuConflict::new(
+            addr_b.clone(),
+            fp_a,
+            fp_b,
+            reg_req,
+        );
+        app.begin_connect_to_addr(
+            conflict.addr.clone(),
+            conflict.pending_auth,
+            Some(conflict.received),
+        );
+        assert_eq!(app.server_addr_input, addr_b);
+        pump_until(&mut app, |a| matches!(a.session, SessionMode::Connected(_))).await;
+        assert_eq!(
+            app.trust_store
+                .as_ref()
+                .expect("app trust store opened")
+                .get_pinned(&addr_b)
+                .unwrap(),
+            Some(fp_b)
+        );
+        drop(app);
+        srv_b.shutdown();
+
+        // 3. Post-auth duplicate AuthOk frame from malicious server must disconnect fatally.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap().to_string();
+        let srv_id = HybridServerIdentity::generate().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (mut r, mut w) = sock.into_split();
+            let ch = read_client_hello(&mut r).await.unwrap();
+            let (sh, keys) = server_respond_handshake(&srv_id, &ch).unwrap();
+            write_preauth_frame(&mut w, &sh).await.unwrap();
+            let mut tcp_rx = EncryptedTcpReader::new(
+                r,
+                keys.c2s_tcp_cipher,
+                keys.rekey_chain_key.clone(),
+                "c2s",
+                MAX_AUTH_FRAME_LEN,
+            );
+            let mut tcp_tx = EncryptedTcpWriter::new(
+                w,
+                keys.s2c_tcp_cipher,
+                keys.rekey_chain_key,
+                "s2c",
+                MAX_SERVER_FRAME_LEN,
+            );
+            let _auth: ControlClientFrame = tcp_rx.recv().await.unwrap();
+            let me = UserProfile {
+                id: 1,
+                username: "pauth".into(),
+                display_name: "Pauth".into(),
+                role: Role::Owner,
+                duck_color: [245, 195, 65],
+                status_line: String::new(),
+                presence: PresenceStatus::Online,
+                online: true,
+                voice_channel: None,
+                muted: false,
+                deafened: false,
+            };
+            let snap = ServerSnapshot {
+                server_name: "PostAuthMock".into(),
+                guilds: vec![],
+                channels: vec![ChannelInfo {
+                    id: 2,
+                    guild_id: 1,
+                    name: "general".into(),
+                    kind: ChannelKind::Text,
+                    category: "Text".into(),
+                    topic: String::new(),
+                    dm_participants: None,
+                }],
+                users: vec![me.clone()],
+                peer_bundles: vec![],
+                banned_users: vec![],
+                active_channel_epochs: vec![],
+            };
+            let auth_ok = ControlServerFrame::AuthOk {
+                user: me,
+                token: [3u8; 32].into(),
+                udp_port: 4243,
+                udp_session_id: 1,
+                snapshot: snap,
+            };
+            tcp_tx.send(&auth_ok).await.unwrap();
+            tcp_tx.send(&auth_ok).await.unwrap();
+        });
+
+        let (tx3, mut rx3) = cescord_client_core::core::client_event_channel();
+        let _conn = connect_client(
+            &mock_addr,
+            cescord_client_core::net::AuthRequest::Register {
+                username: "pauth".into(),
+                display_name: "Pauth".into(),
+                password: "StrongPass!9".into(),
+                invite_code: String::new(),
+                duck_color: [245, 195, 65],
+            },
+            Some(Arc::new(
+                TofuTrustStore::open(&root.join("client_mock")).unwrap(),
+            )),
+            None,
+            tx3,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut disc_msg = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && disc_msg.is_none() {
+            while let Ok(ev) = rx3.try_recv() {
+                if let ClientEvent::Disconnected(msg) = ev {
+                    disc_msg = Some(msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            disc_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("unexpected post-auth authentication frame")),
+            "expected fatal post-auth disconnect, got: {disc_msg:?}"
+        );
+        let _ = srv_task.await;
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn v9_1_3_epoch_hash_immutability_and_32mib_zeroizing_download_eviction() {
+    use cescord_client_core::core::state::{MAX_CACHED_DOWNLOAD_BYTES, TransferState};
+    use cescord_client_core::store::EpochPersistRecord;
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let root = temp_test_root("v9_1_3_ep_dl");
+    let store = TofuTrustStore::open(&root.join("client")).unwrap();
+    let rec_a = EpochPersistRecord {
+        channel_id: 2,
+        epoch_id: 1,
+        prev_hash: [0u8; 32],
+        this_hash: [0xAAu8; 32],
+        secret: None,
+    };
+    store.save_epoch_records_batch("fp:test", &[rec_a]).unwrap();
+    // Idempotent save with identical hash succeeds.
+    store
+        .save_epoch_records_batch(
+            "fp:test",
+            &[EpochPersistRecord {
+                channel_id: 2,
+                epoch_id: 1,
+                prev_hash: [0u8; 32],
+                this_hash: [0xAAu8; 32],
+                secret: None,
+            }],
+        )
+        .unwrap();
+    // Conflicting hash overwrite must fail closed with SECURITY ALERT.
+    let err = store
+        .save_epoch_records_batch(
+            "fp:test",
+            &[EpochPersistRecord {
+                channel_id: 2,
+                epoch_id: 1,
+                prev_hash: [0u8; 32],
+                this_hash: [0xBBu8; 32],
+                secret: None,
+            }],
+        )
+        .expect_err("conflicting epoch hash overwrite must fail");
+    assert!(err.contains("SECURITY ALERT"), "unexpected err: {err}");
+
+    let mut ts = TransferState {
+        next_transfer_id: 1,
+        pending_attachment: None,
+        pending_uploads: HashMap::new(),
+        attachment_keys: HashMap::new(),
+        attachment_key_order: VecDeque::new(),
+        requested_attachments: HashSet::new(),
+        wire_downloads_inflight: HashMap::new(),
+        download_queue: VecDeque::new(),
+        failed_attachments: HashMap::new(),
+        decrypting_attachments: HashMap::new(),
+        decoding_images: HashMap::new(),
+        undecodable_images: HashSet::new(),
+        inflight_downloads: HashMap::new(),
+        file_downloads: HashMap::new(),
+        file_download_order: VecDeque::new(),
+        file_download_bytes: 0,
+        pending_save_dialogs: HashSet::new(),
+    };
+    let seven_mib = 7 * 1024 * 1024;
+    for i in 0u8..5 {
+        let mut h = [0u8; 32];
+        h[0] = i;
+        ts.insert_downloaded_file(
+            h,
+            format!("blob_{i}.bin"),
+            cescord_client_core::Zeroizing::new(vec![i; seven_mib]),
+        );
+    }
+    assert!(ts.file_download_bytes <= MAX_CACHED_DOWNLOAD_BYTES);
+    assert_eq!(ts.file_download_bytes, 4 * seven_mib);
+    assert!(!ts.file_downloads.contains_key(&[0u8; 32]));
+    let mut last_h = [0u8; 32];
+    last_h[0] = 4;
+    assert!(ts.file_downloads.contains_key(&last_h));
+    let _ = fs::remove_dir_all(&root);
 }

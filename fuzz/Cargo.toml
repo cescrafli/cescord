@@ -14,8 +14,10 @@ path = "src/lib.rs"
 [dependencies]
 cescord-proto = { path = "../crates/proto", version = "0.2.0" }
 cescord-crypto = { path = "../crates/crypto", version = "0.2.0" }
-cescord-client-core = { path = "../crates/client-core", version = "0.2.0" }
+cescord-client-core = { path = "../crates/client-core", version = "0.2.0", default-features = false, features = ["image-decode"] }
+cescord-server = { path = "../crates/server", version = "0.2.0", default-features = false, features = ["fuzzing"] }
 chacha20poly1305 = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(windows))'.dependencies]
@@ -44,4 +46,24 @@ doc = false
 [[bin]]
 name = "fuzz_audio_codec"
 path = "fuzz_targets/fuzz_audio_codec.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_server_framing"
+path = "fuzz_targets/fuzz_server_framing.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_server_voice_relay"
+path = "fuzz_targets/fuzz_server_voice_relay.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_server_storage"
+path = "fuzz_targets/fuzz_server_storage.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_image_decode"
+path = "fuzz_targets/fuzz_image_decode.rs"
 doc = false

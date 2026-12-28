@@ -245,7 +245,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
             invite_code,
             duck_color: [100, 180, 250],
         },
-        false,
+        None,
     );
 
     let connect_deadline = Instant::now() + Duration::from_secs(12);
@@ -356,7 +356,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         let fake_hash = [0xABu8; 32];
         let _ = sa
             .bg_tx
-            .send(cescord_client_core::core::BgOpResult::ImageDecoded(
+            .send_ui(cescord_client_core::core::BgOpResult::ImageDecoded(
                 DecodedImageReady {
                     hash: fake_hash,
                     rgba: vec![255u8; 2 * 2 * 4],
@@ -455,7 +455,7 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
         assert!(sa.audio_devices_probed);
         let _ = sa
             .bg_tx
-            .send(cescord_client_core::core::BgOpResult::AudioDevicesListed {
+            .send_ui(cescord_client_core::core::BgOpResult::AudioDevicesListed {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
             });
@@ -471,6 +471,46 @@ fn headless_egui_multi_frame_renders_all_screens_and_audio_probe() {
     bob.logout();
     alice_app.controller_mut().logout();
     render_frames(&mut alice_app, &ctx, 1);
+
+    // Verify 2-step TOFU mismatch confirmation guard renders and stays locked until both checks pass.
+    let expected_fp = [0x11u8; 32];
+    let received_fp = [0xABu8; 32];
+    let mut conflict = cescord_client_core::core::TofuConflict::new(
+        "127.0.0.1:4242".into(),
+        expected_fp,
+        received_fp,
+        cescord_client_core::net::AuthRequest::Login {
+            username: "alice".into(),
+            password: "pw".into(),
+        },
+    );
+    assert!(!conflict.can_trust_new_key());
+    conflict.out_of_band_verified = true;
+    assert!(!conflict.can_trust_new_key());
+    conflict.typed_hex_prefix = "000000".into();
+    assert!(!conflict.can_trust_new_key());
+    conflict.typed_hex_prefix = "ababab".into();
+    assert!(conflict.can_trust_new_key());
+    conflict.out_of_band_verified = false;
+    conflict.typed_hex_prefix.clear();
+    alice_app.controller_mut().tofu_conflict = Some(conflict);
+    render_frames(&mut alice_app, &ctx, 2);
+    // Verify override remains locked in controller state across renders without user opt-in.
+    assert!(
+        alice_app
+            .controller()
+            .tofu_conflict
+            .as_ref()
+            .is_some_and(|c| !c.can_trust_new_key())
+    );
+    assert!(
+        alice_app
+            .controller()
+            .tofu_conflict
+            .as_ref()
+            .is_some_and(|c| !c.focus_cancel_once)
+    );
+    alice_app.controller_mut().tofu_conflict = None;
 
     let _ = fs::remove_dir_all(&alice_dir);
     let _ = fs::remove_dir_all(&bob_dir);

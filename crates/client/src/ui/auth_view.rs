@@ -4,7 +4,6 @@ use crate::ui::theme::{
     STATUS_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
 use cescord_client_core::core::state::{AppController, AuthTab, SessionMode};
-use cescord_crypto::identity::format_fingerprint_short;
 use egui::{Align, Button, CentralPanel, Color32, Frame, Layout, RichText, Sense, Stroke, Vec2};
 
 pub(crate) fn render_auth_screen(
@@ -46,7 +45,7 @@ pub(crate) fn render_auth_screen(
                 );
                 ui.label(
                     RichText::new(
-                        "100% Pure Rust • True E2EE Group Keys • Hybrid Post-Quantum Security",
+                        "Memory-Safe Rust • True E2EE Group Keys • Hybrid Post-Quantum Security",
                     )
                     .size(12.5)
                     .color(ACCENT_QUANTUM),
@@ -83,29 +82,101 @@ pub(crate) fn render_auth_screen(
 
                         let mut cancel_tofu = false;
                         let mut trust_new_key = false;
-                        if let Some(ref conflict) = ctrl.tofu_conflict {
+                        if let Some(ref mut conflict) = ctrl.tofu_conflict {
+                            let expected_blocks =
+                                cescord_client_core::core::TofuConflict::format_fingerprint_blocks(
+                                    &conflict.expected,
+                                );
+                            let received_blocks =
+                                cescord_client_core::core::TofuConflict::format_fingerprint_blocks(
+                                    &conflict.received,
+                                );
                             Frame::NONE
-                                .fill(STATUS_DND.linear_multiply(0.22))
+                                .fill(STATUS_DND.linear_multiply(0.24))
                                 .corner_radius(8.0)
-                                .inner_margin(10.0)
-                                .stroke(Stroke::new(1.5, STATUS_DND))
+                                .inner_margin(12.0)
+                                .stroke(Stroke::new(2.0, STATUS_DND))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("SECURITY WARNING (TOFU MISMATCH)")
+                                        RichText::new(
+                                            "SECURITY WARNING: SERVER IDENTITY CHANGED (POSSIBLE MITM)",
+                                        )
+                                        .strong()
+                                        .color(STATUS_DND),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "The Ed25519 + ML-DSA-65 identity key for {} does NOT match the pinned key. Do NOT continue unless the server admin confirms a legitimate key replacement.",
+                                            conflict.addr
+                                        ))
+                                        .size(11.5)
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Pinned Key (Expected):")
                                             .strong()
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(expected_blocks)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("New Key (Received):")
+                                            .strong()
+                                            .size(11.0)
                                             .color(STATUS_DND),
                                     );
-                                    ui.label(format!(
-                                        "Server Ed25519 + ML-DSA-65 identity for {} changed!\nExpected: {}\nReceived: {}",
-                                        conflict.addr,
-                                        format_fingerprint_short(&conflict.expected),
-                                        format_fingerprint_short(&conflict.received)
-                                    ));
+                                    ui.label(
+                                        RichText::new(received_blocks)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.checkbox(
+                                        &mut conflict.out_of_band_verified,
+                                        "I verified this new key fingerprint out-of-band with the server administrator.",
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Type the first 6 hex characters of the new key to unlock override:",
+                                        )
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut conflict.typed_hex_prefix)
+                                            .hint_text("First 6 hex chars")
+                                            .char_limit(6)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.add_space(8.0);
+                                    let can_trust_now = conflict.can_trust_new_key();
                                     ui.horizontal(|ui| {
-                                        if ui.button("Cancel").clicked() {
+                                        let cancel_btn = ui.button("Cancel / Disconnect");
+                                        if conflict.focus_cancel_once {
+                                            cancel_btn.request_focus();
+                                            conflict.focus_cancel_once = false;
+                                        }
+                                        if cancel_btn.clicked() {
                                             cancel_tofu = true;
                                         }
-                                        if ui.button("Trust New Key").clicked() {
+                                        ui.add_space(16.0);
+                                        if ui
+                                            .add_enabled(
+                                                can_trust_now,
+                                                Button::new("Trust New Key").fill(STATUS_DND),
+                                            )
+                                            .clicked()
+                                        {
                                             trust_new_key = true;
                                         }
                                     });
@@ -118,7 +189,11 @@ pub(crate) fn render_auth_screen(
                         } else if trust_new_key
                             && let Some(conflict) = ctrl.tofu_conflict.take()
                         {
-                            ctrl.begin_connect(conflict.pending_auth, true);
+                            ctrl.begin_connect_to_addr(
+                                conflict.addr,
+                                conflict.pending_auth,
+                                Some(conflict.received),
+                            );
                         }
 
                         if let Some((ref saved, _)) = ctrl.saved_session {
@@ -338,7 +413,7 @@ pub(crate) fn render_auth_screen(
                                                 .pick_file()
                                                 .await
                                                 .map(|h| h.path().to_path_buf());
-                                            let _ = tx.send(
+                                            let _ = tx.send_priority(
                                                 cescord_client_core::net::ClientEvent::BackupFilePicked(picked),
                                             );
                                             cescord_client_core::notify_wakeup_slot(&wakeup);
@@ -378,7 +453,7 @@ pub(crate) fn render_auth_screen(
                                 || submit_enter
                             {
                                 match ctrl.build_auth_request() {
-                                    Ok(auth) => ctrl.begin_connect(auth, false),
+                                    Ok(auth) => ctrl.begin_connect(auth, None),
                                     Err(e) => ctrl.banner_message = Some((e, true)),
                                 }
                             }

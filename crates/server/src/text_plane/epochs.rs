@@ -83,7 +83,7 @@ pub(super) async fn handle_epoch_frame(
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::EpochProposal(channel_id),
-                            message: err.to_string(),
+                            message: err.user_message().to_string(),
                         })
                         .await;
                 }
@@ -140,7 +140,7 @@ pub(super) async fn handle_epoch_frame(
                 )
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok(epochs)) => {
@@ -152,7 +152,7 @@ pub(super) async fn handle_epoch_frame(
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::EpochProposal(channel_id),
-                            message: e.to_string(),
+                            message: e.user_message().to_string(),
                         })
                         .await;
                 }

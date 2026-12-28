@@ -216,7 +216,7 @@ fn spawn_async_pick_and_upload(sess: &ActiveSession, tid: u64) {
                     );
                 }
                 Err(e) => {
-                    let _ = tx.send(BgOpResult::Error(e));
+                    let _ = tx.send_worker_blocking(BgOpResult::Error(e));
                     cescord_client_core::notify_wakeup_slot(&wakeup);
                 }
             }
@@ -243,7 +243,7 @@ pub fn handle_drag_drop_files(sess: &mut ActiveSession, ui: &egui::Ui) {
     if let Some(first) = dropped.first() {
         upload_file_for_session(sess, first.path());
         if dropped.len() > 1 {
-            let _ = sess.bg_tx.send(BgOpResult::Error(
+            sess.bg_tx.send_ui(BgOpResult::Error(
                 "One attachment is uploaded per message; extra files were ignored.".into(),
             ));
             sess.notify_wakeup();

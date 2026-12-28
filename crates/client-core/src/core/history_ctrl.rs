@@ -271,7 +271,7 @@ pub fn ingest_history_batch(
                 }
             }
             drop(db_keys);
-            let _ = tx.send(BgOpResult::HistoryBatchDecrypted {
+            let _ = tx.send_worker_blocking(BgOpResult::HistoryBatchDecrypted {
                 channel_id: ch_id,
                 items,
                 unlocked_attachments,

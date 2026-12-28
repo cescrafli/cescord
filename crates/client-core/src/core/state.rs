@@ -1,8 +1,9 @@
 pub use crate::WakeupSlot;
 use crate::audio::VoiceEngine;
-use crate::net::{
-    AuthRequest, ClientConnection, ClientEvent, EncryptedUploadTicket, LocalServerProcess,
+use crate::core::bounded_queue::{
+    BgOpReceiver, BgOpSender, ClientEventReceiver, ClientEventSender,
 };
+use crate::net::{AuthRequest, ClientConnection, EncryptedUploadTicket, LocalServerProcess};
 use crate::store::TofuTrustStore;
 use cescord_crypto::group_keys::{ChannelEpochKey, ChannelKeyring};
 use cescord_crypto::identity::{HybridSignedPrekeySecret, HybridUserIdentity};
@@ -19,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -53,6 +53,64 @@ pub struct TofuConflict {
     pub expected: [u8; 32],
     pub received: [u8; 32],
     pub pending_auth: AuthRequest,
+    pub out_of_band_verified: bool,
+    pub typed_hex_prefix: String,
+    pub focus_cancel_once: bool,
+}
+
+impl TofuConflict {
+    pub fn new(
+        addr: String,
+        expected: [u8; 32],
+        received: [u8; 32],
+        pending_auth: AuthRequest,
+    ) -> Self {
+        Self {
+            addr,
+            expected,
+            received,
+            pending_auth,
+            out_of_band_verified: false,
+            typed_hex_prefix: String::new(),
+            focus_cancel_once: true,
+        }
+    }
+
+    pub fn format_fingerprint_blocks(fp: &[u8; 32]) -> String {
+        let hex: String = fp.iter().map(|b| format!("{b:02X}")).collect();
+        let mut out = String::with_capacity(hex.len() + 20);
+        for (idx, chunk) in hex.as_bytes().chunks(4).enumerate() {
+            if idx == 8 {
+                out.push('\n');
+            } else if idx > 0 {
+                out.push(' ');
+            }
+            if let Ok(s) = std::str::from_utf8(chunk) {
+                out.push_str(s);
+            }
+        }
+        out
+    }
+
+    pub fn expected_prefix_6(&self) -> String {
+        self.received[..3]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect()
+    }
+
+    pub fn can_trust_new_key(&self) -> bool {
+        if !self.out_of_band_verified {
+            return false;
+        }
+        let cleaned: String = self
+            .typed_hex_prefix
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != ':' && *c != '-')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        cleaned.len() == 6 && cleaned == self.expected_prefix_6()
+    }
 }
 
 /// Client-decrypted chat message view produced exclusively inside client memory.
@@ -101,12 +159,7 @@ pub enum QueuedE2eeWrite {
     },
 }
 
-pub struct DecodedImageReady {
-    pub hash: [u8; 32],
-    pub rgba: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
+pub use crate::image_guard::DecodedImageReady;
 
 pub enum BgOpResult {
     PreparedUpload {
@@ -122,7 +175,7 @@ pub enum BgOpResult {
     AttachmentDecrypted {
         hash: [u8; 32],
         filename: String,
-        plain_bytes: Vec<u8>,
+        plain_bytes: Zeroizing<Vec<u8>>,
         decoded_image: Option<DecodedImageReady>,
         open_save_dialog: bool,
     },
@@ -326,14 +379,18 @@ pub struct TransferState {
     pub wire_downloads_inflight: HashMap<[u8; 32], Instant>,
     pub download_queue: VecDeque<[u8; 32]>,
     pub failed_attachments: HashMap<[u8; 32], Instant>,
-    pub decrypting_attachments: HashSet<[u8; 32]>,
-    pub decoding_images: HashSet<[u8; 32]>,
+    pub decrypting_attachments: HashMap<[u8; 32], Instant>,
+    pub decoding_images: HashMap<[u8; 32], Instant>,
     pub undecodable_images: HashSet<[u8; 32]>,
     pub inflight_downloads: HashMap<[u8; 32], (usize, Vec<u8>, Instant)>,
-    pub file_downloads: HashMap<[u8; 32], (String, Vec<u8>)>,
+    pub file_downloads: HashMap<[u8; 32], (String, Zeroizing<Vec<u8>>)>,
     pub file_download_order: VecDeque<[u8; 32]>,
+    pub file_download_bytes: usize,
     pub pending_save_dialogs: HashSet<[u8; 32]>,
 }
+
+pub const MAX_CACHED_DOWNLOADS: usize = 32;
+pub const MAX_CACHED_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 impl TransferState {
     pub fn insert_attachment_key(&mut self, hash: [u8; 32], att: EncryptedAttachmentRef) {
@@ -353,16 +410,27 @@ impl TransferState {
         self.attachment_keys.get(hash).map(|w| &w.inner)
     }
 
-    pub fn insert_downloaded_file(&mut self, hash: [u8; 32], filename: String, data: Vec<u8>) {
-        const MAX_CACHED_DOWNLOADS: usize = 32;
-        if !self.file_downloads.contains_key(&hash) {
-            while self.file_download_order.len() >= MAX_CACHED_DOWNLOADS {
-                if let Some(oldest) = self.file_download_order.pop_front() {
-                    self.file_downloads.remove(&oldest);
-                }
-            }
-            self.file_download_order.push_back(hash);
+    pub fn insert_downloaded_file(
+        &mut self,
+        hash: [u8; 32],
+        filename: String,
+        data: Zeroizing<Vec<u8>>,
+    ) {
+        let new_len = data.len();
+        if let Some((_, old)) = self.file_downloads.remove(&hash) {
+            self.file_download_bytes = self.file_download_bytes.saturating_sub(old.len());
+            self.file_download_order.retain(|&h| h != hash);
         }
+        while (self.file_download_order.len() >= MAX_CACHED_DOWNLOADS
+            || self.file_download_bytes.saturating_add(new_len) > MAX_CACHED_DOWNLOAD_BYTES)
+            && let Some(oldest) = self.file_download_order.pop_front()
+        {
+            if let Some((_, evicted)) = self.file_downloads.remove(&oldest) {
+                self.file_download_bytes = self.file_download_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.file_download_order.push_back(hash);
+        self.file_download_bytes = self.file_download_bytes.saturating_add(new_len);
         self.file_downloads.insert(hash, (filename, data));
     }
 }
@@ -526,8 +594,8 @@ pub struct ActiveSession {
     pub self_pending_create_guild: bool,
     pub self_pending_create_channel: bool,
 
-    pub bg_tx: mpsc::UnboundedSender<BgOpResult>,
-    pub bg_rx: mpsc::UnboundedReceiver<BgOpResult>,
+    pub bg_tx: BgOpSender,
+    pub bg_rx: BgOpReceiver,
     pub wakeup: WakeupSlot,
 }
 
@@ -551,8 +619,8 @@ pub struct AppController {
     pub data_root: PathBuf,
     pub trust_store: Option<Arc<TofuTrustStore>>,
     pub local_server: Option<LocalServerProcess>,
-    pub event_tx: mpsc::UnboundedSender<ClientEvent>,
-    pub event_rx: mpsc::UnboundedReceiver<ClientEvent>,
+    pub event_tx: ClientEventSender,
+    pub event_rx: ClientEventReceiver,
     pub wakeup: WakeupSlot,
 
     pub auth_tab: AuthTab,
@@ -665,7 +733,9 @@ impl ActiveSession {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            let _ = tx.send(BgOpResult::AudioDevicesListed { inputs, outputs });
+            let _ = tx
+                .send_worker_async(BgOpResult::AudioDevicesListed { inputs, outputs })
+                .await;
             crate::notify_wakeup_slot(&wakeup);
         });
     }

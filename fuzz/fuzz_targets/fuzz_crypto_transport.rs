@@ -31,8 +31,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = udp_c2s.open_packet(1, seg);
         let _ = udp_s2c.open_packet(1, seg);
         let _ = tcp_rx.open_bytes(seg);
-        if ctrl & 0x80 != 0 && frames < 3 {
-            tcp_rx.ratchet();
+        if ctrl & 0x80 != 0 && frames < 3 && tcp_rx.ratchet().is_err() {
+            return;
         }
         cursor = cursor + 1 + seg_len;
         frames += 1;

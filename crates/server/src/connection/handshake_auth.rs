@@ -4,14 +4,41 @@ use crate::rooms::{
 };
 use cescord_crypto::auth::random_bytes;
 use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UDP_DIR_S2C, UdpVoiceReceiver, UdpVoiceSender};
+use cescord_crypto::identity::HybridServerIdentity;
 use cescord_crypto::transport::{
-    EncryptedTcpReader, EncryptedTcpWriter, read_client_hello, server_respond_handshake,
-    write_preauth_frame,
+    EncryptedTcpReader, EncryptedTcpWriter, SessionKeyMaterial, read_client_hello,
+    server_respond_handshake, validate_preauth_frame_len, write_preauth_frame,
 };
-use cescord_proto::codec::decode_client_frame;
+use cescord_proto::codec::{decode_client_frame, decode_client_hello};
 use cescord_proto::{
-    ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, UserProfile,
+    ControlClientFrame, ControlServerFrame, MAX_AUTH_FRAME_LEN, MAX_SERVER_FRAME_LEN, ServerHello,
+    UserProfile,
 };
+
+/// Shared production handshake step used by both `perform_handshake_and_auth` and `fuzz_server_framing`.
+pub fn respond_to_client_hello_step(
+    client_hello: &cescord_proto::ClientHello,
+    identity: &HybridServerIdentity,
+) -> Result<(ServerHello, SessionKeyMaterial), String> {
+    server_respond_handshake(identity, client_hello).map_err(|e| e.to_string())
+}
+
+/// Synchronous pre-auth length-prefix + `ClientHello` validation + hybrid handshake step.
+pub fn decode_preauth_client_hello_step(
+    raw_frame: &[u8],
+    identity: &HybridServerIdentity,
+) -> Result<(ServerHello, SessionKeyMaterial), String> {
+    if raw_frame.len() < 4 {
+        return Err("handshake frame truncated before length prefix".into());
+    }
+    let len = validate_preauth_frame_len([raw_frame[0], raw_frame[1], raw_frame[2], raw_frame[3]])
+        .map_err(|e| e.to_string())?;
+    if raw_frame.len() != 4 + len {
+        return Err("handshake frame length mismatch".into());
+    }
+    let hello = decode_client_hello(&raw_frame[4..]).map_err(|e| e.to_string())?;
+    respond_to_client_hello_step(&hello, identity)
+}
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -81,11 +108,10 @@ pub(super) async fn perform_handshake_and_auth(
     };
     let st_hs = Arc::clone(&state);
     let (server_hello, keys) = tokio::task::spawn_blocking(move || {
-        server_respond_handshake(&st_hs.identity, &client_hello)
+        respond_to_client_hello_step(&client_hello, &st_hs.identity)
     })
     .await
-    .map_err(|e| format!("Handshake worker error: {e}"))?
-    .map_err(|e| e.to_string())?;
+    .map_err(|_| "Internal handshake worker error.".to_string())??;
     drop(hs_permit);
 
     let transcript_hash = keys.transcript_hash;
@@ -131,8 +157,8 @@ pub(super) async fn perform_handshake_and_auth(
             if write_failed {
                 break;
             }
-            if is_rekey {
-                tcp_tx.ratchet();
+            if is_rekey && tcp_tx.ratchet().is_err() {
+                break;
             }
             if is_kicked {
                 break;
@@ -205,15 +231,15 @@ pub(super) async fn perform_handshake_and_auth(
                 )
             })
             .await
-            .map_err(|e| format!("Argon2 worker join error: {e}"))?;
+            .map_err(|_| "Internal authentication worker error.".to_string())?;
 
             match res {
                 Ok((p, tok, bundle)) => (p, tok, Some(bundle)),
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = err.user_message().to_string();
                     state.audit.record(
                         SecurityEventKind::AuthFailed,
-                        format!("Register failed from {peer_ip}: {msg}"),
+                        format!("Register failed from {peer_ip}: {err}"),
                     );
                     return fail_auth_and_flush(out_tx, writer_task, msg).await;
                 }
@@ -254,7 +280,7 @@ pub(super) async fn perform_handshake_and_auth(
                 )
             })
             .await
-            .map_err(|e| format!("Argon2 worker join error: {e}"))?;
+            .map_err(|_| "Internal authentication worker error.".to_string())?;
 
             match res {
                 Ok((p, tok)) => (p, tok, None),
@@ -364,9 +390,14 @@ pub(super) async fn perform_handshake_and_auth(
             state.udp_peers.write().await.remove(&udp_session_id);
             return fail_auth_and_flush(out_tx, writer_task, e.user_message().to_string()).await;
         }
-        Err(e) => {
+        Err(_) => {
             state.udp_peers.write().await.remove(&udp_session_id);
-            return fail_auth_and_flush(out_tx, writer_task, e.to_string()).await;
+            return fail_auth_and_flush(
+                out_tx,
+                writer_task,
+                "Internal server worker error.".into(),
+            )
+            .await;
         }
     };
 

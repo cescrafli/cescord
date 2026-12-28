@@ -109,7 +109,7 @@ pub fn accept_peer_tofu_conflict(sess: &mut ActiveSession, data_root: &Path, use
                     .and_then(|st| st.pin_peer(&scope, user_id, &new_fp)),
             };
             if let Err(e) = res {
-                let _ = tx.send(crate::core::state::BgOpResult::Error(format!(
+                let _ = tx.send_worker_blocking(crate::core::state::BgOpResult::Error(format!(
                     "Failed to persist peer TOFU approval: {e}"
                 )));
                 crate::notify_wakeup_slot(&wakeup);
@@ -152,7 +152,7 @@ pub fn verify_peer_safety_number(
                 .and_then(|st| st.mark_safety_verified(&scope, peer_id, &fp)),
         };
         if let Err(e) = res {
-            let _ = tx.send(crate::core::state::BgOpResult::Error(format!(
+            let _ = tx.send_worker_blocking(crate::core::state::BgOpResult::Error(format!(
                 "Failed to persist Safety Number verification: {e}"
             )));
             crate::notify_wakeup_slot(&wakeup);

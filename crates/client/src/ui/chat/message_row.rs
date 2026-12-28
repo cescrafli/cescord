@@ -21,7 +21,7 @@ pub struct RowActions {
     pub reply_to: Option<MessageId>,
     pub save_edit: Option<(MessageId, String)>,
     pub download_hashes: Vec<[u8; 32]>,
-    pub save_file_now: Option<(String, Vec<u8>)>,
+    pub save_file_now: Option<(String, cescord_client_core::Zeroizing<Vec<u8>>)>,
     pub request_save_download: Option<[u8; 32]>,
     pub frames: Vec<ControlClientFrame>,
 }
@@ -30,7 +30,7 @@ pub struct RowActions {
 pub fn render_message_row(
     me: &UserProfile,
     sender_role: Option<Role>,
-    file_downloads: &HashMap<[u8; 32], (String, Vec<u8>)>,
+    file_downloads: &HashMap<[u8; 32], (String, cescord_client_core::Zeroizing<Vec<u8>>)>,
     editing_message: &mut Option<(ChannelId, MessageId)>,
     editing_draft: &mut String,
     caches: &mut UiCaches,

@@ -19,6 +19,9 @@ pub const UDP_DIR_S2C: [u8; 8] = *b"CCUDPS2C";
 
 const UDP_HEADER_LEN: usize = 16; // session_id(8B) || seq(8B)
 
+// SAFETY INVARIANT: Each UDP handshake derives independent 256-bit C2S/S2C transport keys per
+// session and direction (`CCUDPC2S`/`CCUDPS2C`); `session_id as u32` is never reused under the same
+// key and `udp_aad` binds the full 64-bit `session_id`.
 fn udp_nonce(session_id: u64, seq: u64) -> Nonce {
     let mut b = [0u8; 12];
     b[..4].copy_from_slice(&(session_id as u32).to_le_bytes());
@@ -160,6 +163,8 @@ impl UdpVoiceReceiver {
     }
 }
 
+// SAFETY INVARIANT: Each `VoiceEpochKey` is uniquely derived per `(channel_id, full_u64_epoch)`
+// and never shared across epochs; `voice_aad` binds the full 64-bit epoch, sender, and instance.
 fn voice_nonce(epoch: EpochId, seq: u64) -> Nonce {
     let mut b = [0u8; 12];
     b[..4].copy_from_slice(&(epoch as u32).to_le_bytes());

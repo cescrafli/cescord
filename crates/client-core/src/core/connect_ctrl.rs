@@ -1,10 +1,10 @@
+use crate::core::bounded_queue::client_event_channel;
 use crate::core::state::{AppController, AuthTab, SessionMode};
 use crate::net::{AuthRequest, ClientEvent, ConnectError, connect_client, spawn_local_server};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 const MAX_IDENTITY_BACKUP_BYTES: usize = 4096;
@@ -18,7 +18,7 @@ enum LocalServerPlan {
 
 impl AppController {
     pub fn new(rt: Arc<Runtime>, data_root: PathBuf) -> Self {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = client_event_channel();
         let trust_store = crate::store::TofuTrustStore::open(&data_root.join("client"))
             .ok()
             .map(Arc::new);
@@ -178,7 +178,7 @@ impl AppController {
                 Ok((ok_msg, st)) => (ok_msg, false, Some(st)),
                 Err(err_msg) => (err_msg, true, None),
             };
-            let _ = tx.send(crate::net::ClientEvent::AuthNotice {
+            let _ = tx.send_priority(crate::net::ClientEvent::AuthNotice {
                 message,
                 is_err,
                 store,
@@ -191,7 +191,7 @@ impl AppController {
         &mut self,
         initial_addr: String,
         auth: AuthRequest,
-        accept_changed_tofu: bool,
+        expected_override_fp: Option<[u8; 32]>,
         local_plan: LocalServerPlan,
     ) {
         self.manual_disconnect = false;
@@ -256,17 +256,17 @@ impl AppController {
                             let _ =
                                 tokio::task::spawn_blocking(move || st_c.pin(&addr_c, &fp)).await;
                         }
-                        let _ = tx.send(ClientEvent::LocalServerStarted(Box::new(proc)));
+                        let _ = tx.send_priority(ClientEvent::LocalServerStarted(Box::new(proc)));
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(ClientEvent::Disconnected(format!(
+                        let _ = tx.send_priority(ClientEvent::Disconnected(format!(
                             "Failed to start local server: {e}"
                         )));
                         crate::notify_wakeup_slot(&wakeup);
                         return;
                     }
                     Err(e) => {
-                        let _ = tx.send(ClientEvent::Disconnected(format!(
+                        let _ = tx.send_priority(ClientEvent::Disconnected(format!(
                             "Failed to join local server worker: {e}"
                         )));
                         crate::notify_wakeup_slot(&wakeup);
@@ -279,7 +279,7 @@ impl AppController {
                 &target_addr,
                 auth,
                 local_store,
-                accept_changed_tofu,
+                expected_override_fp,
                 tx.clone(),
                 Some(Arc::clone(&wakeup)),
             )
@@ -287,7 +287,7 @@ impl AppController {
             {
                 Ok(_) | Err(ConnectError::AuthRejected(_)) => {}
                 Err(ConnectError::Other(err)) => {
-                    let _ = tx.send(ClientEvent::Disconnected(err));
+                    let _ = tx.send_priority(ClientEvent::Disconnected(err));
                 }
             }
             crate::notify_wakeup_slot(&wakeup);
@@ -309,14 +309,14 @@ impl AppController {
             && proc.allow_lan == self.host_allow_lan
         {
             let addr = proc.tcp_addr.clone();
-            self.spawn_connect_worker(addr, auth, false, LocalServerPlan::None);
+            self.spawn_connect_worker(addr, auth, None, LocalServerPlan::None);
         } else {
             // Restart managed local server if the user toggled `host_allow_lan`.
             self.local_server = None;
             self.spawn_connect_worker(
                 "127.0.0.1:4242".into(),
                 auth,
-                false,
+                None,
                 LocalServerPlan::EnsureRunning,
             );
         }
@@ -339,17 +339,28 @@ impl AppController {
         } else {
             LocalServerPlan::None
         };
-        self.spawn_connect_worker(saved.server_addr, auth, false, plan);
+        self.spawn_connect_worker(saved.server_addr, auth, None, plan);
     }
 
-    pub fn begin_connect(&mut self, auth: AuthRequest, accept_changed_tofu: bool) {
+    pub fn begin_connect_to_addr(
+        &mut self,
+        addr: String,
+        auth: AuthRequest,
+        expected_override_fp: Option<[u8; 32]>,
+    ) {
         self.reconnect_attempts = 0;
-        let addr = self.server_addr_input.trim().to_string();
-        if addr.is_empty() {
+        let clean = addr.trim().to_string();
+        if clean.is_empty() {
             self.banner_message = Some(("Server address cannot be empty.".into(), true));
             return;
         }
-        self.spawn_connect_worker(addr, auth, accept_changed_tofu, LocalServerPlan::None);
+        self.server_addr_input = clean.clone();
+        self.spawn_connect_worker(clean, auth, expected_override_fp, LocalServerPlan::None);
+    }
+
+    pub fn begin_connect(&mut self, auth: AuthRequest, expected_override_fp: Option<[u8; 32]>) {
+        let addr = self.server_addr_input.clone();
+        self.begin_connect_to_addr(addr, auth, expected_override_fp);
     }
 
     pub fn logout(&mut self) {
@@ -386,7 +397,7 @@ impl AppController {
                     username: saved.username,
                     token: tok,
                 },
-                false,
+                None,
                 LocalServerPlan::None,
             );
         }

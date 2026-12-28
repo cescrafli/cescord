@@ -1,3 +1,4 @@
+pub mod bounded_queue;
 pub mod chat_ctrl;
 pub mod connect_ctrl;
 pub mod dispatch;
@@ -8,6 +9,10 @@ pub mod state;
 pub mod transfer_ctrl;
 pub mod voice_ctrl;
 
+pub use bounded_queue::{
+    BgOpReceiver, BgOpSender, ClientEventReceiver, ClientEventSender, bg_op_channel,
+    client_event_channel, is_priority_server_frame,
+};
 pub use chat_ctrl::{save_edited_message, send_active_message, switch_text_or_dm_channel};
 pub use e2ee_ctrl::{
     accept_peer_tofu_conflict, ensure_channel_epoch, peer_safety_number,

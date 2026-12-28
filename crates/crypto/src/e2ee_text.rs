@@ -68,6 +68,10 @@ fn validate_plain_chat_content(content: &PlainChatContent) -> Result<(), CryptoE
     Ok(())
 }
 
+// SAFETY INVARIANT: The 256-bit ChaCha20 key paired with this nonce is uniquely derived per
+// `(channel_id, full_u64_epoch, sender_id, seq)` via the symmetric text ratchet; `epoch as u32`
+// is domain-separated by key and `text_aad` binds the full 64-bit epoch. Never reuse a raw AEAD
+// key across epochs.
 fn text_nonce(epoch: EpochId, seq: u64) -> Nonce {
     let mut b = [0u8; 12];
     b[..4].copy_from_slice(&(epoch as u32).to_le_bytes());

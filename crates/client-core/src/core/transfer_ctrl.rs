@@ -1,22 +1,26 @@
 use crate::core::history_ctrl::merge_decrypted_history_batch;
 use crate::core::state::{ActiveSession, BgOpResult, DecodedImageReady, QueuedE2eeWrite};
+use crate::image_guard::decode_guarded_image;
 use cescord_crypto::e2ee_text::{decrypt_attachment_bytes, encrypt_attachment_bytes};
 use cescord_proto::{
     ChannelId, ControlClientFrame, EncryptedAttachmentRef, MAX_ATTACHMENT_BYTES, UserId,
 };
-use image::ImageReader;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 const MAX_INFLIGHT_DOWNLOADS: usize = 8;
 const MAX_WIRE_CONCURRENT_DOWNLOADS: usize = 2;
 const DOWNLOAD_TTL: Duration = Duration::from_secs(60);
 const DOWNLOAD_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-const MAX_IMAGE_DIM: u32 = 4096;
-const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+
+fn image_decode_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
 
 pub fn detect_mime(fname: &str) -> String {
     let lower = fname.to_ascii_lowercase();
@@ -76,7 +80,7 @@ pub fn seal_and_send_upload_op(
     tid: u64,
     fname: String,
     bytes: &[u8],
-    bg_tx: &mpsc::UnboundedSender<BgOpResult>,
+    bg_tx: &crate::core::bounded_queue::BgOpSender,
     wakeup: &crate::core::state::WakeupSlot,
 ) {
     let op = (|| -> Result<BgOpResult, String> {
@@ -107,8 +111,8 @@ pub fn seal_and_send_upload_op(
     })();
 
     let _ = match op {
-        Ok(res) => bg_tx.send(res),
-        Err(e) => bg_tx.send(BgOpResult::Error(e)),
+        Ok(res) => bg_tx.send_worker_blocking(res),
+        Err(e) => bg_tx.send_worker_blocking(BgOpResult::Error(e)),
     };
     crate::notify_wakeup_slot(wakeup);
 }
@@ -135,7 +139,7 @@ pub fn upload_file_for_session(sess: &mut ActiveSession, path: &Path) {
                 seal_and_send_upload_op(channel_id, sender_id, tid, fname, &bytes, &tx, &wakeup);
             }
             Err(e) => {
-                let _ = tx.send(BgOpResult::Error(e));
+                let _ = tx.send_worker_blocking(BgOpResult::Error(e));
                 crate::notify_wakeup_slot(&wakeup);
             }
         }
@@ -189,6 +193,16 @@ pub fn prune_stale_downloads(sess: &mut ActiveSession) {
     sess.transfers
         .pending_uploads
         .retain(|_, t| t.started_at.elapsed() < DOWNLOAD_TTL * 2);
+    sess.transfers.decrypting_attachments.retain(|hash, ts| {
+        let keep = ts.elapsed() < DOWNLOAD_TTL;
+        if !keep && !expired.contains(hash) {
+            expired.push(*hash);
+        }
+        keep
+    });
+    sess.transfers
+        .decoding_images
+        .retain(|_, ts| ts.elapsed() < DOWNLOAD_TTL);
     for h in &expired {
         sess.transfers.requested_attachments.remove(h);
         sess.transfers.pending_save_dialogs.remove(h);
@@ -213,7 +227,7 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
 
     let already_active = sess.transfers.wire_downloads_inflight.contains_key(&hash)
         || sess.transfers.inflight_downloads.contains_key(&hash)
-        || sess.transfers.decrypting_attachments.contains(&hash);
+        || sess.transfers.decrypting_attachments.contains_key(&hash);
     let newly_requested = sess.transfers.requested_attachments.insert(hash);
     if !already_active {
         if save_dialog {
@@ -227,8 +241,8 @@ pub fn enqueue_attachment_download(sess: &mut ActiveSession, hash: [u8; 32], sav
 }
 
 pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
-    if sess.transfers.decrypting_attachments.contains(&hash)
-        || sess.transfers.decoding_images.contains(&hash)
+    if sess.transfers.decrypting_attachments.contains_key(&hash)
+        || sess.transfers.decoding_images.contains_key(&hash)
         || sess.transfers.undecodable_images.contains(&hash)
     {
         return;
@@ -237,13 +251,25 @@ pub fn ensure_inline_image_ready(sess: &mut ActiveSession, hash: [u8; 32]) {
         let data = plain_bytes.clone();
         let tx = sess.bg_tx.clone();
         let wakeup = Arc::clone(&sess.wakeup);
-        sess.transfers.decoding_images.insert(hash);
-        sess.rt_handle.spawn_blocking(move || {
-            if let Some(decoded) = decode_guarded_image(hash, &data) {
-                let _ = tx.send(BgOpResult::ImageDecoded(decoded));
-            } else {
-                let _ = tx.send(BgOpResult::ImageDecodeFailed { hash });
-            }
+        sess.transfers.decoding_images.insert(hash, Instant::now());
+        let sem = Arc::clone(image_decode_semaphore());
+        sess.rt_handle.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx
+                    .send_worker_async(BgOpResult::ImageDecodeFailed { hash })
+                    .await;
+                crate::notify_wakeup_slot(&wakeup);
+                return;
+            };
+            let decoded = tokio::task::spawn_blocking(move || decode_guarded_image(hash, &data))
+                .await
+                .ok()
+                .flatten();
+            let op = match decoded {
+                Some(img) => BgOpResult::ImageDecoded(img),
+                None => BgOpResult::ImageDecodeFailed { hash },
+            };
+            let _ = tx.send_worker_async(op).await;
             crate::notify_wakeup_slot(&wakeup);
         });
         return;
@@ -391,85 +417,69 @@ pub fn handle_download_end(sess: &mut ActiveSession, hash: [u8; 32]) {
     let tx = sess.bg_tx.clone();
     let wakeup = Arc::clone(&sess.wakeup);
     let is_image = att_ref.meta.mime.starts_with("image/");
-    sess.transfers.decrypting_attachments.insert(hash);
+    let now = Instant::now();
+    sess.transfers.decrypting_attachments.insert(hash, now);
     if is_image {
-        sess.transfers.decoding_images.insert(hash);
+        sess.transfers.decoding_images.insert(hash, now);
     }
 
-    sess.rt_handle.spawn_blocking(move || {
-        match decrypt_attachment_bytes(
-            &cipher_bytes,
-            &att_ref.file_key,
-            &att_ref.file_nonce,
-            att_ref.channel_id,
-            att_ref.sender_id,
-        ) {
-            Ok(plain_bytes) => {
-                let decoded_image = if is_image {
-                    decode_guarded_image(hash, &plain_bytes)
+    let sem = Arc::clone(image_decode_semaphore());
+    sess.rt_handle.spawn(async move {
+        let dec = tokio::task::spawn_blocking(move || {
+            decrypt_attachment_bytes(
+                &cipher_bytes,
+                &att_ref.file_key,
+                &att_ref.file_nonce,
+                att_ref.channel_id,
+                att_ref.sender_id,
+            )
+            .map(|plain| (Zeroizing::new(plain), att_ref.meta.filename.clone()))
+            .map_err(|e| e.to_string())
+        })
+        .await;
+
+        let op = match dec {
+            Ok(Ok((plain_bytes, filename))) => {
+                // Move Zeroizing<Vec<u8>> into the decode closure and back to avoid cloning 8 MiB.
+                let (plain_bytes, decoded_image) = if is_image {
+                    if let Ok(_permit) = sem.acquire_owned().await {
+                        tokio::task::spawn_blocking(move || {
+                            let img = decode_guarded_image(hash, &plain_bytes);
+                            (plain_bytes, img)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (Zeroizing::new(Vec::new()), None))
+                    } else {
+                        (plain_bytes, None)
+                    }
                 } else {
-                    None
+                    (plain_bytes, None)
                 };
-                let _ = tx.send(BgOpResult::AttachmentDecrypted {
+                BgOpResult::AttachmentDecrypted {
                     hash,
-                    filename: att_ref.meta.filename.clone(),
+                    filename,
                     plain_bytes,
                     decoded_image,
                     open_save_dialog: want_save,
-                });
+                }
             }
-            Err(e) => {
-                let _ = tx.send(BgOpResult::AttachmentDecryptFailed {
-                    hash,
-                    reason: e.to_string(),
-                });
-            }
-        }
+            Ok(Err(reason)) => BgOpResult::AttachmentDecryptFailed { hash, reason },
+            Err(e) => BgOpResult::AttachmentDecryptFailed {
+                hash,
+                reason: format!("Attachment decrypt worker error: {e}"),
+            },
+        };
+        let _ = tx.send_worker_async(op).await;
         crate::notify_wakeup_slot(&wakeup);
     });
     pump_download_queue(sess);
-}
-
-fn decode_guarded_image(hash: [u8; 32], plain_bytes: &[u8]) -> Option<DecodedImageReady> {
-    use image::{ImageFormat, Limits};
-
-    let reader = ImageReader::new(Cursor::new(plain_bytes))
-        .with_guessed_format()
-        .ok()?;
-    let fmt = match reader.format() {
-        Some(f @ (ImageFormat::Png | ImageFormat::Jpeg)) => f,
-        _ => return None,
-    };
-    let (w, h) = reader.into_dimensions().ok()?;
-    if w == 0
-        || h == 0
-        || w > MAX_IMAGE_DIM
-        || h > MAX_IMAGE_DIM
-        || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
-    {
-        return None;
-    }
-    let mut strict_reader = ImageReader::with_format(Cursor::new(plain_bytes), fmt);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
-    strict_reader.limits(limits);
-    let img = strict_reader.decode().ok()?;
-    let rgba = img.to_rgba8();
-    Some(DecodedImageReady {
-        hash,
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
-    })
 }
 
 pub fn handle_bg_op_result(
     sess: &mut ActiveSession,
     bg: BgOpResult,
     images: &mut Vec<DecodedImageReady>,
-    save_dialogs: &mut Vec<(String, Vec<u8>)>,
+    save_dialogs: &mut Vec<(String, Zeroizing<Vec<u8>>)>,
     bg_errors: &mut Vec<String>,
 ) {
     match bg {
@@ -611,27 +621,5 @@ pub fn handle_bg_op_result(
             sess.pending_banner_notice = Some(msg);
         }
         BgOpResult::Error(err) => bg_errors.push(err),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_guarded_image_rejects_tiff_even_with_feature_unification() {
-        // Little-endian TIFF magic ("II*\0" + IFD offset 8) works standalone and under feature unification.
-        let tiff_bytes: &[u8] = b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-        assert!(
-            decode_guarded_image([1u8; 32], tiff_bytes).is_none(),
-            "TIFF payload must be rejected despite feature unification"
-        );
-
-        let mut png_bytes = Vec::new();
-        image::DynamicImage::new_rgba8(2, 2)
-            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .expect("encode test png");
-        let decoded = decode_guarded_image([2u8; 32], &png_bytes).expect("valid PNG must decode");
-        assert_eq!((decoded.width, decoded.height), (2, 2));
     }
 }

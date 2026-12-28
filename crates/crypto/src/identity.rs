@@ -83,6 +83,19 @@ pub fn compute_safety_number(fp_a: &[u8; 32], fp_b: &[u8; 32]) -> String {
     groups.join(" ")
 }
 
+// Compile-time guard: `#[zeroize(skip)]` cached private key fields rely on each inner key type's
+// own `ZeroizeOnDrop` implementation. Removing the `zeroize` feature flags fails compilation here.
+const _: () = {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    fn verify_all() {
+        assert_zeroize_on_drop::<EdSigningKey>();
+        assert_zeroize_on_drop::<PqSigningKey<MlDsa65>>();
+        assert_zeroize_on_drop::<DecapsulationKey<MlKem768>>();
+        assert_zeroize_on_drop::<X25519StaticSecret>();
+    }
+    let _ = verify_all;
+};
+
 /// Long-term hybrid server identity combining Classical Ed25519 + NIST FIPS 204 ML-DSA-65.
 /// Expanded `ML-DSA-65` signing matrices are cached once at initialization so handshakes avoid seed expansion DoS.
 #[derive(ZeroizeOnDrop)]

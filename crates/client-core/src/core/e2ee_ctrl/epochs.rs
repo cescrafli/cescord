@@ -30,36 +30,40 @@ fn flush_persist_epoch_records(sess: &mut ActiveSession, batch: Vec<EpochPersist
         sess.e2ee.persist_gen = next_gen;
         let done_tx = sess.e2ee.persist_done_tx.clone();
         let persist_lock = Arc::clone(&sess.e2ee.persist_lock);
+        let bg_tx = sess.bg_tx.clone();
+        let wakeup = Arc::clone(&sess.wakeup);
         sess.rt_handle.spawn_blocking(move || {
             let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = st_clone.save_epoch_records_batch(&scope_own, &batch);
+            if let Err(e) = st_clone.save_epoch_records_batch(&scope_own, &batch) {
+                let _ = bg_tx.send_worker_blocking(BgOpResult::Error(e));
+                crate::notify_wakeup_slot(&wakeup);
+            }
             let _ = done_tx.send(next_gen);
         });
     }
 }
 
-fn track_epoch_meta_entry(sess: &mut ActiveSession, cid: ChannelId, ep: EpochId) {
+fn track_epoch_meta_entry(
+    e2ee: &mut crate::core::state::E2eeSessionState,
+    cid: ChannelId,
+    ep: EpochId,
+) {
     let key = (cid, ep);
-    if !sess.e2ee.epoch_meta_order.contains(&key) {
-        sess.e2ee.epoch_meta_order.push_back(key);
+    if !e2ee.epoch_meta_order.contains(&key) {
+        e2ee.epoch_meta_order.push_back(key);
     }
-    while sess.e2ee.epoch_meta_order.len() > MAX_EPOCH_META_CACHE {
-        let Some((old_c, old_e)) = sess.e2ee.epoch_meta_order.pop_front() else {
+    while e2ee.epoch_meta_order.len() > MAX_EPOCH_META_CACHE {
+        let Some((old_c, old_e)) = e2ee.epoch_meta_order.pop_front() else {
             break;
         };
-        let active_e = sess.e2ee.keyring.active_epoch(old_c);
-        let latest_known = sess
-            .e2ee
-            .known_server_epochs
-            .get(&old_c)
-            .copied()
-            .unwrap_or(0);
+        let active_e = e2ee.keyring.active_epoch(old_c);
+        let latest_known = e2ee.known_server_epochs.get(&old_c).copied().unwrap_or(0);
         if old_e == active_e || old_e >= latest_known {
             continue;
         }
-        sess.e2ee.epoch_rosters.remove(&(old_c, old_e));
-        sess.e2ee.epoch_hashes.remove(&(old_c, old_e));
-        sess.e2ee.epoch_prev_hashes.remove(&(old_c, old_e));
+        // Only evict bulky `epoch_rosters`; keep `epoch_hashes`/`epoch_prev_hashes` pinned in RAM
+        // (64 B per epoch) so anti-equivocation verification never loses historical anchors.
+        e2ee.epoch_rosters.remove(&(old_c, old_e));
     }
 }
 
@@ -241,7 +245,7 @@ fn apply_single_epoch_step(
                 .unwrap_or(0),
         );
     sess.e2ee.epoch_rosters.insert((cid, ep), roster.clone());
-    track_epoch_meta_entry(sess, cid, ep);
+    track_epoch_meta_entry(&mut sess.e2ee, cid, ep);
     sess.e2ee.pending_epochs.remove(&(cid, ep));
     if ep >= known_latest {
         sess.e2ee
@@ -554,7 +558,7 @@ pub(super) fn spawn_epoch_proposal_worker(
         return false;
     }
     if recipients.len() > MAX_MEMBERS_PER_EPOCH {
-        let _ = sess.bg_tx.send(BgOpResult::EpochProposalFailed {
+        sess.bg_tx.send_ui(BgOpResult::EpochProposalFailed {
             channel_id,
             reason: format!(
                 "Epoch rotation for channel #{channel_id} rejected: exceeds {MAX_MEMBERS_PER_EPOCH} recipients."
@@ -585,14 +589,14 @@ pub(super) fn spawn_epoch_proposal_worker(
             &recipients,
         ) {
             Ok((epoch_key, proposal)) => {
-                let _ = tx.send(BgOpResult::EpochProposalReady {
+                let _ = tx.send_worker_blocking(BgOpResult::EpochProposalReady {
                     channel_id,
                     proposal: Box::new(proposal),
                     epoch_key,
                 });
             }
             Err(e) => {
-                let _ = tx.send(BgOpResult::EpochProposalFailed {
+                let _ = tx.send_worker_blocking(BgOpResult::EpochProposalFailed {
                     channel_id,
                     reason: e.to_string(),
                 });
@@ -668,9 +672,8 @@ fn ensure_channel_epoch_impl(
         Ok(r) => r,
         Err(reason) => {
             if !sess.e2ee.epoch_proposal_inflight.contains_key(&channel_id) {
-                let _ = sess
-                    .bg_tx
-                    .send(BgOpResult::EpochProposalFailed { channel_id, reason });
+                sess.bg_tx
+                    .send_ui(BgOpResult::EpochProposalFailed { channel_id, reason });
                 sess.notify_wakeup();
             }
             return false;
@@ -737,4 +740,71 @@ fn ensure_channel_epoch_impl(
     };
     let _ = spawn_epoch_proposal_worker(sess, channel_id, prev, prev_hash, next, recipients);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::state::E2eeSessionState;
+    use cescord_crypto::group_keys::ChannelKeyring;
+    use cescord_crypto::tofu::PeerTrustDirectory;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    #[test]
+    fn track_epoch_meta_entry_evicts_only_rosters_and_keeps_hashes() {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(0u64);
+        let past = Instant::now() - Duration::from_secs(1);
+        let mut e2ee = E2eeSessionState {
+            keyring: ChannelKeyring::new(),
+            peer_trust: PeerTrustDirectory::default(),
+            verified_safety_peers: HashSet::new(),
+            prekey_secrets: Vec::new(),
+            active_prekey: None,
+            active_is_imported: false,
+            imported_prekey_ids: HashSet::new(),
+            prekey_grace_count: 0,
+            prekey_publish_confirmed: true,
+            prekey_fast_forwarded_once: false,
+            prekey_recovery_halted: false,
+            last_prekey_publish_attempt: None,
+            strict_ephemeral_fs: false,
+            epoch_hashes: HashMap::new(),
+            epoch_prev_hashes: HashMap::new(),
+            epoch_rosters: HashMap::new(),
+            epoch_meta_order: VecDeque::new(),
+            session_boot_epochs: HashMap::new(),
+            own_sent_epochs_seen: HashSet::new(),
+            known_server_epochs: HashMap::from([(2, 550)]),
+            proposed_epoch_keys: HashMap::new(),
+            pending_epochs: HashMap::new(),
+            epoch_bridge_step: HashMap::new(),
+            stalled_epoch_bridges: HashMap::new(),
+            last_epoch_sync_req: HashMap::new(),
+            queued_epoch_syncs: VecDeque::new(),
+            last_paced_sync_at: past,
+            pending_kick_rotations: HashMap::new(),
+            queued_kick_rotations: VecDeque::new(),
+            last_paced_rotation_at: past,
+            epoch_proposal_inflight: HashMap::new(),
+            pending_epoch_rechecks: HashMap::new(),
+            persist_lock: Arc::new(StdMutex::new(())),
+            persist_gen: 0,
+            persist_done_tx: done_tx,
+            persist_done_rx: done_rx,
+        };
+        for ep in 1u64..=550 {
+            e2ee.epoch_hashes.insert((2, ep), [ep as u8; 32]);
+            e2ee.epoch_prev_hashes
+                .insert((2, ep), [(ep.wrapping_sub(1)) as u8; 32]);
+            e2ee.epoch_rosters.insert((2, ep), HashSet::from([1, 2]));
+            track_epoch_meta_entry(&mut e2ee, 2, ep);
+        }
+        assert_eq!(e2ee.epoch_hashes.len(), 550);
+        assert_eq!(e2ee.epoch_prev_hashes.len(), 550);
+        assert_eq!(e2ee.epoch_rosters.len(), MAX_EPOCH_META_CACHE);
+        assert!(!e2ee.epoch_rosters.contains_key(&(2, 1)));
+        assert!(e2ee.epoch_hashes.contains_key(&(2, 1)));
+        assert!(e2ee.epoch_prev_hashes.contains_key(&(2, 1)));
+    }
 }

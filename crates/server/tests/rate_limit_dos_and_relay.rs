@@ -1061,7 +1061,7 @@ async fn invite_code_128_cap_rekey_under_rate_limit_and_global_upload_heap_cap()
         .unwrap();
     }
     tx_a.send(&ControlClientFrame::RekeyNotice).await.unwrap();
-    tx_a.ratchet();
+    tx_a.ratchet().expect("ratchet client tx");
     tx_a.send(&ControlClientFrame::Ping(0xCAFE_1234))
         .await
         .unwrap();
@@ -1071,7 +1071,9 @@ async fn invite_code_128_cap_rekey_under_rate_limit_and_global_upload_heap_cap()
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(rem, rx_a.recv::<ControlServerFrame>()).await {
-            Ok(Ok(ControlServerFrame::RekeyAck)) => rx_a.ratchet(),
+            Ok(Ok(ControlServerFrame::RekeyAck)) => {
+                rx_a.ratchet().expect("ratchet client rx");
+            }
             Ok(Ok(ControlServerFrame::Pong(0xCAFE_1234))) => {
                 got_rekey_pong = true;
                 break;

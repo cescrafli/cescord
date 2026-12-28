@@ -12,8 +12,8 @@ use cescord_crypto::auth::{
 use cescord_crypto::identity::{validate_public_identity_keys, verify_signed_prekey};
 use cescord_proto::{
     AuthProof, BannedUserInfo, MAX_DISPLAY_NAME_LEN, MAX_INVITE_CODE_LEN, MAX_MEMBERS_PER_EPOCH,
-    MAX_PASSWORD_LEN, MAX_REASON_LEN, MAX_STATUS_LINE_LEN, MAX_USERNAME_LEN, PresenceStatus,
-    PublicIdentityKeys, Role, SecretToken, SignedPrekeyBundle, UserId, UserProfile,
+    MAX_PASSWORD_LEN, MAX_REASON_LEN, MAX_SNAPSHOT_USERS, MAX_STATUS_LINE_LEN, MAX_USERNAME_LEN,
+    PresenceStatus, PublicIdentityKeys, Role, SecretToken, SignedPrekeyBundle, UserId, UserProfile,
     UserPublicBundle,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
@@ -566,6 +566,8 @@ impl<'a> UsersRepo<'a> {
                 banned_at_ms: rec.banned_at_ms,
             });
         }
+        out.sort_by_key(|a| std::cmp::Reverse((a.banned_at_ms, a.user_id)));
+        out.truncate(MAX_SNAPSHOT_USERS);
         Ok(out)
     }
 
@@ -846,6 +848,47 @@ impl<'a> UsersRepo<'a> {
             out.push(postcard::from_bytes(val.value())?);
         }
         Ok(out)
+    }
+
+    /// Returns at most `max_len` (<= `MAX_SNAPSHOT_USERS`) bundles: all active members first with
+    /// full prekeys, then most recently banned accounts stripped of `signed_prekey` for historical
+    /// signature verification without blowing `AuthOk` wire bounds.
+    pub fn list_snapshot_bundles(
+        &self,
+        max_len: usize,
+    ) -> Result<Vec<UserPublicBundle>, StorageError> {
+        let cap = max_len.min(MAX_SNAPSHOT_USERS);
+        let read_txn = self.db.begin_read()?;
+        let users = read_txn.open_table(USERS_TABLE)?;
+        let banned = read_txn.open_table(BANNED_USERS_TABLE)?;
+        let bundles = read_txn.open_table(USER_BUNDLES_TABLE)?;
+
+        let mut active = Vec::new();
+        let mut banned_entries: Vec<(u64, UserId)> = Vec::new();
+        for entry in users.iter()? {
+            let (uid_g, _) = entry?;
+            let uid = uid_g.value();
+            if let Some(ban_raw) = banned.get(uid)? {
+                let rec: StoredBanRecord = postcard::from_bytes(ban_raw.value())?;
+                banned_entries.push((rec.banned_at_ms, uid));
+            } else if let Some(b_raw) = bundles.get(uid)? {
+                active.push(postcard::from_bytes::<UserPublicBundle>(b_raw.value())?);
+            }
+        }
+        active.truncate(cap);
+        let rem = cap.saturating_sub(active.len());
+        if rem > 0 {
+            banned_entries.sort_by(|a, b| b.cmp(a));
+            for (_, uid) in banned_entries.into_iter().take(rem) {
+                if let Some(b_raw) = bundles.get(uid)? {
+                    let mut b: UserPublicBundle = postcard::from_bytes(b_raw.value())?;
+                    b.signed_prekey = None;
+                    active.push(b);
+                }
+            }
+        }
+        active.truncate(cap);
+        Ok(active)
     }
 
     /// Revokes all active session tokens for a user in O(k) via `USER_SESSIONS_TABLE` range scan.

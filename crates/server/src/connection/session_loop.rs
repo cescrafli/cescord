@@ -2,7 +2,10 @@ use super::handshake_auth::AuthedConnection;
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::TokenBucket;
 use crate::rooms::SharedState;
-use crate::text_plane::{PendingUpload, handle_moderation_frame, handle_text_plane_frame};
+use crate::text_plane::{
+    PendingUpload, handle_moderation_frame, handle_text_plane_frame, is_text_plane_client_frame,
+};
+use cescord_crypto::transport::DirectionalStreamState;
 use cescord_proto::codec::decode_client_frame;
 use cescord_proto::{ControlClientFrame, ControlServerFrame};
 use std::collections::HashMap;
@@ -11,6 +14,57 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
+
+pub enum PostAuthStepOutcome {
+    TextPlane(Box<ControlClientFrame>),
+    Frame(Box<ControlClientFrame>),
+    RekeyAck,
+    RekeyLimitExceeded,
+    RateLimited,
+    DecodeError,
+}
+
+/// Shared non-text control frame gate called identically by `run_authenticated_session` and fuzzing.
+pub fn gate_non_text_control_frame<F>(
+    frame: ControlClientFrame,
+    ratchet_rx: F,
+    bucket: &mut TokenBucket,
+    rekey_bucket: &mut TokenBucket,
+) -> Result<PostAuthStepOutcome, String>
+where
+    F: FnOnce() -> Result<(), cescord_crypto::CryptoError>,
+{
+    // Never drop `RekeyNotice` under `bucket`: sender already ratcheted `tcp_tx`.
+    if let ControlClientFrame::RekeyNotice = frame {
+        ratchet_rx().map_err(|e| e.to_string())?;
+        return if rekey_bucket.allow(8.0, 0.5) {
+            Ok(PostAuthStepOutcome::RekeyAck)
+        } else {
+            Ok(PostAuthStepOutcome::RekeyLimitExceeded)
+        };
+    }
+    if !matches!(frame, ControlClientFrame::Ping(_)) && !bucket.allow(40.0, 15.0) {
+        return Ok(PostAuthStepOutcome::RateLimited);
+    }
+    Ok(PostAuthStepOutcome::Frame(Box::new(frame)))
+}
+
+/// Synchronous post-auth frame decryption and control gating aligned with `run_authenticated_session`.
+pub fn process_postauth_frame_step(
+    raw_ct: &[u8],
+    tcp_rx: &mut DirectionalStreamState,
+    bucket: &mut TokenBucket,
+    rekey_bucket: &mut TokenBucket,
+) -> Result<PostAuthStepOutcome, String> {
+    let plain = tcp_rx.open_bytes(raw_ct).map_err(|e| e.to_string())?;
+    let Ok(frame) = decode_client_frame(&plain) else {
+        return Ok(PostAuthStepOutcome::DecodeError);
+    };
+    if is_text_plane_client_frame(&frame) {
+        return Ok(PostAuthStepOutcome::TextPlane(Box::new(frame)));
+    }
+    gate_non_text_control_frame(frame, || tcp_rx.ratchet(), bucket, rekey_bucket)
+}
 
 pub(super) async fn run_authenticated_session(
     authed: AuthedConnection,
@@ -88,34 +142,42 @@ pub(super) async fn run_authenticated_session(
             Err(ctrl) => *ctrl,
         };
 
-        // Never drop `RekeyNotice` under `bucket`: sender already ratcheted `tcp_tx`.
-        if let ControlClientFrame::RekeyNotice = control_frame {
-            tcp_rx.ratchet();
-            if out_tx.send(ControlServerFrame::RekeyAck).await.is_err() {
-                break;
+        let control_frame = match gate_non_text_control_frame(
+            control_frame,
+            || tcp_rx.ratchet(),
+            &mut bucket,
+            &mut rekey_bucket,
+        ) {
+            Err(_) => break,
+            Ok(PostAuthStepOutcome::RekeyAck) => {
+                if out_tx.send(ControlServerFrame::RekeyAck).await.is_err() {
+                    break;
+                }
+                continue;
             }
-            if !rekey_bucket.allow(8.0, 0.5) {
+            Ok(PostAuthStepOutcome::RekeyLimitExceeded) => {
+                let _ = out_tx.send(ControlServerFrame::RekeyAck).await;
                 state.audit.record(
                     SecurityEventKind::ActionRateLimited,
                     format!("Rekey flood disconnect UID {}", user_profile.id),
                 );
                 break;
             }
-            continue;
-        }
-
-        if !matches!(control_frame, ControlClientFrame::Ping(_)) && !bucket.allow(40.0, 15.0) {
-            state.audit.record(
-                SecurityEventKind::ActionRateLimited,
-                format!("Rate limited control command UID {}", user_profile.id),
-            );
-            let _ = out_tx
-                .send(ControlServerFrame::ActionError(
-                    "Slow down, sending commands too fast.".into(),
-                ))
-                .await;
-            continue;
-        }
+            Ok(PostAuthStepOutcome::RateLimited) => {
+                state.audit.record(
+                    SecurityEventKind::ActionRateLimited,
+                    format!("Rate limited control command UID {}", user_profile.id),
+                );
+                let _ = out_tx
+                    .send(ControlServerFrame::ActionError(
+                        "Slow down, sending commands too fast.".into(),
+                    ))
+                    .await;
+                continue;
+            }
+            Ok(PostAuthStepOutcome::Frame(f)) => *f,
+            Ok(PostAuthStepOutcome::TextPlane(_) | PostAuthStepOutcome::DecodeError) => continue,
+        };
 
         let remaining = match handle_moderation_frame(
             control_frame,
@@ -140,7 +202,7 @@ pub(super) async fn run_authenticated_session(
                     st.storage.users().update_signed_prekey(uid, spk)
                 })
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|_| "Internal server worker error.".to_string());
                 match res {
                     Ok(Ok(bundle)) => {
                         state
@@ -149,7 +211,9 @@ pub(super) async fn run_authenticated_session(
                     }
                     Ok(Err(e)) => {
                         let _ = out_tx
-                            .send(ControlServerFrame::ActionError(e.to_string()))
+                            .send(ControlServerFrame::ActionError(
+                                e.user_message().to_string(),
+                            ))
                             .await;
                     }
                     Err(e) => {

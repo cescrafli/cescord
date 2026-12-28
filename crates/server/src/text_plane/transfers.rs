@@ -77,6 +77,76 @@ impl PendingUpload {
     }
 }
 
+/// Pure synchronous state-machine step for starting a bounded upload reassembly slot.
+#[allow(clippy::too_many_arguments)]
+pub fn start_upload_reassembly_step(
+    pending_uploads: &mut HashMap<u64, PendingUpload>,
+    global_upload_bytes: &Arc<AtomicUsize>,
+    global_cap: usize,
+    channel_id: ChannelId,
+    transfer_id: u64,
+    filename: String,
+    mime: String,
+    total_bytes: u64,
+    expected_blake3: [u8; 32],
+) -> Result<(), String> {
+    if total_bytes == 0 || total_bytes as usize > MAX_ATTACHMENT_BYTES + 64 {
+        return Err("Attachment size must be between 1 B and 8 MiB.".into());
+    }
+    if !pending_uploads.contains_key(&transfer_id)
+        && pending_uploads.len() >= MAX_CONCURRENT_UPLOADS_PER_CONN
+    {
+        return Err("Maximum 2 concurrent attachment uploads allowed.".into());
+    }
+    pending_uploads.remove(&transfer_id);
+    let mem_lease =
+        UploadMemoryLease::try_acquire(global_upload_bytes, global_cap, total_bytes as usize)?;
+    let now = Instant::now();
+    let initial_cap = (total_bytes as usize).min(ATTACHMENT_CHUNK_SIZE);
+    pending_uploads.insert(
+        transfer_id,
+        PendingUpload {
+            channel_id,
+            transfer_id,
+            filename,
+            mime,
+            total_bytes: total_bytes as usize,
+            expected_blake3,
+            buf: Vec::with_capacity(initial_cap),
+            started_at: now,
+            last_chunk_at: now,
+            _mem_lease: mem_lease,
+        },
+    );
+    Ok(())
+}
+
+/// Pure synchronous state-machine step for appending an attachment chunk.
+/// Returns `Ok(Some(completed))` once `total_bytes` have arrived; drops `UploadMemoryLease` on error.
+pub fn append_upload_chunk_step(
+    pending_uploads: &mut HashMap<u64, PendingUpload>,
+    transfer_id: u64,
+    data: &[u8],
+) -> Result<Option<PendingUpload>, String> {
+    let Some(mut up) = pending_uploads.remove(&transfer_id) else {
+        return Err("No active upload transfer.".into());
+    };
+    if up.transfer_id != transfer_id
+        || data.is_empty()
+        || up.buf.len().saturating_add(data.len()) > up.total_bytes
+    {
+        return Err("Invalid attachment chunk.".into());
+    }
+    up.last_chunk_at = Instant::now();
+    up.buf.extend_from_slice(data);
+    if up.buf.len() == up.total_bytes {
+        Ok(Some(up))
+    } else {
+        pending_uploads.insert(transfer_id, up);
+        Ok(None)
+    }
+}
+
 async fn send_upload_failed(out_tx: &OutboundTx, transfer_id: u64, reason: impl Into<String>) {
     let _ = out_tx
         .send(ControlServerFrame::AttachmentUploadFailed {
@@ -152,48 +222,20 @@ pub(super) async fn handle_transfer_frame(
                 return;
             }
 
-            if !pending_uploads.contains_key(&transfer_id)
-                && pending_uploads.len() >= MAX_CONCURRENT_UPLOADS_PER_CONN
-            {
-                send_upload_failed(
-                    out_tx,
-                    transfer_id,
-                    "Maximum 2 concurrent attachment uploads allowed.",
-                )
-                .await;
-                return;
-            }
-
-            pending_uploads.remove(&transfer_id);
-            let mem_lease = match UploadMemoryLease::try_acquire(
+            if let Err(reason) = start_upload_reassembly_step(
+                pending_uploads,
                 &state.global_upload_bytes_inflight,
                 state.limits.max_global_upload_inflight_bytes,
-                total_bytes as usize,
-            ) {
-                Ok(lease) => lease,
-                Err(reason) => {
-                    send_upload_failed(out_tx, transfer_id, reason).await;
-                    return;
-                }
-            };
-
-            let now = Instant::now();
-            let initial_cap = (total_bytes as usize).min(ATTACHMENT_CHUNK_SIZE);
-            pending_uploads.insert(
+                channel_id,
                 transfer_id,
-                PendingUpload {
-                    channel_id,
-                    transfer_id,
-                    filename,
-                    mime,
-                    total_bytes: total_bytes as usize,
-                    expected_blake3,
-                    buf: Vec::with_capacity(initial_cap),
-                    started_at: now,
-                    last_chunk_at: now,
-                    _mem_lease: mem_lease,
-                },
-            );
+                filename,
+                mime,
+                total_bytes,
+                expected_blake3,
+            ) {
+                send_upload_failed(out_tx, transfer_id, reason).await;
+                return;
+            }
             let _ = out_tx
                 .send(ControlServerFrame::AttachmentUploadReady { transfer_id })
                 .await;
@@ -201,51 +243,42 @@ pub(super) async fn handle_transfer_frame(
         ControlClientFrame::UploadAttachmentChunk { transfer_id, data } => {
             // Total upload token budget was charged upfront in `UploadAttachmentStart` so active
             // chat traffic during an 8 MiB upload can never kill an authorized in-flight transfer.
-            let Some(mut up) = pending_uploads.remove(&transfer_id) else {
-                send_upload_failed(out_tx, transfer_id, "No active upload transfer.").await;
-                return;
-            };
-            if up.transfer_id != transfer_id
-                || data.is_empty()
-                || up.buf.len().saturating_add(data.len()) > up.total_bytes
-            {
-                send_upload_failed(out_tx, transfer_id, "Invalid attachment chunk.").await;
-                return;
-            }
-            up.last_chunk_at = Instant::now();
-            up.buf.extend_from_slice(&data);
-            if up.buf.len() == up.total_bytes {
-                let st = Arc::clone(state);
-                let uid = user_profile.id;
-                let res = tokio::task::spawn_blocking(move || {
-                    let _lease = up._mem_lease;
-                    st.storage.blobs().store_blob(
-                        up.channel_id,
-                        uid,
-                        &up.filename,
-                        &up.mime,
-                        up.expected_blake3,
-                        &up.buf,
-                    )
-                })
-                .await
-                .map_err(|e| format!("Blob store worker error: {e}"));
-
-                match res {
-                    Ok(Ok(meta)) => {
-                        let _ = out_tx
-                            .send(ControlServerFrame::AttachmentUploaded { transfer_id, meta })
-                            .await;
-                    }
-                    Ok(Err(e)) => {
-                        send_upload_failed(out_tx, transfer_id, e.to_string()).await;
-                    }
-                    Err(e) => {
-                        send_upload_failed(out_tx, transfer_id, e).await;
-                    }
+            let completed = match append_upload_chunk_step(pending_uploads, transfer_id, &data) {
+                Ok(Some(up)) => up,
+                Ok(None) => return,
+                Err(reason) => {
+                    send_upload_failed(out_tx, transfer_id, reason).await;
+                    return;
                 }
-            } else {
-                pending_uploads.insert(transfer_id, up);
+            };
+            let st = Arc::clone(state);
+            let uid = user_profile.id;
+            let res = tokio::task::spawn_blocking(move || {
+                let _lease = completed._mem_lease;
+                st.storage.blobs().store_blob(
+                    completed.channel_id,
+                    uid,
+                    &completed.filename,
+                    &completed.mime,
+                    completed.expected_blake3,
+                    &completed.buf,
+                )
+            })
+            .await
+            .map_err(|_| "Internal server worker error.".to_string());
+
+            match res {
+                Ok(Ok(meta)) => {
+                    let _ = out_tx
+                        .send(ControlServerFrame::AttachmentUploaded { transfer_id, meta })
+                        .await;
+                }
+                Ok(Err(e)) => {
+                    send_upload_failed(out_tx, transfer_id, e.user_message()).await;
+                }
+                Err(e) => {
+                    send_upload_failed(out_tx, transfer_id, e).await;
+                }
             }
         }
         ControlClientFrame::DownloadAttachment { hash } => {
@@ -377,7 +410,7 @@ pub(super) async fn handle_transfer_frame(
                         let _ = tx
                             .send_non_evicting(ControlServerFrame::AttachmentDownloadFailed {
                                 hash,
-                                reason: e.to_string(),
+                                reason: e.user_message().to_string(),
                             })
                             .await;
                     }

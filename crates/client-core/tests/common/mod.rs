@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use cescord_client_core::core::ActiveSession;
+use cescord_client_core::core::ClientEventReceiver;
 use cescord_client_core::core::state::{AppController, AuthTab, DecodedImageReady, SessionMode};
 use cescord_client_core::net::ClientEvent;
 use cescord_proto::{ControlServerFrame, PublicIdentityKeys, SignedPrekeyBundle, UserId};
@@ -10,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
 
 pub fn make_runtime() -> Arc<Runtime> {
     Arc::new(
@@ -30,10 +30,7 @@ pub fn test_server_cfg(data_dir: PathBuf, name: &str) -> ServerConfig {
     )
 }
 
-pub async fn recv_server_frame<F>(
-    rx: &mut mpsc::UnboundedReceiver<ClientEvent>,
-    mut pred: F,
-) -> ControlServerFrame
+pub async fn recv_server_frame<F>(rx: &mut ClientEventReceiver, mut pred: F) -> ControlServerFrame
 where
     F: FnMut(&ControlServerFrame) -> bool,
 {
@@ -145,7 +142,7 @@ pub async fn register_controller(
         app.invite_code_input = code.into();
     }
     let req = app.build_auth_request().unwrap();
-    app.begin_connect(req, false);
+    app.begin_connect(req, None);
     pump_until(&mut app, |a| matches!(a.session, SessionMode::Connected(_))).await;
     app
 }

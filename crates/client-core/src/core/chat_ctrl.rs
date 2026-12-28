@@ -73,7 +73,7 @@ pub fn send_active_message(sess: &mut ActiveSession) {
                 backup: Some(Box::new(backup)),
             },
         ) {
-            let _ = sess.bg_tx.send(BgOpResult::Error(err));
+            sess.bg_tx.send_ui(BgOpResult::Error(err));
             sess.notify_wakeup();
         }
     } else {
@@ -116,7 +116,7 @@ pub fn save_edited_message(
     };
     if ensure_channel_epoch(sess, ch_id, false) {
         if let Err(err) = encrypt_and_send_now(sess, ch_id, write) {
-            let _ = sess.bg_tx.send(BgOpResult::Error(err));
+            sess.bg_tx.send_ui(BgOpResult::Error(err));
             sess.notify_wakeup();
         }
     } else {
@@ -321,7 +321,7 @@ pub fn flush_pending_messages(sess: &mut ActiveSession, ch_id: ChannelId) {
     if let Some(queue) = sess.history.pending_outgoing.remove(&ch_id) {
         for item in queue {
             if let Err(err) = encrypt_and_send_now(sess, ch_id, item) {
-                let _ = sess.bg_tx.send(BgOpResult::Error(err));
+                sess.bg_tx.send_ui(BgOpResult::Error(err));
                 sess.notify_wakeup();
             }
         }

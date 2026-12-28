@@ -636,7 +636,7 @@ fn seed_default_workspace(write_txn: &WriteTransaction) -> Result<(), String> {
     let guild = GuildInfo {
         id: 1,
         name: "CesCord HQ".into(),
-        motto: "100% Pure Rust • True E2EE Hybrid Classical + Post-Quantum Chat & Voice".into(),
+        motto: "Memory-Safe Rust • True E2EE Hybrid Classical + Post-Quantum Chat & Voice".into(),
         badge_text: "CC".into(),
     };
     let seed_channels = [

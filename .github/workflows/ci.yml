@@ -43,7 +43,7 @@ jobs:
       - name: Check formatting and Clippy for cross-platform crates
         run: |
           cargo fmt --all -- --check
-          cargo clippy -p cescord-proto -p cescord-crypto -p cescord-server --all-targets -- -D warnings
+          cargo clippy -p cescord-proto -p cescord-crypto -p cescord-server --all-targets --all-features -- -D warnings
 
       - name: Run cross-platform protocol, crypto, and server tests
         run: cargo test -p cescord-proto -p cescord-crypto -p cescord-server
@@ -67,7 +67,7 @@ jobs:
           cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path fuzz/Cargo.toml
           cargo build --manifest-path fuzz/Cargo.toml --release --bins
-          foreach ($t in @('fuzz_protocol','fuzz_markdown','fuzz_crypto_transport','fuzz_crypto_e2ee','fuzz_audio_codec')) {
+          foreach ($t in @('fuzz_protocol','fuzz_markdown','fuzz_crypto_transport','fuzz_crypto_e2ee','fuzz_audio_codec','fuzz_image_decode','fuzz_server_framing','fuzz_server_voice_relay','fuzz_server_storage')) {
             & "fuzz\target\release\$t.exe" --runs=25000
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -82,11 +82,11 @@ jobs:
           workspaces: "fuzz -> fuzz/target"
       - uses: taiki-e/install-action@cargo-fuzz
 
-      - name: Generate seed corpus and run coverage-guided libFuzzer across all 5 targets
+      - name: Generate seed corpus and run coverage-guided libFuzzer across all 9 targets
         run: |
           cd fuzz
           CESCORD_EXPORT_CORPUS_DIR=corpus cargo test --lib export_seed_corpus_writes_valid_files_when_requested
-          for t in fuzz_protocol fuzz_markdown fuzz_crypto_transport fuzz_crypto_e2ee fuzz_audio_codec; do
+          for t in fuzz_protocol fuzz_markdown fuzz_crypto_transport fuzz_crypto_e2ee fuzz_audio_codec fuzz_image_decode fuzz_server_framing fuzz_server_voice_relay fuzz_server_storage; do
             cargo fuzz run "$t" "corpus/$t" -- -runs=15000 -max_total_time=20
           done
 

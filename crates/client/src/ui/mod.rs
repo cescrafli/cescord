@@ -187,7 +187,11 @@ impl eframe::App for CesCordApp {
     }
 }
 
-pub(crate) fn spawn_save_file_dialog(sess: &ActiveSession, fname: String, data: Vec<u8>) {
+pub(crate) fn spawn_save_file_dialog(
+    sess: &ActiveSession,
+    fname: String,
+    data: cescord_client_core::Zeroizing<Vec<u8>>,
+) {
     let tx = sess.bg_tx.clone();
     let wakeup = Arc::clone(&sess.wakeup);
     sess.rt_handle.spawn(async move {
@@ -197,7 +201,9 @@ pub(crate) fn spawn_save_file_dialog(sess: &ActiveSession, fname: String, data: 
             .await
             && let Err(e) = handle.write(&data).await
         {
-            let _ = tx.send(BgOpResult::Error(format!("Failed to save file: {e}")));
+            let _ = tx
+                .send_worker_async(BgOpResult::Error(format!("Failed to save file: {e}")))
+                .await;
             cescord_client_core::notify_wakeup_slot(&wakeup);
         }
     });

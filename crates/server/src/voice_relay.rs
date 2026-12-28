@@ -10,10 +10,125 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
+/// Authenticates a C2S UDP datagram, checks per-peer and per-room token buckets, updates
+/// `from_addr`, and re-encodes verified server-bound metadata without holding global `RwLock`s.
+pub fn authenticate_and_prepare_udp_voice(
+    packet: &[u8],
+    from_addr: SocketAddr,
+    sender_peer: &UdpPeerState,
+    room_limiters: &mut HashMap<ChannelId, TokenBucket>,
+) -> Option<(ChannelId, Vec<u8>)> {
+    let sess_id = UdpVoiceSender::peek_session_id(packet)?;
+
+    // Authenticate C2S AEAD BEFORE updating `peer_addr` (defeats reflection & spoofing).
+    let plain = {
+        let mut rx = sender_peer.rx_cipher.lock().ok()?;
+        rx.open_packet(sess_id, packet).ok()?
+    };
+    {
+        let mut lim = sender_peer.limiter.lock().ok()?;
+        if !lim.allow(150.0, 90.0) {
+            return None;
+        }
+    }
+    sender_peer.touch(from_addr);
+
+    let wire = decode_voice_wire(&plain).ok()?;
+    let sender_channel = sender_peer.voice_channel()?;
+
+    let mut e2ee_pkt = match wire {
+        UdpVoiceWire::KeepAlive { .. } => return None,
+        UdpVoiceWire::E2eeFrame(pkt) => pkt,
+    };
+
+    let room_bucket = room_limiters
+        .entry(sender_channel)
+        .or_insert_with(|| TokenBucket::new(1000.0));
+    if !room_bucket.allow(1000.0, 800.0) {
+        return None;
+    }
+
+    // Bind sender/channel metadata strictly to authenticated server session state.
+    e2ee_pkt.sender_id = sender_peer.user_id;
+    e2ee_pkt.channel_id = sender_channel;
+
+    let verified_wire =
+        encode_bounded(&UdpVoiceWire::E2eeFrame(e2ee_pkt), MAX_UDP_PACKET_LEN).ok()?;
+    Some((sender_channel, verified_wire))
+}
+
+/// Encrypts fan-out S2C packets for each resolved room peer outside all global `RwLock`s.
+pub fn seal_udp_fanout_packets(
+    verified_wire: &[u8],
+    targets: &mut Vec<(u64, SocketAddr, Arc<UdpPeerState>)>,
+    outgoing: &mut Vec<(SocketAddr, Vec<u8>)>,
+) {
+    outgoing.clear();
+    for (other_sess, dest, other_peer) in targets.drain(..) {
+        let sealed = other_peer
+            .tx_cipher
+            .lock()
+            .ok()
+            .and_then(|mut tx| tx.seal_packet(other_sess, verified_wire).ok());
+        if let Some(pkt) = sealed {
+            outgoing.push((dest, pkt));
+        }
+    }
+}
+
+/// Pure per-datagram blind relay step called by `fuzz_server_voice_relay` using the exact same
+/// authenticate/prepare and fan-out sealing functions as `run_udp_relay`.
+pub fn relay_udp_datagram_step(
+    packet: &[u8],
+    from_addr: SocketAddr,
+    peers: &HashMap<u64, Arc<UdpPeerState>>,
+    rooms: &HashMap<ChannelId, Vec<u64>>,
+    room_limiters: &mut HashMap<ChannelId, TokenBucket>,
+    targets: &mut Vec<(u64, SocketAddr, Arc<UdpPeerState>)>,
+    outgoing: &mut Vec<(SocketAddr, Vec<u8>)>,
+) {
+    outgoing.clear();
+    let Some(sess_id) = UdpVoiceSender::peek_session_id(packet) else {
+        return;
+    };
+    let Some(sender_peer) = peers.get(&sess_id) else {
+        return;
+    };
+    let Some((sender_channel, verified_wire)) =
+        authenticate_and_prepare_udp_voice(packet, from_addr, sender_peer, room_limiters)
+    else {
+        return;
+    };
+
+    targets.clear();
+    if let Some(member_sessions) = rooms.get(&sender_channel) {
+        for &other_sess in member_sessions {
+            if other_sess == sess_id {
+                continue;
+            }
+            let Some(other_peer) = peers.get(&other_sess) else {
+                continue;
+            };
+            if other_peer
+                .deafened
+                .load(std::sync::atomic::Ordering::Relaxed)
+                || other_peer.voice_channel() != Some(sender_channel)
+            {
+                continue;
+            }
+            let dest = other_peer.peer_addr.read().ok().and_then(|g| *g);
+            if let Some(d) = dest {
+                targets.push((other_sess, d, Arc::clone(other_peer)));
+            }
+        }
+    }
+    seal_udp_fanout_packets(&verified_wire, targets, outgoing);
+}
+
 /// Hardened blind zero-knowledge UDP voice relay:
 /// - Directional C2S/S2C AEAD ciphers prevent reflection and bidirectional nonce collisions.
 /// - Authenticates every UDP packet via C2S transport AEAD before trusting `from_addr`.
-/// - Drops global `udp_peers` lock before running AEAD crypto and wire codecs.
+/// - Drops global `udp_rooms` and `udp_peers` locks before running AEAD crypto and wire codecs.
 /// - Uses non-blocking `try_send_to` so congested peers never stall other rooms.
 pub async fn run_udp_relay(
     socket: Arc<UdpSocket>,
@@ -51,7 +166,6 @@ pub async fn run_udp_relay(
                 let Some(sess_id) = UdpVoiceSender::peek_session_id(packet) else {
                     continue;
                 };
-
                 let sender_peer = {
                     let peers = state.udp_peers.read().await;
                     peers.get(&sess_id).cloned()
@@ -59,52 +173,9 @@ pub async fn run_udp_relay(
                 let Some(sender_peer) = sender_peer else {
                     continue;
                 };
-
-                // Authenticate C2S AEAD BEFORE updating `peer_addr` (defeats reflection & spoofing).
-                let plain = {
-                    let Ok(mut rx) = sender_peer.rx_cipher.lock() else {
-                        continue;
-                    };
-                    let Ok(p) = rx.open_packet(sess_id, packet) else {
-                        continue;
-                    };
-                    p
-                };
-                {
-                    let Ok(mut lim) = sender_peer.limiter.lock() else {
-                        continue;
-                    };
-                    if !lim.allow(150.0, 90.0) {
-                        continue;
-                    }
-                }
-                sender_peer.touch(from_addr);
-
-                let Ok(wire) = decode_voice_wire(&plain) else {
-                    continue;
-                };
-                let Some(sender_channel) = sender_peer.voice_channel() else {
-                    continue;
-                };
-
-                let mut e2ee_pkt = match wire {
-                    UdpVoiceWire::KeepAlive { .. } => continue,
-                    UdpVoiceWire::E2eeFrame(pkt) => pkt,
-                };
-
-                let room_bucket = room_limiters
-                    .entry(sender_channel)
-                    .or_insert_with(|| TokenBucket::new(1000.0));
-                if !room_bucket.allow(1000.0, 800.0) {
-                    continue;
-                }
-
-                // Bind sender/channel metadata strictly to authenticated server session state.
-                e2ee_pkt.sender_id = sender_peer.user_id;
-                e2ee_pkt.channel_id = sender_channel;
-
-                let Ok(verified_wire) =
-                    encode_bounded(&UdpVoiceWire::E2eeFrame(e2ee_pkt), MAX_UDP_PACKET_LEN)
+                // All C2S AEAD decryption and postcard decode/encode run outside global RwLocks.
+                let Some((sender_channel, verified_wire)) =
+                    authenticate_and_prepare_udp_voice(packet, from_addr, &sender_peer, &mut room_limiters)
                 else {
                     continue;
                 };
@@ -121,7 +192,9 @@ pub async fn run_udp_relay(
                             let Some(other_peer) = peers.get(&other_sess) else {
                                 continue;
                             };
-                            if other_peer.deafened.load(std::sync::atomic::Ordering::Relaxed)
+                            if other_peer
+                                .deafened
+                                .load(std::sync::atomic::Ordering::Relaxed)
                                 || other_peer.voice_channel() != Some(sender_channel)
                             {
                                 continue;
@@ -133,18 +206,8 @@ pub async fn run_udp_relay(
                         }
                     }
                 }
-
-                outgoing.clear();
-                for (other_sess, dest, other_peer) in targets.drain(..) {
-                    let sealed = other_peer
-                        .tx_cipher
-                        .lock()
-                        .ok()
-                        .and_then(|mut tx| tx.seal_packet(other_sess, &verified_wire).ok());
-                    if let Some(pkt) = sealed {
-                        outgoing.push((dest, pkt));
-                    }
-                }
+                // Both `udp_rooms` and `udp_peers` are dropped before S2C fan-out encryption.
+                seal_udp_fanout_packets(&verified_wire, &mut targets, &mut outgoing);
 
                 for (dest, pkt) in outgoing.drain(..) {
                     // Drop silently on WouldBlock so a slow/congested peer never blocks other voice rooms.

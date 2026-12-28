@@ -67,7 +67,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
         app1.username_input = "nonexistent_duck".into();
         app1.password_input = "wrong-pw-123".into();
         let bad_req = app1.build_auth_request().unwrap();
-        app1.begin_connect(bad_req, false);
+        app1.begin_connect(bad_req, None);
         assert!(app1.pending_auth.is_some());
         pump_until(&mut app1, |a| {
             matches!(a.session, SessionMode::Disconnected) && a.banner_message.is_some()
@@ -89,7 +89,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
         app1.password_input = "alice-pass-1".into();
         app1.password_confirm_input = "alice-pass-1".into();
         let req1 = app1.build_auth_request().unwrap();
-        app1.begin_connect(req1, false);
+        app1.begin_connect(req1, None);
         pump_until(&mut app1, |a| matches!(a.session, SessionMode::Connected(_))).await;
         assert!(
             app1.pending_auth.is_none(),
@@ -113,7 +113,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
         app2.password_confirm_input = "bob-pass-1".into();
         app2.invite_code_input = invite;
         let req2 = app2.build_auth_request().unwrap();
-        app2.begin_connect(req2, false);
+        app2.begin_connect(req2, None);
         pump_until(&mut app2, |a| matches!(a.session, SessionMode::Connected(_))).await;
         assert!(app2.pending_auth.is_none());
 
@@ -196,12 +196,18 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
         }
         let voice_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut heard_directly = false;
+        let mut woke_ui = false;
         while tokio::time::Instant::now() < voice_deadline {
             // Deliberately DO NOT call `app2.process_events()` here!
             if let SessionMode::Connected(ref s2) = app2.session
                 && s2.voice.as_ref().is_some_and(|v| v.is_user_speaking(1))
             {
                 heard_directly = true;
+            }
+            if wake2.load(Ordering::Relaxed) > before_udp_wake {
+                woke_ui = true;
+            }
+            if heard_directly && woke_ui {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -211,7 +217,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             "UDP voice must bypass egui process_events() and reach VoiceEngine mixer directly"
         );
         assert!(
-            wake2.load(Ordering::Relaxed) > before_udp_wake,
+            woke_ui,
             "UDP audio arrival must wake UI speaking indicator cleanly"
         );
 
@@ -306,7 +312,7 @@ fn wakeup_voice_sink_bypass_auth_zeroize_save_queue_and_monotonic_edits() {
             );
             s2.ensure_inline_image_ready(bad_hash);
             assert!(
-                !s2.transfers.decoding_images.contains(&bad_hash),
+                !s2.transfers.decoding_images.contains_key(&bad_hash),
                 "Repeated ensure_inline_image_ready must NOT re-decode corrupt PNG every frame"
             );
 
@@ -403,7 +409,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         owner.password_input = "pw-owner-1".into();
         owner.password_confirm_input = "pw-owner-1".into();
         let r_o = owner.build_auth_request().unwrap();
-        owner.begin_connect(r_o, false);
+        owner.begin_connect(r_o, None);
         pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         let mut peer = AppController::new(Arc::clone(&rt_owned), root.join("peer"));
@@ -414,7 +420,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         peer.password_confirm_input = "pw-peer-1".into();
         peer.invite_code_input = invite.clone();
         let r_p = peer.build_auth_request().unwrap();
-        peer.begin_connect(r_p, false);
+        peer.begin_connect(r_p, None);
         pump_until(&mut peer, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         pump_until(&mut owner, |a| {
@@ -457,7 +463,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         newcomer.password_confirm_input = "pw-newc-1".into();
         newcomer.invite_code_input = invite;
         let r_n = newcomer.build_auth_request().unwrap();
-        newcomer.begin_connect(r_n, false);
+        newcomer.begin_connect(r_n, None);
         pump_until(&mut newcomer, |a| {
             matches!(a.session, SessionMode::Connected(_))
         })
@@ -582,7 +588,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
         owner_re.username_input = "owner_g".into();
         owner_re.password_input = "pw-owner-1".into();
         let req_re = owner_re.build_auth_request().unwrap();
-        owner_re.begin_connect(req_re, false);
+        owner_re.begin_connect(req_re, None);
 
         // Wait only until AuthOk arrives (ch3 is queued, NOT synced yet!).
         pump_until(&mut owner_re, |a| {
@@ -664,7 +670,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
             };
             so.e2ee.pending_epochs.insert((synthetic_ch, 5), ep_item);
             let h_dec = [0xABu8; 32];
-            so.transfers.decrypting_attachments.insert(h_dec);
+            so.transfers.decrypting_attachments.insert(h_dec, std::time::Instant::now());
             so.transfers.download_queue.clear();
             so.request_attachment_download(h_dec, true);
             assert!(
@@ -679,7 +685,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                 cescord_client_core::core::state::BgOpResult::AttachmentDecrypted {
                     hash: h_dec,
                     filename: "dok.bin".into(),
-                    plain_bytes: vec![1, 2, 3, 4],
+                    plain_bytes: cescord_client_core::Zeroizing::new(vec![1, 2, 3, 4]),
                     decoded_image: None,
                     open_save_dialog: false,
                 },
@@ -688,7 +694,7 @@ fn post_kick_send_gate_unhydrated_restart_kick_bridge_and_decrypt_save() {
                 &mut errs,
             );
             assert_eq!(saves.len(), 1);
-            assert!(!so.transfers.decrypting_attachments.contains(&h_dec));
+            assert!(!so.transfers.decrypting_attachments.contains_key(&h_dec));
         }
 
         handle_server_frame(

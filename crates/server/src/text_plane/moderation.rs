@@ -22,7 +22,7 @@ pub async fn handle_moderation_frame(
             let st = Arc::clone(state);
             let res = tokio::task::spawn_blocking(move || st.storage.users().get_invite_code())
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|_| "Internal server worker error.".to_string());
             match res {
                 Ok(Ok(code)) => {
                     let _ = out_tx
@@ -33,7 +33,9 @@ pub async fn handle_moderation_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -54,7 +56,7 @@ pub async fn handle_moderation_frame(
             let st = Arc::clone(state);
             let res = tokio::task::spawn_blocking(move || st.storage.users().rotate_invite_code())
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|_| "Internal server worker error.".to_string());
             match res {
                 Ok(Ok(code)) => {
                     let _ = out_tx
@@ -65,7 +67,9 @@ pub async fn handle_moderation_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -89,7 +93,7 @@ pub async fn handle_moderation_frame(
                 st.storage.topology().create_guild(&name, &motto)
             })
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok(g)) => state.broadcast(ControlServerFrame::GuildCreated(g)).await,
@@ -97,7 +101,7 @@ pub async fn handle_moderation_frame(
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::CreateGuild,
-                            message: err.to_string(),
+                            message: err.user_message().to_string(),
                         })
                         .await;
                 }
@@ -135,7 +139,7 @@ pub async fn handle_moderation_frame(
                     .create_channel(guild_id, &category, &name, kind, &topic)
             })
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok(ch)) => {
@@ -150,7 +154,7 @@ pub async fn handle_moderation_frame(
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::CreateChannel,
-                            message: err.to_string(),
+                            message: err.user_message().to_string(),
                         })
                         .await;
                 }
@@ -181,7 +185,7 @@ pub async fn handle_moderation_frame(
                 Ok::<_, crate::storage::StorageError>(())
             })
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok(())) => {
@@ -197,7 +201,9 @@ pub async fn handle_moderation_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -225,7 +231,9 @@ pub async fn handle_moderation_frame(
                 .await
             {
                 let _ = out_tx
-                    .send(ControlServerFrame::ActionError(err.to_string()))
+                    .send(ControlServerFrame::ActionError(
+                        err.user_message().to_string(),
+                    ))
                     .await;
                 return Ok(());
             }
@@ -251,7 +259,7 @@ pub async fn handle_moderation_frame(
             let st = Arc::clone(state);
             let res = tokio::task::spawn_blocking(move || st.storage.users().unban_user(user_id))
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|_| "Internal server worker error.".to_string());
             match res {
                 Ok(Ok(())) => {
                     state.audit.record(
@@ -272,7 +280,9 @@ pub async fn handle_moderation_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -296,7 +306,7 @@ pub async fn handle_moderation_frame(
                 st.storage.users().set_user_role(user_id, role)
             })
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok(updated)) => {
@@ -319,7 +329,9 @@ pub async fn handle_moderation_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {

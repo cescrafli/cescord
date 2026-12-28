@@ -612,3 +612,219 @@ fn orphan_blob_gc_quotas_cascade_channel_delete_and_audit_rotation() {
 
     let _check_types: Option<(EncryptedChatMessage, SignedGroupEpoch)> = None;
 }
+
+#[test]
+fn v9_1_3_snapshot_prioritization_reaction_cap_and_error_sanitization() {
+    use cescord_proto::{ReactionKind, UserPublicBundle};
+    use cescord_server::storage::StorageError;
+    use cescord_server::storage::schema::{
+        BANNED_USERS_TABLE, StoredBanRecord, StoredUser, USER_BUNDLES_TABLE, USERS_TABLE,
+        encode_row,
+    };
+
+    let dir = TempDir::new("v9_1_3_bounds");
+    let (storage, _) = ServerStorage::open(&dir.0, "BoundsHQ".into(), 300_000).unwrap();
+    let owner_id = HybridUserIdentity::generate().unwrap();
+    let (_, owner_spk) = generate_signed_prekey(&owner_id, 1, 1_700_000_000_000).unwrap();
+    let t_hash = [7u8; 32];
+    let proof = sign_auth_proof(&owner_id, &t_hash, "register:owner_b");
+    let (owner, _, _) = storage
+        .users()
+        .register_user(
+            "owner_b",
+            "Owner B",
+            "StrongPass!9",
+            "",
+            false,
+            [245, 195, 65],
+            &owner_id.public_keys(),
+            &owner_spk,
+            &t_hash,
+            &proof,
+        )
+        .unwrap();
+    let mut dummy_users = Vec::new();
+    let dummy_id = HybridUserIdentity::generate().unwrap();
+    let (_, dummy_spk) = generate_signed_prekey(&dummy_id, 1, 1_700_000_000_000).unwrap();
+    let dummy_keys = dummy_id.public_keys();
+    drop(storage);
+
+    // Fast-seed 9 more active members (total 10 active) + 290 banned users (total 300 users).
+    {
+        let db = Database::open(dir.0.join("cescord_server_v9.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut u_tbl = txn.open_table(USERS_TABLE).unwrap();
+            let mut b_tbl = txn.open_table(USER_BUNDLES_TABLE).unwrap();
+            let mut ban_tbl = txn.open_table(BANNED_USERS_TABLE).unwrap();
+            for uid in 2u64..=300 {
+                let su = StoredUser {
+                    id: uid,
+                    username: format!("u{uid}"),
+                    display_name: format!("User {uid}"),
+                    password_phc: String::new(),
+                    role: cescord_proto::Role::Member,
+                    duck_color: [100, 150, 200],
+                    status_line: String::new(),
+                    presence: cescord_proto::PresenceStatus::Online,
+                };
+                u_tbl
+                    .insert(uid, encode_row(&su).unwrap().as_slice())
+                    .unwrap();
+                let bundle = UserPublicBundle {
+                    user_id: uid,
+                    key_version: 1,
+                    keys: dummy_keys.clone(),
+                    signed_prekey: Some(dummy_spk.clone()),
+                };
+                b_tbl
+                    .insert(uid, encode_row(&bundle).unwrap().as_slice())
+                    .unwrap();
+                if uid > 10 {
+                    let ban = StoredBanRecord {
+                        user_id: uid,
+                        banned_by: "owner_b".into(),
+                        reason: "bulk test ban".into(),
+                        banned_at_ms: 1_700_000_000_000 + uid,
+                    };
+                    ban_tbl
+                        .insert(uid, encode_row(&ban).unwrap().as_slice())
+                        .unwrap();
+                }
+                if uid <= 130 {
+                    dummy_users.push(uid);
+                }
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    let (storage, _) = ServerStorage::open(&dir.0, "BoundsHQ".into(), 300_000).unwrap();
+    let snap = storage
+        .build_snapshot_for_user(owner.id, vec![owner.clone()])
+        .unwrap();
+    assert_eq!(snap.banned_users.len(), 256);
+    assert_eq!(snap.banned_users[0].user_id, 300);
+    assert_eq!(snap.peer_bundles.len(), 256);
+    for active_uid in 1u64..=10 {
+        let entry = snap
+            .peer_bundles
+            .iter()
+            .find(|b| b.user_id == active_uid)
+            .expect("active user must stay in snapshot");
+        assert!(
+            entry.signed_prekey.is_some(),
+            "active user {active_uid} must retain signed_prekey"
+        );
+    }
+    for banned_entry in snap.peer_bundles.iter().filter(|b| b.user_id > 10) {
+        assert!(
+            banned_entry.signed_prekey.is_none(),
+            "banned user {} must strip signed_prekey in snapshots",
+            banned_entry.user_id
+        );
+    }
+
+    // Reaction cap: seed 127 active reactors + 1 banned reactor (#300) on a message in channel #2.
+    let (ep_key, prop) = create_epoch_proposal(
+        &owner_id,
+        owner.id,
+        2,
+        0,
+        [0u8; 32],
+        1,
+        &[(owner.id, owner_id.public_keys(), owner_spk)],
+    )
+    .unwrap();
+    assert!(matches!(
+        storage.epochs().propose_epoch_cas(prop),
+        Ok(EpochCasOutcome::Confirmed(_))
+    ));
+    let plain = PlainChatContent {
+        body: "reaction cap test".into(),
+        reply_to: None,
+        reply_preview: None,
+        attachment: None,
+    };
+    let env = seal_chat_payload(
+        &ep_key,
+        &owner_id,
+        owner.id,
+        0,
+        1_700_000_000_001,
+        ChatOpContext::New,
+        &plain,
+    )
+    .unwrap();
+    let (_, msg) = storage
+        .messages()
+        .add_encrypted_message(2, &owner, env, Vec::new())
+        .unwrap();
+    drop(storage);
+
+    {
+        let db = Database::open(dir.0.join("cescord_server_v9.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut ban_tbl = txn.open_table(BANNED_USERS_TABLE).unwrap();
+            // Temporarily unban 127 users (11..=137) so we have 137 active + banned #300.
+            for uid in 11u64..=137 {
+                ban_tbl.remove(uid).unwrap();
+            }
+            let mut m_tbl = txn.open_table(MESSAGES_TABLE).unwrap();
+            let mut row: EncryptedChatMessage =
+                postcard::from_bytes(m_tbl.get((2, msg.id)).unwrap().unwrap().value()).unwrap();
+            let mut reactors: Vec<u64> = (1u64..=127).collect();
+            reactors.push(300); // banned user #300 occupies slot 128
+            row.reactions = vec![ReactionCount {
+                kind: ReactionKind::Quack,
+                users: reactors,
+            }];
+            m_tbl
+                .insert((2, msg.id), encode_row(&row).unwrap().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let (storage, _) = ServerStorage::open(&dir.0, "BoundsHQ".into(), 300_000).unwrap();
+    // Active user #128 prunes banned #300 and succeeds.
+    let (_, after_prune) = storage
+        .messages()
+        .toggle_reaction(2, msg.id, 128, ReactionKind::Quack)
+        .unwrap();
+    assert_eq!(after_prune[0].users.len(), 128);
+    assert!(!after_prune[0].users.contains(&300));
+    assert!(after_prune[0].users.contains(&128));
+    // Active user #129 hits strict 128 cap.
+    assert!(matches!(
+        storage
+            .messages()
+            .toggle_reaction(2, msg.id, 129, ReactionKind::Quack),
+        Err(StorageError::QuotaExceeded(_))
+    ));
+    // Existing reactor #128 can still toggle off at 128.
+    let (_, after_off) = storage
+        .messages()
+        .toggle_reaction(2, msg.id, 128, ReactionKind::Quack)
+        .unwrap();
+    assert_eq!(after_off[0].users.len(), 127);
+
+    // Internal error messages must never leak redb/postcard/filesystem details to clients.
+    assert_eq!(
+        StorageError::Redb("corrupt btree page 99".into()).user_message(),
+        "Internal server database error."
+    );
+    assert_eq!(
+        StorageError::Postcard("unexpected EOF at 0x10".into()).user_message(),
+        "Internal server data format error."
+    );
+    assert_eq!(
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "C:\\secret\\path"
+        ))
+        .user_message(),
+        "Internal storage I/O error."
+    );
+}

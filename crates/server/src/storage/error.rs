@@ -36,7 +36,8 @@ impl StorageError {
             | Self::RateLimited(m)
             | Self::Validation(m)
             | Self::Crypto(m) => m.as_str(),
-            Self::Redb(m) | Self::Postcard(m) => m.as_str(),
+            Self::Redb(_) => "Internal server database error.",
+            Self::Postcard(_) => "Internal server data format error.",
             Self::Io(_) => "Internal storage I/O error.",
         }
     }

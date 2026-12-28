@@ -1,19 +1,23 @@
 pub mod audio;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod core;
+#[cfg(feature = "image-decode")]
+pub mod image_guard;
 pub mod markdown_parser;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod net;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub mod store;
 
-#[cfg(windows)]
+pub use zeroize::Zeroizing;
+
+#[cfg(all(windows, feature = "desktop-runtime"))]
 use std::sync::{Arc, RwLock};
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub type WakeupSlot = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop-runtime"))]
 pub fn notify_wakeup_slot(slot: &WakeupSlot) {
     if let Ok(guard) = slot.read()
         && let Some(cb) = guard.as_ref()

@@ -64,7 +64,7 @@ fn send_kick_rotation_proposal(
     let recipients = match authorized_verified_recipients(sess, ch, Some(kicked_uid)) {
         Ok(r) => r,
         Err(reason) => {
-            let _ = sess.bg_tx.send(BgOpResult::EpochProposalFailed {
+            sess.bg_tx.send_ui(BgOpResult::EpochProposalFailed {
                 channel_id: ch.id,
                 reason,
             });

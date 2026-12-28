@@ -427,7 +427,7 @@ where
         i += 1;
     }
 
-    let mut corpus = default_seeds();
+    let mut corpus = seeds_for_target(target_name);
     let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("corpus")
         .join(target_name);
@@ -483,16 +483,224 @@ where
     println!("[fuzz/{target_name}] OK: {runs} runs passed without panic (seed={seed})");
 }
 
+pub fn seeds_for_target(target_name: &str) -> Vec<Vec<u8>> {
+    use cescord_crypto::e2ee_voice::{UDP_DIR_C2S, UdpVoiceSender, seal_voice_e2ee};
+    use cescord_crypto::group_keys::create_epoch_proposal;
+    use cescord_crypto::transport::{DirectionalStreamState, client_begin_handshake};
+    use cescord_proto::{
+        ControlClientFrame, MAX_UDP_PACKET_LEN, SoundEffect, UdpVoiceWire, VoicePayloadKind,
+        codec::encode_bounded,
+    };
+
+    match target_name {
+        "fuzz_server_framing" => {
+            let mut out = Vec::new();
+            let (_, hello) = client_begin_handshake().expect("fuzz client hello");
+            if let Ok(bytes) = postcard::to_allocvec(&hello) {
+                let mut f = vec![0u8];
+                f.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                f.extend_from_slice(&bytes);
+                out.push(f);
+            }
+            let keys = fuzz_transport_keys();
+            let mut tx =
+                DirectionalStreamState::new(keys.c2s_tcp_cipher, keys.rekey_chain_key, "c2s");
+            let mut stream = vec![1u8];
+            for msg in [
+                ControlClientFrame::RekeyNotice,
+                ControlClientFrame::Ping(42),
+            ] {
+                if let Ok(plain) = postcard::to_allocvec(&msg)
+                    && let Ok(ct) = tx.seal_bytes(&plain)
+                {
+                    stream.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+                    stream.extend_from_slice(&ct);
+                    if matches!(msg, ControlClientFrame::RekeyNotice) {
+                        let _ = tx.ratchet();
+                    }
+                }
+            }
+            out.push(stream);
+            out.push(vec![
+                2u8, 0, 1, 8, 0, 0, 0, 1, 1, 4, b'a', b'b', b'c', b'd', 1, 1, 4, b'e', b'f', b'g',
+                b'h',
+            ]);
+            out
+        }
+        "fuzz_server_voice_relay" => {
+            let mut out = Vec::new();
+            let (_, _, _, ep_key, _) = fuzz_epoch_fixture();
+            let (id, _, _, _, _) = fuzz_epoch_fixture();
+            let keys = fuzz_transport_keys();
+            let mut c2s = UdpVoiceSender::new(keys.c2s_udp_voice_cipher, UDP_DIR_C2S);
+            let vkey = ep_key.derive_voice_epoch_key();
+            if let Ok(e2ee) = seal_voice_e2ee(
+                &vkey,
+                id,
+                1,
+                1,
+                1,
+                &VoicePayloadKind::Soundboard(SoundEffect::Quack),
+            ) && let Ok(plain) =
+                encode_bounded(&UdpVoiceWire::E2eeFrame(e2ee), MAX_UDP_PACKET_LEN)
+                && let Ok(pkt) = c2s.seal_packet(101, &plain)
+            {
+                let mut s = vec![0u8];
+                s.extend_from_slice(&pkt);
+                out.push(s);
+            }
+            if let Ok(ka_plain) = encode_bounded(
+                &UdpVoiceWire::KeepAlive { channel_id: 5 },
+                MAX_UDP_PACKET_LEN,
+            ) && let Ok(pkt) = c2s.seal_packet(101, &ka_plain)
+            {
+                let mut s = vec![1u8];
+                s.extend_from_slice(&pkt);
+                out.push(s);
+            }
+            out
+        }
+        "fuzz_server_storage" => {
+            use cescord_crypto::e2ee_text::{ChatOpContext, seal_chat_payload};
+            use cescord_crypto::group_keys::group_proposal_hash;
+            use cescord_proto::PlainChatContent;
+
+            let mut out = Vec::new();
+            let users = cescord_server::storage::fuzz_mem::fuzz_users_fixture();
+            let owner = &users[0];
+            let member = &users[1];
+            let recipients = [
+                (owner.id, owner.identity.public_keys(), owner.prekey.clone()),
+                (
+                    member.id,
+                    member.identity.public_keys(),
+                    member.prekey.clone(),
+                ),
+            ];
+            // Seed 0: Genesis Epoch 1 on Channel #3.
+            if let Ok((_, prop)) =
+                create_epoch_proposal(&owner.identity, owner.id, 3, 0, [0u8; 32], 1, &recipients)
+                && let Ok(bytes) = postcard::to_allocvec(&prop)
+            {
+                let mut s = vec![0u8];
+                s.extend_from_slice(&bytes);
+                out.push(s);
+            }
+            // Seed 1: Epoch 1 -> 2 CAS rotation on Channel #2 (matching seeded Genesis Epoch 1).
+            let (ep1_key, prop1) =
+                cescord_server::storage::fuzz_mem::fuzz_channel2_genesis_epoch1();
+            let ep1_hash = group_proposal_hash(prop1);
+            if let Ok((_, prop2)) =
+                create_epoch_proposal(&owner.identity, owner.id, 2, 1, ep1_hash, 2, &recipients)
+                && let Ok(bytes) = postcard::to_allocvec(&prop2)
+            {
+                let mut s = vec![0u8];
+                s.extend_from_slice(&bytes);
+                out.push(s);
+            }
+            let plain = PlainChatContent {
+                body: "fuzz storage msg".into(),
+                reply_to: None,
+                reply_preview: None,
+                attachment: None,
+            };
+            if let Ok(env_new) = seal_chat_payload(
+                ep1_key,
+                &owner.identity,
+                owner.id,
+                1,
+                1_700_000_000_000,
+                ChatOpContext::New,
+                &plain,
+            ) && let Ok(bytes) = postcard::to_allocvec(&env_new)
+            {
+                let mut s = vec![1u8, 0, 2, 1];
+                s.extend_from_slice(&bytes);
+                out.push(s);
+            }
+            if let Ok(env_edit) = seal_chat_payload(
+                ep1_key,
+                &owner.identity,
+                owner.id,
+                2,
+                1_700_000_001_000,
+                ChatOpContext::Edit {
+                    message_id: 1,
+                    edit_revision: 1,
+                },
+                &plain,
+            ) && let Ok(bytes) = postcard::to_allocvec(&env_edit)
+            {
+                let mut s = vec![1u8, 0, 2, 1];
+                s.extend_from_slice(&bytes);
+                out.push(s);
+            }
+            out.push(vec![1u8, 2, 2, 1, 0x01, 0x02]);
+            out.push(vec![2u8, 0, 0xFF, 0xFF]);
+            out.push(vec![2u8, 4, 6, 0xDE, 0xAD]);
+            out
+        }
+        "fuzz_image_decode" => {
+            let mut out = Vec::new();
+            let mut png_small = Vec::new();
+            if image::DynamicImage::new_rgba8(2, 2)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_small),
+                    image::ImageFormat::Png,
+                )
+                .is_ok()
+            {
+                out.push(png_small);
+            }
+            let mut png_big = Vec::new();
+            if image::DynamicImage::new_rgb8(1200, 900)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_big),
+                    image::ImageFormat::Png,
+                )
+                .is_ok()
+            {
+                out.push(png_big);
+            }
+            let mut jpeg_small = Vec::new();
+            if image::DynamicImage::new_rgb8(4, 4)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut jpeg_small),
+                    image::ImageFormat::Jpeg,
+                )
+                .is_ok()
+            {
+                out.push(jpeg_small);
+            }
+            out.push(b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00".to_vec());
+            out.push(b"MM\x00\x2a\x00\x00\x00\x08\x00\x00\x00\x00".to_vec());
+            out.push(b"RIFF\x24\x00\x00\x00WEBP".to_vec());
+            out.push(b"\x89PNG\r\n\x1a\n".to_vec());
+            out.push(b"\xFF\xD8\xFF\xE0".to_vec());
+            out
+        }
+        _ => default_seeds(),
+    }
+}
+
 pub fn write_seed_corpus(base_dir: &std::path::Path) -> std::io::Result<usize> {
-    let seeds = default_seeds();
     let targets = [
         "fuzz_protocol",
         "fuzz_markdown",
         "fuzz_crypto_transport",
         "fuzz_crypto_e2ee",
         "fuzz_audio_codec",
+        "fuzz_image_decode",
+        "fuzz_server_framing",
+        "fuzz_server_voice_relay",
+        "fuzz_server_storage",
     ];
+    let mut base_count = 0usize;
     for target in targets {
+        let seeds = seeds_for_target(target);
+        if target == "fuzz_protocol" {
+            base_count = seeds.len();
+        }
         let dir = base_dir.join(target);
         std::fs::create_dir_all(&dir)?;
         for s in &seeds {
@@ -500,7 +708,7 @@ pub fn write_seed_corpus(base_dir: &std::path::Path) -> std::io::Result<usize> {
             std::fs::write(path, s)?;
         }
     }
-    Ok(seeds.len())
+    Ok(base_count)
 }
 
 #[cfg(test)]
@@ -609,6 +817,151 @@ mod tests {
     }
 
     #[test]
+    fn server_fuzz_seeds_pierce_handshake_relay_and_cas_layers() {
+        // 1. Pre-auth ClientHello + ratcheted RekeyNotice/Ping framing seeds.
+        let framing_seeds = seeds_for_target("fuzz_server_framing");
+        assert!(framing_seeds.iter().any(|s| {
+            s.first() == Some(&0)
+                && cescord_server::connection::decode_preauth_client_hello_step(
+                    &s[1..],
+                    fuzz_server_identity(),
+                )
+                .is_ok()
+        }));
+        let keys = fuzz_transport_keys();
+        let mut rx = DirectionalStreamState::new(
+            keys.c2s_tcp_cipher.clone(),
+            keys.rekey_chain_key.clone(),
+            "c2s",
+        );
+        let mut bucket = cescord_server::rate_limit::TokenBucket::new(40.0);
+        let mut rekey_bucket = cescord_server::rate_limit::TokenBucket::new(8.0);
+        let s1 = &framing_seeds[1][1..];
+        let l1 = u32::from_le_bytes([s1[0], s1[1], s1[2], s1[3]]) as usize;
+        assert!(matches!(
+            cescord_server::connection::process_postauth_frame_step(
+                &s1[4..4 + l1],
+                &mut rx,
+                &mut bucket,
+                &mut rekey_bucket
+            ),
+            Ok(cescord_server::connection::PostAuthStepOutcome::RekeyAck)
+        ));
+        let s2 = &s1[4 + l1..];
+        let l2 = u32::from_le_bytes([s2[0], s2[1], s2[2], s2[3]]) as usize;
+        assert!(matches!(
+            cescord_server::connection::process_postauth_frame_step(
+                &s2[4..4 + l2],
+                &mut rx,
+                &mut bucket,
+                &mut rekey_bucket
+            ),
+            Ok(cescord_server::connection::PostAuthStepOutcome::Frame(_))
+        ));
+
+        // 2. Voice relay seed pierces C2S AEAD and fans out to peer #2 only.
+        let relay_seeds = seeds_for_target("fuzz_server_voice_relay");
+        let addr1: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let addr2: std::net::SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let make_peer = |uid: u64, addr: std::net::SocketAddr| {
+            let p = cescord_server::rooms::UdpPeerState::new(
+                uid,
+                UdpVoiceReceiver::new(keys.c2s_udp_voice_cipher.clone(), UDP_DIR_C2S),
+                cescord_crypto::e2ee_voice::UdpVoiceSender::new(
+                    keys.s2c_udp_voice_cipher.clone(),
+                    cescord_crypto::e2ee_voice::UDP_DIR_S2C,
+                ),
+            );
+            p.set_voice_channel(Some(5));
+            p.touch(addr);
+            p
+        };
+        let mut peers = std::collections::HashMap::new();
+        peers.insert(101, make_peer(1, addr1));
+        peers.insert(102, make_peer(2, addr2));
+        let mut rooms = std::collections::HashMap::new();
+        rooms.insert(5, vec![101, 102]);
+        let mut rlim = std::collections::HashMap::new();
+        let mut targets = Vec::new();
+        let mut outgoing = Vec::new();
+        cescord_server::voice_relay::relay_udp_datagram_step(
+            &relay_seeds[0][1..],
+            addr1,
+            &peers,
+            &rooms,
+            &mut rlim,
+            &mut targets,
+            &mut outgoing,
+        );
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].0, addr2);
+
+        // 3. Storage seeds pierce Channel #3 Genesis, Channel #2 Epoch 1->2 CAS rotation, and Mode 1 message write.
+        let storage_seeds = seeds_for_target("fuzz_server_storage");
+        let prop_ch3 = decode_bounded::<cescord_proto::GroupEpochProposal>(
+            &storage_seeds[0][1..],
+            cescord_proto::MAX_AUTH_FRAME_LEN,
+        )
+        .expect("decode ch3 epoch seed");
+        let prop_ch2_ep2 = decode_bounded::<cescord_proto::GroupEpochProposal>(
+            &storage_seeds[1][1..],
+            cescord_proto::MAX_AUTH_FRAME_LEN,
+        )
+        .expect("decode ch2 ep2 epoch seed");
+        let st = cescord_server::storage::fuzz_mem::open_fuzz_snapshot_clone();
+        assert!(matches!(
+            st.epochs().propose_epoch_cas(prop_ch3),
+            Ok(cescord_server::storage::repo::epochs::EpochCasOutcome::Confirmed(_))
+        ));
+        assert!(matches!(
+            st.epochs().propose_epoch_cas(prop_ch2_ep2),
+            Ok(cescord_server::storage::repo::epochs::EpochCasOutcome::Confirmed(_))
+        ));
+        let msg_seed = &storage_seeds[2];
+        assert_eq!(msg_seed[0], 1);
+        let env = decode_bounded::<EncryptedChatPayload>(&msg_seed[4..], MAX_SERVER_FRAME_LEN)
+            .expect("decode mode 1 chat payload");
+        let owner_profile = cescord_proto::UserProfile {
+            id: 1,
+            username: "owner".into(),
+            display_name: "owner".into(),
+            role: cescord_proto::Role::Owner,
+            duck_color: [245, 195, 65],
+            status_line: String::new(),
+            presence: cescord_proto::PresenceStatus::Online,
+            online: true,
+            voice_channel: None,
+            muted: false,
+            deafened: false,
+        };
+        assert!(
+            st.messages()
+                .add_encrypted_message(2, &owner_profile, env, Vec::new())
+                .is_ok(),
+            "Mode 1 fuzz seed must commit an encrypted message into MESSAGES_TABLE"
+        );
+        assert!(
+            !st.messages()
+                .load_messages(2, None, 10)
+                .expect("list messages")
+                .is_empty()
+        );
+
+        // 4. Image decode seeds pierce PNG/JPEG while rejecting TIFF/WEBP.
+        let img_seeds = seeds_for_target("fuzz_image_decode");
+        assert!(img_seeds.iter().any(|s| {
+            cescord_client_core::image_guard::decode_guarded_image([0u8; 32], s).is_some()
+        }));
+        assert!(
+            cescord_client_core::image_guard::decode_guarded_image(
+                [0u8; 32],
+                b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn export_seed_corpus_writes_valid_files_when_requested() {
         let target_dir = match std::env::var_os("CESCORD_EXPORT_CORPUS_DIR") {
             Some(p) => std::path::PathBuf::from(p),
@@ -624,11 +977,15 @@ mod tests {
             "fuzz_crypto_transport",
             "fuzz_crypto_e2ee",
             "fuzz_audio_codec",
+            "fuzz_image_decode",
+            "fuzz_server_framing",
+            "fuzz_server_voice_relay",
+            "fuzz_server_storage",
         ] {
             let count = std::fs::read_dir(target_dir.join(target))
                 .expect("read target corpus dir")
                 .count();
-            assert_eq!(count, written);
+            assert!(count >= 2, "target {target} must have >= 2 corpus seeds");
         }
         if std::env::var_os("CESCORD_EXPORT_CORPUS_DIR").is_none() {
             let _ = std::fs::remove_dir_all(&target_dir);

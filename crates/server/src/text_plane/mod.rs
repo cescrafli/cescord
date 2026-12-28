@@ -4,7 +4,9 @@ mod moderation;
 mod transfers;
 
 pub use moderation::handle_moderation_frame;
-pub use transfers::{PendingUpload, UploadMemoryLease};
+pub use transfers::{
+    PendingUpload, UploadMemoryLease, append_upload_chunk_step, start_upload_reassembly_step,
+};
 
 use crate::audit::SecurityEventKind;
 use crate::rate_limit::TokenBucket;
@@ -63,6 +65,26 @@ pub(super) async fn check_cost(
         ControlServerFrame::ActionError,
     )
     .await
+}
+
+/// Shared classifier keeping `session_loop` and `fuzz_server_framing` aligned on text-plane routing.
+pub fn is_text_plane_client_frame(frame: &ControlClientFrame) -> bool {
+    matches!(
+        frame,
+        ControlClientFrame::SendMessage { .. }
+            | ControlClientFrame::EditMessage { .. }
+            | ControlClientFrame::TogglePinMessage { .. }
+            | ControlClientFrame::DeleteMessage { .. }
+            | ControlClientFrame::ToggleReaction { .. }
+            | ControlClientFrame::TypingStart { .. }
+            | ControlClientFrame::OpenDm { .. }
+            | ControlClientFrame::LoadOlderMessages { .. }
+            | ControlClientFrame::ProposeGroupEpoch(_)
+            | ControlClientFrame::RequestChannelEpochs { .. }
+            | ControlClientFrame::UploadAttachmentStart { .. }
+            | ControlClientFrame::UploadAttachmentChunk { .. }
+            | ControlClientFrame::DownloadAttachment { .. }
+    )
 }
 
 /// Handles Text Plane, Hash-Chained Group Epochs, & Channel-Scoped Encrypted Attachment Blobs.

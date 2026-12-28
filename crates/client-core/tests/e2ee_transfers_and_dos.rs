@@ -66,7 +66,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         owner.password_input = "pw-scale-1".into();
         owner.password_confirm_input = "pw-scale-1".into();
         let auth_o = owner.build_auth_request().unwrap();
-        owner.begin_connect(auth_o, false);
+        owner.begin_connect(auth_o, None);
         pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         let mut member = AppController::new(Arc::clone(&rt_owned), root.join("member"));
@@ -78,7 +78,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         member.password_confirm_input = "pw-scale-1".into();
         member.invite_code_input = invite.clone();
         let auth_m = member.build_auth_request().unwrap();
-        member.begin_connect(auth_m, false);
+        member.begin_connect(auth_m, None);
         pump_until(&mut member, |a| matches!(a.session, SessionMode::Connected(_))).await;
         pump_until(&mut owner, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(2).is_ok())
@@ -94,7 +94,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         troll.password_confirm_input = "pw-scale-1".into();
         troll.invite_code_input = invite;
         let auth_t = troll.build_auth_request().unwrap();
-        troll.begin_connect(auth_t, false);
+        troll.begin_connect(auth_t, None);
         pump_until(&mut troll, |a| matches!(a.session, SessionMode::Connected(ref s) if s.me.id == 3)).await;
         pump_until(&mut owner, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.e2ee.peer_trust.get_verified_keys(3).is_ok())
@@ -149,7 +149,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         member_re.username_input = "member_s".into();
         member_re.password_input = "pw-scale-1".into();
         let auth_mr = member_re.build_auth_request().unwrap();
-        member_re.begin_connect(auth_mr, false);
+        member_re.begin_connect(auth_mr, None);
         let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < sync_deadline {
             let _ = member_re.process_events();
@@ -326,7 +326,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         alice_b.password_input = "pw-br-123".into();
         alice_b.password_confirm_input = "pw-br-123".into();
         let ab_req = alice_b.build_auth_request().unwrap();
-        alice_b.begin_connect(ab_req, false);
+        alice_b.begin_connect(ab_req, None);
         pump_until(&mut alice_b, |a| matches!(a.session, SessionMode::Connected(_))).await;
         if let SessionMode::Connected(ref mut s) = alice_b.session {
             ensure_channel_epoch(s, old_ch, false);
@@ -412,7 +412,7 @@ fn many_channels_paced_login_kick_and_300_epoch_bridge_with_queued_inline_images
         alice_re.username_input = "alice_br".into();
         alice_re.password_input = "pw-br-123".into();
         let req_re = alice_re.build_auth_request().unwrap();
-        alice_re.begin_connect(req_re, false);
+        alice_re.begin_connect(req_re, None);
 
         let br_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         while tokio::time::Instant::now() < br_deadline {
@@ -475,7 +475,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         owner.password_input = "pw-owner-1".into();
         owner.password_confirm_input = "pw-owner-1".into();
         let r_o = owner.build_auth_request().unwrap();
-        owner.begin_connect(r_o, false);
+        owner.begin_connect(r_o, None);
         pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         let mut peer = AppController::new(Arc::clone(&rt_owned), root.join("peer"));
@@ -486,7 +486,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         peer.password_confirm_input = "pw-peer-1".into();
         peer.invite_code_input = invite.clone();
         let r_p = peer.build_auth_request().unwrap();
-        peer.begin_connect(r_p, false);
+        peer.begin_connect(r_p, None);
         pump_until(&mut peer, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         let mut eve = AppController::new(Arc::clone(&rt_owned), root.join("eve"));
@@ -497,7 +497,7 @@ fn peer_preempted_kick_queue_flush_historical_kick_guard_and_upload_failure_isol
         eve.password_confirm_input = "pw-eve-1".into();
         eve.invite_code_input = invite;
         let r_e = eve.build_auth_request().unwrap();
-        eve.begin_connect(r_e, false);
+        eve.begin_connect(r_e, None);
         pump_until(&mut eve, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         pump_until(&mut owner, |a| {
@@ -847,7 +847,7 @@ fn v8_scoped_action_error_isolation_and_invite_code_owner_controls() {
         bad_reg.password_confirm_input = "pw-inv-3".into();
         bad_reg.invite_code_input = old_invite;
         let bad_req = bad_reg.build_auth_request().unwrap();
-        bad_reg.begin_connect(bad_req, false);
+        bad_reg.begin_connect(bad_req, None);
         pump_until(&mut bad_reg, |a| {
             matches!(a.session, SessionMode::Disconnected)
                 && a.banner_message

@@ -218,7 +218,7 @@ async fn main() {
 
     let _ = writeln!(
         stdout,
-        "=== CesCord Server (100% Rust | True E2EE v9 Hybrid PQC) ==="
+        "=== CesCord Server (Memory-Safe Rust | True E2EE v9 Hybrid PQC) ==="
     );
     let _ = writeln!(stdout, "TCP Control : {}", handle.tcp_addr);
     let _ = writeln!(stdout, "UDP Voice   : {}", handle.udp_port);

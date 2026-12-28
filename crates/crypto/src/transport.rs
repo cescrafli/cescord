@@ -355,18 +355,23 @@ pub async fn write_preauth_frame<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
-async fn read_preauth_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, CryptoError> {
-    let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| CryptoError::Io(format!("read handshake length: {e}")))?;
+pub fn validate_preauth_frame_len(len_buf: [u8; 4]) -> Result<usize, CryptoError> {
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_PREAUTH_FRAME_LEN {
         return Err(CryptoError::InvalidInput(format!(
             "handshake frame length rejected ({len} bytes, max {MAX_PREAUTH_FRAME_LEN})"
         )));
     }
+    Ok(len)
+}
+
+async fn read_preauth_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, CryptoError> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| CryptoError::Io(format!("read handshake length: {e}")))?;
+    let len = validate_preauth_frame_len(len_buf)?;
     let mut buf = vec![0u8; len];
     reader
         .read_exact(&mut buf)
@@ -423,8 +428,13 @@ impl DirectionalStreamState {
         self.epoch
     }
 
-    pub fn ratchet(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
+    pub fn ratchet(&mut self) -> Result<(), CryptoError> {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(CryptoError::RatchetExhausted(
+                "TCP transport rekey epoch u32::MAX exhausted",
+            ))?;
         self.seq = 0;
 
         let mut kh = Hasher::new_keyed(&self.chain_key);
@@ -441,11 +451,12 @@ impl DirectionalStreamState {
 
         self.cipher = ChaCha20Poly1305::new((&*next_key).into());
         self.chain_key = next_chain;
+        Ok(())
     }
 
     pub fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if self.seq >= REKEY_INTERVAL_FRAMES {
-            self.ratchet();
+            self.ratchet()?;
         }
         let seq = self.seq;
         let nonce = make_nonce(self.epoch, seq);
@@ -466,7 +477,7 @@ impl DirectionalStreamState {
 
     pub fn open_bytes(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         if self.seq >= REKEY_INTERVAL_FRAMES {
-            self.ratchet();
+            self.ratchet()?;
         }
         let seq = self.seq;
         let nonce = make_nonce(self.epoch, seq);
@@ -516,8 +527,8 @@ impl<W: AsyncWrite + Unpin> EncryptedTcpWriter<W> {
         self.state.epoch()
     }
 
-    pub fn ratchet(&mut self) {
-        self.state.ratchet();
+    pub fn ratchet(&mut self) -> Result<(), CryptoError> {
+        self.state.ratchet()
     }
 
     pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<(), CryptoError> {
@@ -579,8 +590,8 @@ impl<R: AsyncRead + Unpin> EncryptedTcpReader<R> {
         self.state.epoch()
     }
 
-    pub fn ratchet(&mut self) {
-        self.state.ratchet();
+    pub fn ratchet(&mut self) -> Result<(), CryptoError> {
+        self.state.ratchet()
     }
 
     pub async fn recv_raw(&mut self) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
@@ -609,5 +620,23 @@ impl<R: AsyncRead + Unpin> EncryptedTcpReader<R> {
             &raw,
             self.max_frame_len,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_stream_ratchet_refuses_u32_wraparound() {
+        let key = Zeroizing::new([0x42u8; 32]);
+        let cipher = ChaCha20Poly1305::new((&*key).into());
+        let mut st = DirectionalStreamState::new(cipher, key, "c2s");
+        st.epoch = u32::MAX;
+        assert!(matches!(
+            st.ratchet(),
+            Err(CryptoError::RatchetExhausted(_))
+        ));
+        assert_eq!(st.epoch(), u32::MAX);
     }
 }

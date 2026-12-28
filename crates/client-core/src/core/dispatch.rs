@@ -1,3 +1,4 @@
+use crate::core::bounded_queue::bg_op_channel;
 use crate::core::e2ee_ctrl::{
     drive_paced_e2ee_queues, ingest_bundles_into_directory, process_pending_kick_rotations,
     reconcile_prekey_with_server, send_epoch_sync_request,
@@ -19,10 +20,14 @@ use cescord_proto::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 impl AppController {
-    pub fn process_events(&mut self) -> (Vec<DecodedImageReady>, Vec<(String, Vec<u8>)>) {
+    #[allow(clippy::type_complexity)]
+    pub fn process_events(
+        &mut self,
+    ) -> (Vec<DecodedImageReady>, Vec<(String, Zeroizing<Vec<u8>>)>) {
         self.poll_reconnect();
 
         let mut images = Vec::new();
@@ -75,12 +80,12 @@ impl AppController {
                 ClientEvent::TofuMismatch { expected, received } => {
                     self.next_reconnect_at = None;
                     if let Some(auth) = self.pending_auth.take() {
-                        self.tofu_conflict = Some(TofuConflict {
-                            addr: self.server_addr_input.clone(),
+                        self.tofu_conflict = Some(TofuConflict::new(
+                            self.server_addr_input.clone(),
                             expected,
                             received,
-                            pending_auth: auth,
-                        });
+                            auth,
+                        ));
                     }
                     self.pending_connect_task = None;
                     self.session = SessionMode::Disconnected;
@@ -249,7 +254,7 @@ impl AppController {
             .unwrap_or(1);
 
         let status_draft = user.status_line.clone();
-        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        let (bg_tx, bg_rx) = bg_op_channel();
         let (persist_done_tx, persist_done_rx) = watch::channel(0u64);
         let keyring = ChannelKeyring::new();
 
@@ -328,12 +333,13 @@ impl AppController {
                 wire_downloads_inflight: HashMap::new(),
                 download_queue: VecDeque::new(),
                 failed_attachments: HashMap::new(),
-                decrypting_attachments: HashSet::new(),
-                decoding_images: HashSet::new(),
+                decrypting_attachments: HashMap::new(),
+                decoding_images: HashMap::new(),
                 undecodable_images: HashSet::new(),
                 inflight_downloads: HashMap::new(),
                 file_downloads: HashMap::new(),
                 file_download_order: VecDeque::new(),
+                file_download_bytes: 0,
                 pending_save_dialogs: HashSet::new(),
             },
             moderation: ModerationState {

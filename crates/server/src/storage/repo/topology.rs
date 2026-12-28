@@ -232,6 +232,7 @@ impl<'a> TopologyRepo<'a> {
 
             let mut mblobs = write_txn.open_table(MSG_BLOBS_TABLE)?;
             let mut brefs = write_txn.open_table(BLOB_REFS_TABLE)?;
+            let mut freed_set = HashSet::<[u8; 32]>::new();
             type MsgBlobRow = ((u64, u64), Vec<[u8; 32]>);
             let mb_rows: Vec<MsgBlobRow> = mblobs
                 .range((channel_id, 0)..=(channel_id, u64::MAX))?
@@ -245,7 +246,7 @@ impl<'a> TopologyRepo<'a> {
                 mblobs.remove((cid, mid))?;
                 for h in list {
                     brefs.remove((&h, cid, mid))?;
-                    if !freed_blobs.contains(&h) {
+                    if freed_set.insert(h) {
                         freed_blobs.push(h);
                     }
                 }
@@ -260,7 +261,7 @@ impl<'a> TopologyRepo<'a> {
             for h in ch_hashes {
                 cblobs.remove((channel_id, &h))?;
                 bch.remove((&h, channel_id))?;
-                if !freed_blobs.contains(&h) {
+                if freed_set.insert(h) {
                     freed_blobs.push(h);
                 }
             }

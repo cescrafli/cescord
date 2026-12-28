@@ -19,6 +19,11 @@ pub fn open_playback_stream(
         .default_output_config()
         .map_err(|e| format!("Speaker config failed: {e}"))?;
     let out_rate = supported.sample_rate().max(VOICE_SAMPLE_RATE.min(8000));
+    if !crate::audio::codec::is_valid_audio_rate(out_rate) {
+        return Err(format!(
+            "Unsupported sample rate {out_rate} Hz (supported: 8-96 kHz; set Windows audio format to 48 kHz)."
+        ));
+    }
     let out_channels = (supported.channels() as usize).max(1);
     let fmt = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();

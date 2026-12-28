@@ -98,7 +98,7 @@ pub(super) async fn handle_message_frame(
                 )
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok((ch, msg))) => {
@@ -108,7 +108,9 @@ pub(super) async fn handle_message_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -133,7 +135,7 @@ pub(super) async fn handle_message_frame(
                     .edit_encrypted_message(channel_id, message_id, &prof, env_clone)
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok((ch, edited_at_ms))) => {
@@ -151,7 +153,9 @@ pub(super) async fn handle_message_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -174,7 +178,7 @@ pub(super) async fn handle_message_frame(
                     .toggle_pin_message(channel_id, message_id, &prof)
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok((ch, pinned))) => {
@@ -191,7 +195,9 @@ pub(super) async fn handle_message_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -226,7 +232,7 @@ pub(super) async fn handle_message_frame(
                 Ok::<_, crate::storage::StorageError>(ch)
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok(ch)) => {
@@ -242,7 +248,9 @@ pub(super) async fn handle_message_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -266,7 +274,7 @@ pub(super) async fn handle_message_frame(
                     .toggle_reaction(channel_id, message_id, uid, kind)
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok((ch, reactions))) => {
@@ -283,7 +291,9 @@ pub(super) async fn handle_message_frame(
                 }
                 Ok(Err(e)) => {
                     let _ = out_tx
-                        .send(ControlServerFrame::ActionError(e.to_string()))
+                        .send(ControlServerFrame::ActionError(
+                            e.user_message().to_string(),
+                        ))
                         .await;
                 }
                 Err(e) => {
@@ -345,7 +355,7 @@ pub(super) async fn handle_message_frame(
                 Ok::<_, crate::storage::StorageError>((channel, newly_created, epochs, messages))
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match res {
                 Ok(Ok((channel, newly_created, epochs, messages))) => {
@@ -376,7 +386,7 @@ pub(super) async fn handle_message_frame(
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::OpenDm,
-                            message: err.to_string(),
+                            message: err.user_message().to_string(),
                         })
                         .await;
                 }
@@ -435,7 +445,7 @@ pub(super) async fn handle_message_frame(
                 )
             })
             .await
-            .map_err(|e| format!("DB worker error: {e}"));
+            .map_err(|_| "Internal server worker error.".to_string());
 
             match loaded {
                 Ok(Ok((epochs, messages))) => {
@@ -451,7 +461,7 @@ pub(super) async fn handle_message_frame(
                     let _ = out_tx
                         .send(ControlServerFrame::ScopedActionError {
                             scope: ActionErrorScope::HistoryLoad(channel_id),
-                            message: e.to_string(),
+                            message: e.user_message().to_string(),
                         })
                         .await;
                 }

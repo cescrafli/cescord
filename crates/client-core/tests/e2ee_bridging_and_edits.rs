@@ -54,7 +54,7 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         alice.password_input = "pw-subst-1".into();
         alice.password_confirm_input = "pw-subst-1".into();
         let auth_a = alice.build_auth_request().unwrap();
-        alice.begin_connect(auth_a, false);
+        alice.begin_connect(auth_a, None);
         pump_until(&mut alice, |a| matches!(a.session, SessionMode::Connected(_))).await;
         if let SessionMode::Connected(ref mut s) = alice.session {
             ensure_channel_epoch(s, 2, false);
@@ -158,12 +158,15 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         // plus an unauthenticated future `edited_at_ms = u64::MAX`: valid message MUST stay untouched!
         alice
             .event_tx
-            .send(ClientEvent::Server(ControlServerFrame::MessageEdited {
-                channel_id: 2,
-                message_id: msg1_id,
-                edited_at_ms: u64::MAX,
-                envelope: forged_from_new,
-            }))
+            .try_send_data(
+                ClientEvent::Server(ControlServerFrame::MessageEdited {
+                    channel_id: 2,
+                    message_id: msg1_id,
+                    edited_at_ms: u64::MAX,
+                    envelope: forged_from_new,
+                }),
+                4096,
+            )
             .unwrap();
         pump_until(&mut alice, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if !s.moderation.equivocation_alerts.is_empty())
@@ -212,11 +215,14 @@ fn malicious_server_edit_substitution_row_swap_and_reply_tamper_fail() {
         };
         alice
             .event_tx
-            .send(ClientEvent::Server(ControlServerFrame::OlderMessages {
-                channel_id: 2,
-                epochs: Vec::new(),
-                messages: vec![row_first, row_second],
-            }))
+            .try_send_data(
+                ClientEvent::Server(ControlServerFrame::OlderMessages {
+                    channel_id: 2,
+                    epochs: Vec::new(),
+                    messages: vec![row_first, row_second],
+                }),
+                4096,
+            )
             .unwrap();
         pump_until(&mut alice, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
@@ -258,7 +264,7 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         owner.password_input = "pw-owner-1".into();
         owner.password_confirm_input = "pw-owner-1".into();
         let req_o = owner.build_auth_request().unwrap();
-        owner.begin_connect(req_o, false);
+        owner.begin_connect(req_o, None);
         pump_until(&mut owner, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         let mut peer = AppController::new(Arc::clone(&rt_owned), root.join("peer"));
@@ -269,7 +275,7 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         peer.password_confirm_input = "pw-peer-1".into();
         peer.invite_code_input = invite.clone();
         let req_p = peer.build_auth_request().unwrap();
-        peer.begin_connect(req_p, false);
+        peer.begin_connect(req_p, None);
         pump_until(&mut peer, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         let mut bad_user = AppController::new(Arc::clone(&rt_owned), root.join("bad_u"));
@@ -280,7 +286,7 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         bad_user.password_confirm_input = "pw-bad-1".into();
         bad_user.invite_code_input = invite;
         let req_b = bad_user.build_auth_request().unwrap();
-        bad_user.begin_connect(req_b, false);
+        bad_user.begin_connect(req_b, None);
         pump_until(&mut bad_user, |a| matches!(a.session, SessionMode::Connected(_))).await;
 
         // Owner waits until peer & bad_user bundles are synced before activating shared epochs on ch 2 & ch 3.
@@ -338,7 +344,7 @@ fn post_restart_epoch_hydration_kick_rotation_iterative_chain_and_stall_guard() 
         owner_re.username_input = "owner_r".into();
         owner_re.password_input = "pw-owner-1".into();
         let req_re = owner_re.build_auth_request().unwrap();
-        owner_re.begin_connect(req_re, false);
+        owner_re.begin_connect(req_re, None);
 
         pump_until(&mut owner_re, |a| {
             matches!(
@@ -642,7 +648,7 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         bob_re.username_input = "bob_ed".into();
         bob_re.password_input = "pw-edit-v8-2".into();
         let req_re = bob_re.build_auth_request().unwrap();
-        bob_re.begin_connect(req_re, false);
+        bob_re.begin_connect(req_re, None);
         pump_until(&mut bob_re, |a| {
             matches!(a.session, SessionMode::Connected(ref s)
                 if s.history.edit_revisions.get(&(2, mid)) == Some(&(2, ts_v2))
@@ -670,11 +676,14 @@ fn v8_edit_revision_rollback_across_older_messages_and_ingest_batch_underflow_im
         ] {
             bob_re
                 .event_tx
-                .send(ClientEvent::Server(ControlServerFrame::OlderMessages {
-                    channel_id: 2,
-                    epochs: Vec::new(),
-                    messages: vec![rollback_row],
-                }))
+                .try_send_data(
+                    ClientEvent::Server(ControlServerFrame::OlderMessages {
+                        channel_id: 2,
+                        epochs: Vec::new(),
+                        messages: vec![rollback_row],
+                    }),
+                    4096,
+                )
                 .unwrap();
         }
         pump_until(&mut bob_re, |_| true).await;

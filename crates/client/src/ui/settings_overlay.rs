@@ -288,7 +288,9 @@ fn render_account_tab(
                         let blob = match res {
                             Ok(b) => b,
                             Err(e) => {
-                                let _ = tx.send(cescord_client_core::core::BgOpResult::Error(e));
+                                let _ = tx
+                                    .send_worker_async(cescord_client_core::core::BgOpResult::Error(e))
+                                    .await;
                                 cescord_client_core::notify_wakeup_slot(&wakeup);
                                 return;
                             }
@@ -301,17 +303,23 @@ fn render_account_tab(
                         {
                             match handle.write(blob.as_slice()).await {
                                 Ok(()) => {
-                                    let _ = tx.send(cescord_client_core::core::BgOpResult::Notice(
-                                        format!(
+                                    let _ = tx
+                                        .send_worker_async(
+                                            cescord_client_core::core::BgOpResult::Notice(format!(
                                             "Encrypted identity backup saved to {}",
                                             handle.path().display()
-                                        ),
-                                    ));
+                                        )),
+                                    )
+                                    .await;
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(cescord_client_core::core::BgOpResult::Error(
-                                        format!("Failed to save backup file: {e}"),
-                                    ));
+                                    let _ = tx
+                                        .send_worker_async(
+                                            cescord_client_core::core::BgOpResult::Error(format!(
+                                                "Failed to save backup file: {e}"
+                                            )),
+                                        )
+                                        .await;
                                 }
                             }
                             cescord_client_core::notify_wakeup_slot(&wakeup);

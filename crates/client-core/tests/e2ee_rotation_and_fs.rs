@@ -27,7 +27,6 @@ use common::{
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 #[test]
 fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
@@ -72,7 +71,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app1.password_input = "pass-leader-pqc".into();
         app1.password_confirm_input = "pass-leader-pqc".into();
         let auth1 = app1.build_auth_request().unwrap();
-        app1.begin_connect(auth1, false);
+        app1.begin_connect(auth1, None);
         assert!(
             !app1.password_input.is_empty(),
             "password buffer must be preserved during connect until AuthOk so failures don't clear it"
@@ -99,7 +98,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app2.password_confirm_input = "pass-member-pqc".into();
         app2.invite_code_input = invite.clone();
         let auth2 = app2.build_auth_request().unwrap();
-        app2.begin_connect(auth2, false);
+        app2.begin_connect(auth2, None);
         pump_until(&mut app2, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.me.role == Role::Member)
         })
@@ -119,7 +118,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app3.password_confirm_input = "pass-eve-pqc".into();
         app3.invite_code_input = invite.clone();
         let auth3 = app3.build_auth_request().unwrap();
-        app3.begin_connect(auth3, false);
+        app3.begin_connect(auth3, None);
         pump_until(&mut app3, |a| {
             matches!(a.session, SessionMode::Connected(ref s) if s.me.id == 3)
         })
@@ -370,14 +369,17 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             let fake_hash = [0xDEu8; 32];
             let _ = s1.bg_tx;
             app1.event_tx
-                .send(ClientEvent::Server(ControlServerFrame::AttachmentDownloadStart {
-                    hash: fake_hash,
-                    total_bytes: 1024,
-                }))
+                .try_send_data(
+                    ClientEvent::Server(ControlServerFrame::AttachmentDownloadStart {
+                        hash: fake_hash,
+                        total_bytes: 1024,
+                    }),
+                    256,
+                )
                 .unwrap();
         }
         pump_until(&mut app1, |a| {
-            matches!(a.session, SessionMode::Connected(ref s) if s.transfers.file_downloads.values().any(|(n, b)| n == "full_8mib.bin" && b == &full_8m_plain))
+            matches!(a.session, SessionMode::Connected(ref s) if s.transfers.file_downloads.values().any(|(n, b)| n == "full_8mib.bin" && b.as_slice() == full_8m_plain.as_slice()))
         })
         .await;
         if let SessionMode::Connected(ref s1) = app1.session {
@@ -517,7 +519,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             );
             assert!(!saved3_pre.sealed_auto_key.is_empty());
             assert!(!saved3_pre.sealed_token.is_empty());
-            let (eve_tx, _) = mpsc::unbounded_channel();
+            let (eve_tx, _) = cescord_client_core::core::client_event_channel();
             assert!(
                 connect_client(
                     &addr,
@@ -526,7 +528,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                         token: eve_tok_pre,
                     },
                     Some(tofu3),
-                    false,
+                    None,
                     eve_tx,
                     None,
                 )
@@ -536,7 +538,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
             );
         }
 
-        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel();
+        let (raw_tx, mut raw_rx) = cescord_client_core::core::client_event_channel();
         let raw_client = {
             let tofu2 = app2.trust_store.clone().unwrap();
             let (_, tok2) = tofu2.load_last_session().unwrap().unwrap();
@@ -547,7 +549,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                     token: tok2,
                 },
                 Some(tofu2),
-                false,
+                None,
                 raw_tx,
                 None,
             )
@@ -570,7 +572,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         app2.username_input = "member".into();
         app2.password_input = "pass-member-pqc".into();
         let relogin_req = app2.build_auth_request().unwrap();
-        app2.begin_connect(relogin_req, false);
+        app2.begin_connect(relogin_req, None);
         pump_until(&mut app2, |a| matches!(a.session, SessionMode::Connected(_))).await;
         if let SessionMode::Connected(ref mut s2) = app2.session {
             cescord_client_core::core::e2ee_ctrl::send_epoch_sync_request(s2, 5, 1);
@@ -723,7 +725,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
         .await
         .unwrap();
 
-        let (mitm_tx, mut mitm_rx) = mpsc::unbounded_channel();
+        let (mitm_tx, mut mitm_rx) = cescord_client_core::core::client_event_channel();
         let mitm_res = {
             let tofu2 = app2.trust_store.clone().unwrap();
             let (_, tok2) = tofu2.load_last_session().unwrap().unwrap();
@@ -734,7 +736,7 @@ fn cluster_e2ee_concurrent_rotation_kick_replay_bitflip_and_tofu_attacks() {
                     token: tok2,
                 },
                 Some(tofu2),
-                false,
+                None,
                 mitm_tx,
                 None,
             )
@@ -809,7 +811,7 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
                 app.password_confirm_input = "pw-fallback-1".into();
                 app.invite_code_input = invite_c;
                 let auth = app.build_auth_request().unwrap();
-                app.begin_connect(auth, false);
+                app.begin_connect(auth, None);
                 pump_until(&mut app, |a| matches!(a.session, SessionMode::Connected(_))).await;
                 app
             }
@@ -916,7 +918,7 @@ fn fallback_kick_rotator_and_90_epoch_multipage_sync_with_history_decrypt() {
         hansip_re.username_input = "hansip_fb".into();
         hansip_re.password_input = "pw-fallback-1".into();
         let auth_re = hansip_re.build_auth_request().unwrap();
-        hansip_re.begin_connect(auth_re, false);
+        hansip_re.begin_connect(auth_re, None);
 
         // Must bridge 3..=66 -> 67..=72 automatically AND decrypt Epoch 2 historical message off-thread!
         pump_until(&mut hansip_re, |a| {

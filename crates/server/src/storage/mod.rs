@@ -1,4 +1,6 @@
 pub mod error;
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_mem;
 pub mod migrations;
 pub mod repo;
 pub mod schema;
@@ -10,7 +12,7 @@ use self::repo::{
     users::UsersRepo,
 };
 use cescord_crypto::identity::HybridServerIdentity;
-use cescord_proto::{ServerSnapshot, UserId, UserProfile};
+use cescord_proto::{MAX_SNAPSHOT_USERS, ServerSnapshot, UserId, UserProfile};
 use redb::Database;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -180,7 +182,7 @@ impl ServerStorage {
     ) -> Result<ServerSnapshot, StorageError> {
         let guilds = self.topology().list_guilds()?;
         let channels = self.topology().list_channels_for_user(for_user_id)?;
-        let peer_bundles = self.users().list_all_bundles()?;
+        let peer_bundles = self.users().list_snapshot_bundles(MAX_SNAPSHOT_USERS)?;
         let can_moderate = self
             .users()
             .get_user_profile(for_user_id)?
@@ -323,8 +325,7 @@ fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerId
 /// Creates `path` with a protected owner-only NTFS DACL (`OW`, `SYSTEM`, `Administrators`)
 /// before writing any secret key bytes, then atomically replaces `dst`.
 #[cfg(windows)]
-fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn create_exclusive_dacl_temp_file(tmp: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::ptr;
@@ -337,60 +338,96 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
 
-    let nonce = cescord_crypto::auth::random_bytes::<8>()
-        .map(u64::from_le_bytes)
-        .unwrap_or(0);
-    let tmp = path.with_extension(format!("key.tmp.{}.{nonce:016x}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let res = (|| -> std::io::Result<()> {
-        let sddl_w: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut sd = ptr::null_mut();
-        // SAFETY: `sddl_w` is null-terminated UTF-16; `sd` is released via `LocalFree` below.
-        let ok_sd = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                ptr::null_mut(),
-            )
-        };
-        if ok_sd == 0 || sd.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
+    let sddl_w: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd = ptr::null_mut();
+    // SAFETY: `sddl_w` is null-terminated UTF-16; `sd` is released via `LocalFree` below.
+    let ok_sd = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok_sd == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
 
-        let tmp_w: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
-        // SAFETY: `CREATE_NEW` guarantees Win32 applies `lpSecurityDescriptor` on file creation.
-        let handle = unsafe {
-            CreateFileW(
-                tmp_w.as_ptr(),
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-                0,
-                &sa,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
-        };
-        unsafe {
-            let _ = LocalFree(sd);
+    let tmp_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `CREATE_NEW` refuses to clobber pre-existing files and applies `lpSecurityDescriptor` atomically.
+    let handle = unsafe {
+        CreateFileW(
+            tmp_w.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is an exclusively owned valid Windows file handle.
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+fn create_unique_dacl_temp_file<F>(
+    path: &Path,
+    mut next_nonce: F,
+) -> std::io::Result<(PathBuf, fs::File)>
+where
+    F: FnMut() -> std::io::Result<u64>,
+{
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const MAX_ATTEMPTS: usize = 3;
+    let pid = std::process::id();
+    for attempt in 0..MAX_ATTEMPTS {
+        let nonce = next_nonce()?;
+        let tmp = path.with_extension(format!("key.tmp.{pid}.{nonce:016x}"));
+        match create_exclusive_dacl_temp_file(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_FILE_EXISTS) && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
         }
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `handle` is an exclusively owned valid Windows file handle.
-        let mut f = unsafe { fs::File::from_raw_handle(handle) };
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Exhausted exclusive temp file attempts for server secret.",
+    ))
+}
+
+#[cfg(windows)]
+fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let (tmp, mut f) = create_unique_dacl_temp_file(path, || {
+        cescord_crypto::auth::random_bytes::<8>()
+            .map(u64::from_le_bytes)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    })?;
+    let res = (|| -> std::io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -414,7 +451,8 @@ fn dpapi_protect_user(plaintext: &[u8]) -> Result<Vec<u8>, String> {
 
     let mut entropy = SERVER_DPAPI_ENTROPY_V9.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: plaintext.len() as u32,
+        cbData: u32::try_from(plaintext.len())
+            .map_err(|_| "server_identity.key exceeds Win32 DPAPI buffer limit.")?,
         pbData: plaintext.as_ptr() as *mut u8,
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
@@ -461,7 +499,8 @@ fn dpapi_unprotect(sealed: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, Strin
 
     let mut entropy = entropy_bytes.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: sealed.len() as u32,
+        cbData: u32::try_from(sealed.len())
+            .map_err(|_| "Sealed server_identity.key exceeds Win32 DPAPI buffer limit.")?,
         pbData: sealed.as_ptr() as *mut u8,
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
@@ -488,9 +527,9 @@ fn dpapi_unprotect(sealed: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, Strin
         return Err("Failed to unseal DPAPI server_identity.key.".into());
     }
     let plain = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
         let out = slice.to_vec();
-        ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        slice.zeroize();
         let _ = LocalFree(out_blob.pbData as *mut std::ffi::c_void);
         out
     };
@@ -582,4 +621,53 @@ fn write_secret_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_create_unique_dacl_temp_file_refuses_clobber_and_retries_only_on_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "cescord_win_tmp_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("server_identity.key");
+        let pid = std::process::id();
+        let colliding = target.with_extension(format!("key.tmp.{pid}.{:016x}", 0x1111u64));
+        fs::write(&colliding, b"PREEXISTING").unwrap();
+
+        let err = create_exclusive_dacl_temp_file(&colliding).expect_err("must refuse clobber");
+        assert_eq!(err.raw_os_error(), Some(80));
+        assert_eq!(fs::read(&colliding).unwrap(), b"PREEXISTING");
+
+        // Three collisions must fail closed without touching the existing file.
+        let mut calls = 0usize;
+        let fail_res = create_unique_dacl_temp_file(&target, || {
+            calls += 1;
+            Ok(0x1111u64)
+        });
+        assert!(fail_res.is_err());
+        assert_eq!(calls, 3);
+        assert_eq!(fs::read(&colliding).unwrap(), b"PREEXISTING");
+
+        // Collision on attempt 1 followed by free nonce on attempt 2 must succeed cleanly.
+        let mut nonces = [0x1111u64, 0x2222u64].into_iter();
+        let (created_path, file) =
+            create_unique_dacl_temp_file(&target, || Ok(nonces.next().unwrap())).expect("retry ok");
+        drop(file);
+        assert_eq!(
+            created_path,
+            target.with_extension(format!("key.tmp.{pid}.{:016x}", 0x2222u64))
+        );
+        assert_eq!(fs::read(&colliding).unwrap(), b"PREEXISTING");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

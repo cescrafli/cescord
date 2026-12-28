@@ -47,7 +47,7 @@ pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[
         if sess.e2ee.prekey_fast_forwarded_once {
             sess.e2ee.prekey_recovery_halted = true;
             sess.e2ee.prekey_publish_confirmed = true;
-            let _ = sess.bg_tx.send(BgOpResult::Error(
+            sess.bg_tx.send_ui(BgOpResult::Error(
                 "Signed prekey rotation after backup restore failed or was rejected by the server. Automatic retries halted."
                     .into(),
             ));
@@ -91,7 +91,7 @@ pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[
             ) {
                 Ok(state) => {
                     let new_id = state.active_bundle.prekey_id;
-                    let _ = tx.send(BgOpResult::PrekeyRotated {
+                    let _ = tx.send_worker_blocking(BgOpResult::PrekeyRotated {
                         secrets: state.secrets,
                         active_bundle: state.active_bundle,
                         active_is_imported: state.active_is_imported,
@@ -103,7 +103,7 @@ pub fn reconcile_prekey_with_server(sess: &mut ActiveSession, server_bundles: &[
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(BgOpResult::PrekeyFastForwardFailed(e));
+                    let _ = tx.send_worker_blocking(BgOpResult::PrekeyFastForwardFailed(e));
                 }
             }
             crate::notify_wakeup_slot(&wakeup);
@@ -146,7 +146,7 @@ pub(super) fn maybe_retry_prekey_publish(sess: &mut ActiveSession) {
 /// Rotates this device's signed prekey immediately off-thread and publishes the new bundle upon completion.
 pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
     let Some(ref st) = sess.trust_store else {
-        let _ = sess.bg_tx.send(BgOpResult::Error(
+        sess.bg_tx.send_ui(BgOpResult::Error(
             "Local DPAPI keystore storage is required to rotate signed prekeys.".into(),
         ));
         sess.notify_wakeup();
@@ -163,7 +163,7 @@ pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
     sess.rt_handle.spawn_blocking(move || {
         match store.ensure_or_rotate_prekeys(&addr, Some(&fp), &uname, &id, now_ms, true) {
             Ok(state) => {
-                let _ = tx.send(BgOpResult::PrekeyRotated {
+                let _ = tx.send_worker_blocking(BgOpResult::PrekeyRotated {
                     secrets: state.secrets,
                     active_bundle: state.active_bundle,
                     active_is_imported: state.active_is_imported,
@@ -173,7 +173,7 @@ pub fn rotate_my_signed_prekey_now(sess: &mut ActiveSession) {
                 });
             }
             Err(e) => {
-                let _ = tx.send(BgOpResult::Error(e));
+                let _ = tx.send_worker_blocking(BgOpResult::Error(e));
             }
         }
         crate::notify_wakeup_slot(&wakeup);
@@ -190,7 +190,7 @@ pub fn set_strict_ephemeral_fs_mode(sess: &mut ActiveSession, enabled: bool) {
         let wakeup = Arc::clone(&sess.wakeup);
         sess.rt_handle.spawn_blocking(move || {
             if let Err(e) = store.set_strict_ephemeral_fs(&scope, enabled) {
-                let _ = tx.send(BgOpResult::Error(e));
+                let _ = tx.send_worker_blocking(BgOpResult::Error(e));
                 crate::notify_wakeup_slot(&wakeup);
             }
         });
@@ -211,7 +211,8 @@ pub fn purge_local_epoch_cache_now(sess: &mut ActiveSession) {
     sess.e2ee.keyring.purge_non_active_epochs();
     sess.conn.voice_crypto.purge_cached_keys_except_active();
     let Some(ref st) = sess.trust_store else {
-        let _ = sess.bg_tx.send(BgOpResult::EpochCachePurged { removed: 0 });
+        sess.bg_tx
+            .send_ui(BgOpResult::EpochCachePurged { removed: 0 });
         sess.notify_wakeup();
         return;
     };
@@ -227,10 +228,10 @@ pub fn purge_local_epoch_cache_now(sess: &mut ActiveSession) {
         let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         match store.purge_epoch_secrets(&scope) {
             Ok(removed) => {
-                let _ = tx.send(BgOpResult::EpochCachePurged { removed });
+                let _ = tx.send_worker_blocking(BgOpResult::EpochCachePurged { removed });
             }
             Err(e) => {
-                let _ = tx.send(BgOpResult::Error(e));
+                let _ = tx.send_worker_blocking(BgOpResult::Error(e));
             }
         }
         let _ = done_tx.send(next_gen);

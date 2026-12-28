@@ -86,6 +86,11 @@ pub fn open_capture_pipeline(
         .default_input_config()
         .map_err(|e| format!("Microphone config failed: {e}"))?;
     let in_rate = supported.sample_rate();
+    if !crate::audio::codec::is_valid_audio_rate(in_rate) {
+        return Err(format!(
+            "Unsupported sample rate {in_rate} Hz (supported: 8-96 kHz; set Windows audio format to 48 kHz)."
+        ));
+    }
     let channels = (supported.channels() as usize).max(1);
     let fmt = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();

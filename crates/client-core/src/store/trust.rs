@@ -420,6 +420,15 @@ impl TofuTrustStore {
                 .open_table(EPOCH_SECRETS_DPAPI_TABLE)
                 .map_err(|e| e.to_string())?;
             for (cid, ep, combined, sealed_opt) in &prepared {
+                if let Some(existing) = tbl
+                    .get((server_scope, *cid, *ep))
+                    .map_err(|e| e.to_string())?
+                    && existing.value() != combined.as_slice()
+                {
+                    return Err(format!(
+                        "SECURITY ALERT: Refusing to overwrite pinned epoch hash for channel #{cid} epoch #{ep}."
+                    ));
+                }
                 tbl.insert((server_scope, *cid, *ep), combined)
                     .map_err(|e| e.to_string())?;
                 if let Some(sealed) = sealed_opt {

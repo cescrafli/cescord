@@ -188,11 +188,23 @@ fn parse_toml_sections(content: &str) -> BTreeMap<String, BTreeMap<String, TomlV
     sections
 }
 
-fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), String> {
+struct LockPkgInfo {
+    version: String,
+    checksum: Option<String>,
+    dependencies: Vec<String>,
+}
+
+fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), LockPkgInfo> {
     let mut map = BTreeMap::new();
     let mut cur_name: Option<String> = None;
     let mut cur_ver: Option<String> = None;
-    let mut flush = |n: &mut Option<String>, v: &mut Option<String>| {
+    let mut cur_checksum: Option<String> = None;
+    let mut cur_deps: Vec<String> = Vec::new();
+    let mut in_deps = false;
+    let mut flush = |n: &mut Option<String>,
+                     v: &mut Option<String>,
+                     c: &mut Option<String>,
+                     d: &mut Vec<String>| {
         if let (Some(name), Some(ver)) = (n.take(), v.take()) {
             let mut parts = ver.split('.');
             let major = parts.next().unwrap_or("0");
@@ -202,24 +214,58 @@ fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), String> 
             } else {
                 major.to_string()
             };
-            map.insert((name, key), ver);
+            map.insert(
+                (name, key),
+                LockPkgInfo {
+                    version: ver,
+                    checksum: c.take(),
+                    dependencies: std::mem::take(d),
+                },
+            );
+        } else {
+            c.take();
+            d.clear();
         }
     };
     for line in content.lines() {
         let t = line.trim();
+        if in_deps {
+            if t == "]" {
+                in_deps = false;
+            } else if let Some(dep_val) = parse_toml_val(t.trim_end_matches(',')).as_str() {
+                cur_deps.push(dep_val.to_string());
+            }
+            continue;
+        }
         if t == "[[package]]" {
-            flush(&mut cur_name, &mut cur_ver);
+            flush(
+                &mut cur_name,
+                &mut cur_ver,
+                &mut cur_checksum,
+                &mut cur_deps,
+            );
         } else if let Some(rest) = t.strip_prefix("name = ") {
             if let Some(s) = parse_toml_val(rest).as_str() {
                 cur_name = Some(s.to_string());
             }
-        } else if let Some(rest) = t.strip_prefix("version = ")
-            && let Some(s) = parse_toml_val(rest).as_str()
-        {
-            cur_ver = Some(s.to_string());
+        } else if let Some(rest) = t.strip_prefix("version = ") {
+            if let Some(s) = parse_toml_val(rest).as_str() {
+                cur_ver = Some(s.to_string());
+            }
+        } else if let Some(rest) = t.strip_prefix("checksum = ") {
+            if let Some(s) = parse_toml_val(rest).as_str() {
+                cur_checksum = Some(s.to_string());
+            }
+        } else if t == "dependencies = [" {
+            in_deps = true;
         }
     }
-    flush(&mut cur_name, &mut cur_ver);
+    flush(
+        &mut cur_name,
+        &mut cur_ver,
+        &mut cur_checksum,
+        &mut cur_deps,
+    );
     map
 }
 
@@ -387,18 +433,89 @@ fn repo_policy_no_license_private_publish_and_no_wildcard_dependencies() {
 
     let root_lock = root.join("Cargo.lock");
     let fuzz_lock = root.join("fuzz/Cargo.lock");
+    let root_pkgs =
+        parse_lockfile_packages(&fs::read_to_string(&root_lock).expect("read Cargo.lock"));
+
+    for banned in ["ron", "openssl-sys", "libsqlite3-sys"] {
+        assert!(
+            !root_pkgs.keys().any(|(name, _)| name == banned),
+            "Banned crate `{banned}` must not appear in Cargo.lock"
+        );
+    }
+    // Cargo lockfiles retain `ml-dsa`/`ml-kem` optional `pkcs8?/alloc` metadata even when inactive;
+    // enforce `default-features = false` without `"pkcs8"` directly in root `Cargo.toml`.
+    for pqc in ["ml-kem", "ml-dsa"] {
+        let entry = root_toml
+            .get("workspace.dependencies")
+            .and_then(|t| t.get(pqc))
+            .expect("PQC dep in workspace.dependencies");
+        let TomlVal::InlineTable(it) = entry else {
+            panic!("{pqc} must be an inline table disabling default features");
+        };
+        assert_eq!(
+            it.get("default-features").and_then(TomlVal::as_bool),
+            Some(false),
+            "{pqc} must set default-features = false"
+        );
+        let has_pkcs8 = it
+            .get("features")
+            .and_then(TomlVal::as_arr)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("pkcs8")));
+        assert!(!has_pkcs8, "{pqc} must not enable the pkcs8 feature");
+    }
+
+    let srv_pkg = root_pkgs
+        .iter()
+        .find(|((name, _), _)| name == "cescord-server")
+        .map(|(_, info)| info)
+        .expect("cescord-server entry in Cargo.lock");
+    for forbidden_srv_dep in [
+        "cpal",
+        "image",
+        "egui",
+        "eframe",
+        "openssl-sys",
+        "libsqlite3-sys",
+    ] {
+        assert!(
+            !srv_pkg.dependencies.iter().any(|d| {
+                d == forbidden_srv_dep || d.starts_with(&format!("{forbidden_srv_dep} "))
+            }),
+            "cescord-server must not directly depend on `{forbidden_srv_dep}`"
+        );
+    }
+
     if fuzz_lock.exists() {
-        let root_pkgs =
-            parse_lockfile_packages(&fs::read_to_string(&root_lock).expect("read Cargo.lock"));
         let fuzz_pkgs =
             parse_lockfile_packages(&fs::read_to_string(&fuzz_lock).expect("read fuzz/Cargo.lock"));
-        for (key, fuzz_ver) in &fuzz_pkgs {
-            if let Some(root_ver) = root_pkgs.get(key) {
+        for banned in [
+            "cpal",
+            "alsa-sys",
+            "ron",
+            "tiff",
+            "signal-hook-registry",
+            "egui",
+            "eframe",
+        ] {
+            assert!(
+                !fuzz_pkgs.keys().any(|(name, _)| name == banned),
+                "Banned crate `{banned}` must not appear in fuzz/Cargo.lock"
+            );
+        }
+        for (key, fuzz_info) in &fuzz_pkgs {
+            if let Some(root_info) = root_pkgs.get(key) {
                 assert_eq!(
-                    root_ver, fuzz_ver,
-                    "Lockfile drift for shared crate `{}` ({}): Cargo.lock={root_ver} vs fuzz/Cargo.lock={fuzz_ver}",
-                    key.0, key.1
+                    root_info.version, fuzz_info.version,
+                    "Lockfile drift for shared crate `{}` ({}): Cargo.lock={} vs fuzz/Cargo.lock={}",
+                    key.0, key.1, root_info.version, fuzz_info.version
                 );
+                if root_info.checksum.is_some() || fuzz_info.checksum.is_some() {
+                    assert_eq!(
+                        root_info.checksum, fuzz_info.checksum,
+                        "Lockfile SHA-256 checksum drift for shared crate `{}` ({})",
+                        key.0, key.1
+                    );
+                }
             }
         }
     }

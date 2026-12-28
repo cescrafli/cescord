@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = ["desktop-runtime", "image-decode"]
+image-decode = ["dep:image"]
+desktop-runtime = ["image-decode", "dep:tokio", "dep:redb", "dep:cpal", "dep:windows-sys"]
+
 [dependencies]
 cescord-proto.workspace = true
 cescord-crypto.workspace = true
@@ -12,13 +17,13 @@ serde.workspace = true
 postcard.workspace = true
 blake3.workspace = true
 zeroize.workspace = true
+image = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time", "fs", "io-util", "macros"] }
-redb.workspace = true
-cpal.workspace = true
-image.workspace = true
-windows-sys.workspace = true
+tokio = { workspace = true, optional = true, features = ["net", "rt-multi-thread", "sync", "time", "fs", "io-util", "macros"] }
+redb = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 cescord-server = { path = "../server", version = "0.2.0" }

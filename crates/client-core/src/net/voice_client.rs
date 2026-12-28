@@ -304,16 +304,19 @@ pub fn spawn_udp_voice_loops(
     voice_crypto: Arc<SharedVoiceCrypto>,
     mut voice_rx: mpsc::Receiver<VoicePayloadKind>,
     keepalive_notify: Arc<Notify>,
-    event_tx: mpsc::UnboundedSender<ClientEvent>,
+    abort_notify: Arc<Notify>,
+    event_tx: crate::core::bounded_queue::ClientEventSender,
     wakeup: Option<WakeupSlot>,
 ) -> Vec<JoinHandle<()>> {
     let tx_sock = Arc::clone(&udp_sock);
     let tx_vc = Arc::clone(&voice_crypto);
+    let tx_abort = Arc::clone(&abort_notify);
     let h1 = tokio::spawn(async move {
         let mut ka_ticker = tokio::time::interval(Duration::from_secs(10));
         ka_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = tx_abort.notified() => break,
                 maybe_kind = voice_rx.recv() => {
                     let Some(kind) = maybe_kind else { break };
                     let Some(wire) = tx_vc.seal_outgoing(&kind) else {
@@ -347,7 +350,10 @@ pub fn spawn_udp_voice_loops(
         let mut buf = [0u8; 1500];
         let mut last_ui_wake = Instant::now() - Duration::from_secs(1);
         loop {
-            let len = match rx_sock.recv(&mut buf).await {
+            let len = match tokio::select! {
+                _ = abort_notify.notified() => break,
+                r = rx_sock.recv(&mut buf) => r,
+            } {
                 Ok(n) => n,
                 // Ignore transient Windows ICMP Port Unreachable (`WSAECONNRESET` / 10054) errors on connected UDP.
                 Err(e)
@@ -365,7 +371,7 @@ pub fn spawn_udp_voice_loops(
                 && let Some(decoded) = rx_vc.open_incoming(wire)
             {
                 if let Some(fallback_ev) = rx_vc.deliver_or_return(decoded) {
-                    let _ = event_tx.send(ClientEvent::Voice(fallback_ev));
+                    event_tx.send_lossy(ClientEvent::Voice(fallback_ev));
                     if let Some(ref w) = wakeup {
                         notify_wakeup_slot(w);
                     }

@@ -188,41 +188,62 @@ fn parse_toml_sections(content: &str) -> BTreeMap<String, BTreeMap<String, TomlV
     sections
 }
 
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
 struct LockPkgInfo {
+    name: String,
     version: String,
     checksum: Option<String>,
     dependencies: Vec<String>,
 }
 
-fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), LockPkgInfo> {
+fn parse_lockfile_packages(label: &str, content: &str) -> BTreeMap<(String, String), LockPkgInfo> {
     let mut map = BTreeMap::new();
     let mut cur_name: Option<String> = None;
     let mut cur_ver: Option<String> = None;
+    let mut cur_source: Option<String> = None;
     let mut cur_checksum: Option<String> = None;
     let mut cur_deps: Vec<String> = Vec::new();
     let mut in_deps = false;
     let mut flush = |n: &mut Option<String>,
                      v: &mut Option<String>,
+                     s: &mut Option<String>,
                      c: &mut Option<String>,
                      d: &mut Vec<String>| {
         if let (Some(name), Some(ver)) = (n.take(), v.take()) {
+            let source = s.take();
+            if let Some(ref src) = source {
+                assert_eq!(
+                    src.as_str(),
+                    CRATES_IO_SOURCE,
+                    "Unexpected package source in {label} for `{name} {ver}`: {src}"
+                );
+            }
             let mut parts = ver.split('.');
             let major = parts.next().unwrap_or("0");
             let minor = parts.next().unwrap_or("0");
-            let key = if major == "0" {
+            let key_slot = if major == "0" {
                 format!("{major}.{minor}")
             } else {
                 major.to_string()
             };
-            map.insert(
-                (name, key),
+            let key = (name.clone(), key_slot.clone());
+            let prev = map.insert(
+                key,
                 LockPkgInfo {
-                    version: ver,
+                    name: name.clone(),
+                    version: ver.clone(),
                     checksum: c.take(),
                     dependencies: std::mem::take(d),
                 },
             );
+            assert!(
+                prev.is_none(),
+                "Duplicate lockfile key collision in {label} for `{name}` ({key_slot}): `{ver}` collided with `{}`",
+                prev.unwrap().version
+            );
         } else {
+            s.take();
             c.take();
             d.clear();
         }
@@ -241,6 +262,7 @@ fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), LockPkgI
             flush(
                 &mut cur_name,
                 &mut cur_ver,
+                &mut cur_source,
                 &mut cur_checksum,
                 &mut cur_deps,
             );
@@ -251,6 +273,10 @@ fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), LockPkgI
         } else if let Some(rest) = t.strip_prefix("version = ") {
             if let Some(s) = parse_toml_val(rest).as_str() {
                 cur_ver = Some(s.to_string());
+            }
+        } else if let Some(rest) = t.strip_prefix("source = ") {
+            if let Some(s) = parse_toml_val(rest).as_str() {
+                cur_source = Some(s.to_string());
             }
         } else if let Some(rest) = t.strip_prefix("checksum = ") {
             if let Some(s) = parse_toml_val(rest).as_str() {
@@ -263,10 +289,102 @@ fn parse_lockfile_packages(content: &str) -> BTreeMap<(String, String), LockPkgI
     flush(
         &mut cur_name,
         &mut cur_ver,
+        &mut cur_source,
         &mut cur_checksum,
         &mut cur_deps,
     );
     map
+}
+
+fn transitive_deps_of(
+    root_name: &str,
+    pkgs: &BTreeMap<(String, String), LockPkgInfo>,
+) -> std::collections::BTreeSet<String> {
+    use std::collections::{BTreeSet, VecDeque};
+
+    let mut by_name_ver: BTreeMap<(&str, &str), &LockPkgInfo> = BTreeMap::new();
+    let mut by_name: BTreeMap<&str, Vec<&LockPkgInfo>> = BTreeMap::new();
+    for info in pkgs.values() {
+        by_name_ver.insert((info.name.as_str(), info.version.as_str()), info);
+        by_name.entry(info.name.as_str()).or_default().push(info);
+    }
+
+    let mut visited_nodes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visited_names: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<&LockPkgInfo> = VecDeque::new();
+    for start in by_name.get(root_name).into_iter().flatten() {
+        visited_nodes.insert((start.name.clone(), start.version.clone()));
+        queue.push_back(start);
+    }
+    assert!(
+        !queue.is_empty(),
+        "Root package `{root_name}` missing from Cargo.lock"
+    );
+
+    while let Some(cur) = queue.pop_front() {
+        for dep in &cur.dependencies {
+            let mut parts = dep.split_whitespace();
+            let Some(dep_name) = parts.next() else {
+                continue;
+            };
+            let dep_ver = parts.next();
+            visited_names.insert(dep_name.to_string());
+            let targets: Vec<&LockPkgInfo> = match dep_ver {
+                Some(ver) => by_name_ver
+                    .get(&(dep_name, ver))
+                    .copied()
+                    .into_iter()
+                    .collect(),
+                None => by_name.get(dep_name).cloned().unwrap_or_default(),
+            };
+            for next in targets {
+                let node_key = (next.name.clone(), next.version.clone());
+                if visited_nodes.insert(node_key) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    visited_names
+}
+
+fn check_pqc_features_in_member_manifest(
+    path: &Path,
+    parsed: &BTreeMap<String, BTreeMap<String, TomlVal>>,
+) {
+    for (sec_name, table) in parsed {
+        if !is_dependency_table(sec_name) {
+            continue;
+        }
+        for pqc in ["ml-kem", "ml-dsa"] {
+            let Some(val) = table.get(pqc) else {
+                continue;
+            };
+            let TomlVal::InlineTable(it) = val else {
+                panic!(
+                    "`{pqc}` in {} [{sec_name}] must use workspace = true or default-features = false",
+                    path.display()
+                );
+            };
+            if it.get("workspace").and_then(TomlVal::as_bool) != Some(true) {
+                assert_eq!(
+                    it.get("default-features").and_then(TomlVal::as_bool),
+                    Some(false),
+                    "`{pqc}` in {} [{sec_name}] must set default-features = false",
+                    path.display()
+                );
+            }
+            let has_pkcs8 = it
+                .get("features")
+                .and_then(TomlVal::as_arr)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("pkcs8")));
+            assert!(
+                !has_pkcs8,
+                "`{pqc}` in {} [{sec_name}] must not enable the pkcs8 feature",
+                path.display()
+            );
+        }
+    }
 }
 
 fn is_dependency_table(name: &str) -> bool {
@@ -429,12 +547,15 @@ fn repo_policy_no_license_private_publish_and_no_wildcard_dependencies() {
         if let Err(err) = check_manifest_dependency_policies(&path, &parsed) {
             panic!("{err}");
         }
+        check_pqc_features_in_member_manifest(&path, &parsed);
     }
 
     let root_lock = root.join("Cargo.lock");
     let fuzz_lock = root.join("fuzz/Cargo.lock");
-    let root_pkgs =
-        parse_lockfile_packages(&fs::read_to_string(&root_lock).expect("read Cargo.lock"));
+    let root_pkgs = parse_lockfile_packages(
+        "Cargo.lock",
+        &fs::read_to_string(&root_lock).expect("read Cargo.lock"),
+    );
 
     for banned in ["ron", "openssl-sys", "libsqlite3-sys"] {
         assert!(
@@ -442,52 +563,65 @@ fn repo_policy_no_license_private_publish_and_no_wildcard_dependencies() {
             "Banned crate `{banned}` must not appear in Cargo.lock"
         );
     }
-    // Cargo lockfiles retain `ml-dsa`/`ml-kem` optional `pkcs8?/alloc` metadata even when inactive;
-    // enforce `default-features = false` without `"pkcs8"` directly in root `Cargo.toml`.
-    for pqc in ["ml-kem", "ml-dsa"] {
-        let entry = root_toml
-            .get("workspace.dependencies")
-            .and_then(|t| t.get(pqc))
-            .expect("PQC dep in workspace.dependencies");
-        let TomlVal::InlineTable(it) = entry else {
-            panic!("{pqc} must be an inline table disabling default features");
-        };
-        assert_eq!(
-            it.get("default-features").and_then(TomlVal::as_bool),
-            Some(false),
-            "{pqc} must set default-features = false"
-        );
-        let has_pkcs8 = it
-            .get("features")
-            .and_then(TomlVal::as_arr)
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("pkcs8")));
-        assert!(!has_pkcs8, "{pqc} must not enable the pkcs8 feature");
-    }
-
-    let srv_pkg = root_pkgs
-        .iter()
-        .find(|((name, _), _)| name == "cescord-server")
-        .map(|(_, info)| info)
-        .expect("cescord-server entry in Cargo.lock");
+    // Check both direct root workspace deps and transitive closure of `cescord-server`.
+    let srv_closure = transitive_deps_of("cescord-server", &root_pkgs);
     for forbidden_srv_dep in [
         "cpal",
         "image",
         "egui",
         "eframe",
+        "tiff",
+        "ron",
+        "accesskit",
         "openssl-sys",
         "libsqlite3-sys",
     ] {
         assert!(
-            !srv_pkg.dependencies.iter().any(|d| {
-                d == forbidden_srv_dep || d.starts_with(&format!("{forbidden_srv_dep} "))
-            }),
-            "cescord-server must not directly depend on `{forbidden_srv_dep}`"
+            !srv_closure.contains(forbidden_srv_dep),
+            "cescord-server transitive dependency closure must not contain `{forbidden_srv_dep}`"
+        );
+    }
+
+    // Confirm inactive weak optional deps (`pkcs8` everywhere, `tiff` on Windows) produce no active tree edges.
+    let pkcs8_tree = std::process::Command::new("cargo")
+        .args([
+            "tree",
+            "-e",
+            "features",
+            "-i",
+            "pkcs8",
+            "--target",
+            "all",
+            "--locked",
+            "--offline",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run cargo tree -i pkcs8");
+    let pkcs8_out = String::from_utf8_lossy(&pkcs8_tree.stdout);
+    assert!(
+        pkcs8_out.trim().is_empty(),
+        "Active `pkcs8` dependency edge detected in workspace:\n{pkcs8_out}"
+    );
+    #[cfg(windows)]
+    {
+        let tiff_tree = std::process::Command::new("cargo")
+            .args(["tree", "-i", "tiff", "--locked", "--offline"])
+            .current_dir(&root)
+            .output()
+            .expect("run cargo tree -i tiff");
+        let tiff_out = String::from_utf8_lossy(&tiff_tree.stdout);
+        assert!(
+            tiff_out.trim().is_empty(),
+            "Active `tiff` dependency edge detected on Windows:\n{tiff_out}"
         );
     }
 
     if fuzz_lock.exists() {
-        let fuzz_pkgs =
-            parse_lockfile_packages(&fs::read_to_string(&fuzz_lock).expect("read fuzz/Cargo.lock"));
+        let fuzz_pkgs = parse_lockfile_packages(
+            "fuzz/Cargo.lock",
+            &fs::read_to_string(&fuzz_lock).expect("read fuzz/Cargo.lock"),
+        );
         for banned in [
             "cpal",
             "alsa-sys",

@@ -1591,3 +1591,100 @@ async fn upload_chunk_proportional_cap_bogus_flood_and_role_demotion_refresh() {
 
     handle.shutdown_graceful().await;
 }
+
+#[tokio::test]
+async fn parallel_voice_delete_relay_and_login_never_deadlocks() {
+    let dir = TempDir::new("voice_del_stress");
+    let cfg = ServerConfig::local_default(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        dir.0.clone(),
+        "VoiceDelStress".into(),
+    );
+    let mut handle = start_server(cfg).await.unwrap();
+    let addr = handle.tcp_addr;
+    let udp_port = handle.udp_port;
+    let relay_addr: SocketAddr = format!("127.0.0.1:{udp_port}").parse().unwrap();
+
+    let (id_a, mut tx_a, mut rx_a, us_a, _, mut utx_a, _, _, tok_a) =
+        connect_and_register_with_invite(addr, "stress_owner", "").await;
+    tx_a.send(&ControlClientFrame::GetInviteCode).await.unwrap();
+    let inv = recv_matching(&mut rx_a, |f| match f {
+        ControlServerFrame::InviteCodeInfo { invite_code } => {
+            Some(invite_code.as_str().to_string())
+        }
+        _ => None,
+    })
+    .await;
+    let (id_b, mut tx_b, mut rx_b, us_b, _, mut utx_b, _, _, tok_b) =
+        connect_and_register_with_invite(addr, "stress_peer", &inv).await;
+
+    let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ka = encode_bounded(
+        &UdpVoiceWire::KeepAlive { channel_id: 5 },
+        MAX_UDP_PACKET_LEN,
+    )
+    .unwrap();
+    let mut stress_channels = Vec::new();
+    for i in 0..8 {
+        tx_a.send(&ControlClientFrame::CreateChannel {
+            guild_id: 1,
+            category: "VOICE CHANNELS".into(),
+            name: format!("Stress {i}"),
+            kind: cescord_proto::ChannelKind::Voice,
+            topic: String::new(),
+        })
+        .await
+        .unwrap();
+        let ch = recv_matching(&mut rx_a, |f| match f {
+            ControlServerFrame::ChannelCreated(c) if c.name == format!("Stress {i}") => Some(c.id),
+            _ => None,
+        })
+        .await;
+        stress_channels.push(ch);
+    }
+
+    let flood_handle = tokio::spawn(async move {
+        for i in 0..200u64 {
+            let pkt = utx_a.seal_packet(us_a, &ka).unwrap();
+            let _ = sock_a.send_to(&pkt, relay_addr).await;
+            let pkt_b = utx_b.seal_packet(us_b, &ka).unwrap();
+            let _ = sock_b.send_to(&pkt_b, relay_addr).await;
+            if i % 20 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for cid in stress_channels {
+            let _ = tx_b
+                .send(&ControlClientFrame::JoinVoice { channel_id: cid })
+                .await;
+            let _ = tx_a
+                .send(&ControlClientFrame::DeleteChannel { channel_id: cid })
+                .await;
+            let _ = recv_matching(&mut rx_a, |f| match f {
+                ControlServerFrame::ChannelDeleted(d) if d == cid => Some(()),
+                _ => None,
+            })
+            .await;
+            let _ = tx_a.send(&ControlClientFrame::Ping(cid)).await;
+            let _ = recv_matching(&mut rx_a, |f| match f {
+                ControlServerFrame::Pong(p) if p == cid => Some(()),
+                _ => None,
+            })
+            .await;
+        }
+        // Concurrent session replacement during voice cleanup must finish promptly.
+        let (f_re, _tx_re, _rx_re) = login_token_raw(addr, &id_b, "stress_peer", &tok_b).await;
+        assert!(matches!(f_re, ControlServerFrame::AuthOk { .. }));
+        let _ = (&id_a, &tok_a, &mut rx_b);
+    })
+    .await
+    .expect("parallel voice delete + UDP relay + login must never deadlock");
+
+    let _ = flood_handle.await;
+    handle.shutdown_graceful().await;
+}

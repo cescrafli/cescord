@@ -116,6 +116,13 @@ impl SecurityAuditLog {
                     .open(&path)
                     .ok();
                 while let Some(line) = rx.blocking_recv() {
+                    if file.is_none() {
+                        file = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .ok();
+                    }
                     let lost = dropped_worker.swap(0, Ordering::AcqRel);
                     if lost > 0 {
                         rotate_if_oversized(&path, max_bytes, &mut file);
@@ -126,16 +133,15 @@ impl SecurityAuditLog {
                             lost
                         );
                         if let Some(f) = file.as_mut() {
-                            let _ = writeln!(f, "{summary}");
-                            let _ = f.flush();
+                            if writeln!(f, "{summary}").is_ok() {
+                                let _ = f.flush();
+                            } else {
+                                file = None;
+                                let _ = writeln!(std::io::stderr(), "[AUDIT] {summary}");
+                            }
+                        } else {
+                            let _ = writeln!(std::io::stderr(), "[AUDIT] {summary}");
                         }
-                    }
-                    if file.is_none() {
-                        file = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .ok();
                     }
                     rotate_if_oversized(&path, max_bytes, &mut file);
                     if let Some(f) = file.as_mut() {

@@ -138,6 +138,7 @@ pub async fn run_udp_relay(
     let mut buf = [0u8; 1500];
     let mut room_limiters: HashMap<ChannelId, TokenBucket> = HashMap::new();
     let mut outgoing: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(32);
+    let mut member_ids: Vec<u64> = Vec::with_capacity(32);
     let mut targets: Vec<(u64, SocketAddr, Arc<UdpPeerState>)> = Vec::with_capacity(32);
     let mut reaper_tick = tokio::time::interval(Duration::from_secs(10));
     let stale_dur = Duration::from_secs(state.limits.udp_stale_timeout_secs);
@@ -180,33 +181,37 @@ pub async fn run_udp_relay(
                     continue;
                 };
 
-                targets.clear();
+                member_ids.clear();
                 {
                     let rooms = state.udp_rooms.read().await;
                     if let Some(member_sessions) = rooms.get(&sender_channel) {
-                        let peers = state.udp_peers.read().await;
-                        for &other_sess in member_sessions {
-                            if other_sess == sess_id {
-                                continue;
-                            }
-                            let Some(other_peer) = peers.get(&other_sess) else {
-                                continue;
-                            };
-                            if other_peer
-                                .deafened
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                || other_peer.voice_channel() != Some(sender_channel)
-                            {
-                                continue;
-                            }
-                            let dest = other_peer.peer_addr.read().ok().and_then(|g| *g);
-                            if let Some(d) = dest {
-                                targets.push((other_sess, d, Arc::clone(other_peer)));
-                            }
+                        member_ids.extend_from_slice(member_sessions);
+                    }
+                }
+                targets.clear();
+                if !member_ids.is_empty() {
+                    let peers = state.udp_peers.read().await;
+                    for &other_sess in &member_ids {
+                        if other_sess == sess_id {
+                            continue;
+                        }
+                        let Some(other_peer) = peers.get(&other_sess) else {
+                            continue;
+                        };
+                        if other_peer
+                            .deafened
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            || other_peer.voice_channel() != Some(sender_channel)
+                        {
+                            continue;
+                        }
+                        let dest = other_peer.peer_addr.read().ok().and_then(|g| *g);
+                        if let Some(d) = dest {
+                            targets.push((other_sess, d, Arc::clone(other_peer)));
                         }
                     }
                 }
-                // Both `udp_rooms` and `udp_peers` are dropped before S2C fan-out encryption.
+                // Both `udp_rooms` and `udp_peers` are acquired separately and dropped before S2C encryption.
                 seal_udp_fanout_packets(&verified_wire, &mut targets, &mut outgoing);
 
                 for (dest, pkt) in outgoing.drain(..) {

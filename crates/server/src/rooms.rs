@@ -628,20 +628,25 @@ impl SharedState {
         }
     }
 
-    /// Atomically evicts users from a deleted voice channel while holding `udp_rooms` write lock
-    /// so concurrent `JoinVoice` cannot insert a zombie peer into the removed room.
+    /// Evicts users from a deleted voice channel without nesting global `RwLock`s:
+    /// removes the channel from `voice_channels` and `udp_rooms` first so concurrent `JoinVoice`
+    /// cannot re-enter, then updates `udp_peers` and `clients` sequentially.
     pub async fn evict_users_from_deleted_voice_channel(self: &Arc<Self>, channel_id: ChannelId) {
         self.voice_channels.write().await.remove(&channel_id);
-        let mut affected_users = Vec::new();
         {
             let mut rooms = self.udp_rooms.write().await;
             let _ = rooms.remove(&channel_id);
+        }
+        {
             let peers = self.udp_peers.read().await;
             for p in peers.values() {
                 if p.voice_channel() == Some(channel_id) {
                     p.set_voice_channel(None);
                 }
             }
+        }
+        let mut affected_users = Vec::new();
+        {
             let mut clients = self.clients.write().await;
             for c in clients.values_mut() {
                 if c.profile.voice_channel == Some(channel_id) {

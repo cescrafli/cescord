@@ -538,7 +538,7 @@ fn dpapi_unprotect(sealed: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, Strin
 
 #[cfg(unix)]
 fn seal_unix_server_identity(seed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    if let Ok(pw) = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE")
+    if let Ok(pw) = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE").map(Zeroizing::new)
         && !pw.is_empty()
     {
         return cescord_crypto::auth::seal_server_key_with_password(seed, pw.as_bytes())
@@ -559,13 +559,17 @@ fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerId
 
     if identity_path.exists() {
         let _ = fs::set_permissions(identity_path, fs::Permissions::from_mode(0o600));
-        let raw = fs::read(identity_path)
-            .map_err(|e| format!("Failed to read server_identity.key: {e}"))?;
+        let raw = Zeroizing::new(
+            fs::read(identity_path)
+                .map_err(|e| format!("Failed to read server_identity.key: {e}"))?,
+        );
         let (seed, needs_upgrade) = if raw.starts_with(UNIX_KEY_PW_MAGIC) {
-            let pw = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE").map_err(|_| {
-                "CESCORD_SERVER_KEY_PASSPHRASE is required to unlock server_identity.key"
-                    .to_string()
-            })?;
+            let pw = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE")
+                .map(Zeroizing::new)
+                .map_err(|_| {
+                    "CESCORD_SERVER_KEY_PASSPHRASE is required to unlock server_identity.key"
+                        .to_string()
+                })?;
             (
                 cescord_crypto::auth::open_server_key_with_password(&raw, pw.as_bytes())
                     .map_err(|e| e.to_string())?,
@@ -573,11 +577,12 @@ fn load_or_create_server_identity(identity_path: &Path) -> Result<HybridServerId
             )
         } else if raw.starts_with(UNIX_KEY_RAW_MAGIC) {
             let s = Zeroizing::new(raw[UNIX_KEY_RAW_MAGIC.len()..].to_vec());
-            let want_pw =
-                std::env::var("CESCORD_SERVER_KEY_PASSPHRASE").is_ok_and(|p| !p.is_empty());
+            let want_pw = std::env::var("CESCORD_SERVER_KEY_PASSPHRASE")
+                .map(Zeroizing::new)
+                .is_ok_and(|p| !p.is_empty());
             (s, want_pw)
         } else {
-            (Zeroizing::new(raw), true)
+            (Zeroizing::new(raw.to_vec()), true)
         };
         let id = HybridServerIdentity::from_seed_bytes(&seed).map_err(|e| e.to_string())?;
         if needs_upgrade {

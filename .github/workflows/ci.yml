@@ -46,7 +46,7 @@ jobs:
           cargo clippy -p cescord-proto -p cescord-crypto -p cescord-server --all-targets --all-features -- -D warnings
 
       - name: Run cross-platform protocol, crypto, and server tests
-        run: cargo test -p cescord-proto -p cescord-crypto -p cescord-server
+        run: cargo test -p cescord-proto -p cescord-crypto -p cescord-server --all-features
 
       - name: Build optimized Linux server binary
         run: cargo build --release -p cescord-server
